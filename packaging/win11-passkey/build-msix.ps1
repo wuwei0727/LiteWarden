@@ -1,0 +1,161 @@
+param(
+  [switch]$Build,
+  [switch]$Install
+)
+
+$ErrorActionPreference = "Stop"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Resolve-Path (Join-Path $ScriptDir "..\..")
+$ReleaseExe = Join-Path $RepoRoot "target\release\litewarden.exe"
+
+if ($Build -or -not (Test-Path $ReleaseExe)) {
+  Write-Host "Building release executable (pnpm tauri build --no-bundle)..." -ForegroundColor Cyan
+  Push-Location $RepoRoot
+  try {
+    pnpm tauri build --no-bundle
+    if ($LASTEXITCODE -ne 0) { throw "pnpm tauri build failed" }
+  } finally {
+    Pop-Location
+  }
+}
+
+if (-not (Test-Path $ReleaseExe)) {
+  throw "Release executable not found: $ReleaseExe"
+}
+
+$SdkBin = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64" -Directory -ErrorAction SilentlyContinue |
+  Sort-Object Name -Descending |
+  Where-Object { (Test-Path (Join-Path $_.FullName "makeappx.exe")) -and (Test-Path (Join-Path $_.FullName "signtool.exe")) } |
+  Select-Object -First 1
+
+if (-not $SdkBin) {
+  throw "Windows SDK x64 tools (makeappx.exe / signtool.exe) not found."
+}
+$MakeAppx = Join-Path $SdkBin.FullName "makeappx.exe"
+$SignTool = Join-Path $SdkBin.FullName "signtool.exe"
+
+# 1. Prepare Assets icons
+$AssetsDir = Join-Path $ScriptDir "Assets"
+New-Item -ItemType Directory -Force -Path $AssetsDir | Out-Null
+$SourceIcon = Join-Path $RepoRoot "src-tauri\icons\icon.png"
+if (-not (Test-Path $SourceIcon)) {
+  throw "Source icon not found: $SourceIcon"
+}
+
+Add-Type -AssemblyName System.Drawing
+function Save-ResizedPng([string]$Src, [string]$Dst, [int]$Size) {
+  $img = [System.Drawing.Image]::FromFile($Src)
+  $bmp = New-Object System.Drawing.Bitmap($Size, $Size)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $g.DrawImage($img, 0, 0, $Size, $Size)
+  $bmp.Save($Dst, [System.Drawing.Imaging.ImageFormat]::Png)
+  $g.Dispose()
+  $bmp.Dispose()
+  $img.Dispose()
+}
+Save-ResizedPng $SourceIcon (Join-Path $AssetsDir "Square44x44Logo.png") 44
+Save-ResizedPng $SourceIcon (Join-Path $AssetsDir "Square150x150Logo.png") 150
+Save-ResizedPng $SourceIcon (Join-Path $AssetsDir "StoreLogo.png") 50
+
+# 2. Ensure self-signed cert exists and is trusted in LocalMachine\Root
+$Subject = "CN=LiteWarden SelfSigned"
+$Cert = Get-ChildItem Cert:\CurrentUser\My |
+  Where-Object { $_.Subject -eq $Subject -and $_.NotAfter -gt (Get-Date).AddDays(30) } |
+  Select-Object -First 1
+
+if (-not $Cert) {
+  Write-Host "Creating self-signed certificate ($Subject)..." -ForegroundColor Cyan
+  $Cert = New-SelfSignedCertificate `
+    -Type Custom `
+    -Subject $Subject `
+    -KeyUsage DigitalSignature `
+    -FriendlyName "LiteWarden Self-Signed Passkey Identity" `
+    -CertStoreLocation "Cert:\CurrentUser\My" `
+    -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") `
+    -NotAfter (Get-Date).AddYears(5)
+}
+
+$BuildDir = Join-Path $ScriptDir "out"
+New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+$CerPath = Join-Path $BuildDir "LiteWardenSelfSigned.cer"
+Export-Certificate -Cert $Cert -FilePath $CerPath -Force | Out-Null
+
+$LocalRootExists = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
+  Where-Object { $_.Thumbprint -eq $Cert.Thumbprint }
+if (-not $LocalRootExists) {
+  Write-Host "Requesting UAC elevation to trust certificate in LocalMachine\Root..." -ForegroundColor Yellow
+  $proc = Start-Process -FilePath "certutil.exe" -ArgumentList "-addstore", "Root", "`"$CerPath`"" -Verb RunAs -Wait -PassThru
+  if ($proc.ExitCode -ne 0) {
+    throw "Failed to import certificate into LocalMachine\Root (exit code: $($proc.ExitCode))."
+  }
+}
+
+# 3. Stage full MSIX payload (manifest without AllowExternalContent + litewarden.exe + Assets)
+$StageDir = Join-Path $BuildDir "msix-pkg"
+if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+
+$ManifestRaw = [System.IO.File]::ReadAllText((Join-Path $ScriptDir "AppxManifest.xml"))
+$FullManifest = $ManifestRaw -replace '\s*<uap10:AllowExternalContent>true</uap10:AllowExternalContent>\s*', "`r`n  "
+[System.IO.File]::WriteAllText((Join-Path $StageDir "AppxManifest.xml"), $FullManifest, [System.Text.UTF8Encoding]::new($false))
+
+Copy-Item $AssetsDir (Join-Path $StageDir "Assets") -Recurse
+Copy-Item $ReleaseExe (Join-Path $StageDir "litewarden.exe")
+
+# 4. Pack and sign full MSIX
+$MsixOut = Join-Path $BuildDir "LiteWarden_0.1.0_x64.msix"
+if (Test-Path $MsixOut) { Remove-Item -Force $MsixOut }
+
+Write-Host "Packing full MSIX: $MsixOut" -ForegroundColor Cyan
+& $MakeAppx pack /d $StageDir /p $MsixOut /nv /o | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed with exit code $LASTEXITCODE" }
+
+Write-Host "Signing full MSIX..." -ForegroundColor Cyan
+& $SignTool sign /fd SHA256 /sha1 $Cert.Thumbprint $MsixOut | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+
+# 5. Build single-file LiteWarden_Setup.exe (embeds .cer + .msix)
+$Csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$SetupOut = Join-Path $BuildDir "LiteWarden_Setup.exe"
+if (Test-Path $Csc) {
+  Write-Host "Building single-file installer: $SetupOut" -ForegroundColor Cyan
+  $SetupCs = Join-Path $ScriptDir "SetupStub.cs"
+  $SetupManifest = Join-Path $ScriptDir "setup.manifest"
+  $IconIco = Join-Path $RepoRoot "src-tauri\icons\icon.ico"
+  $cscArgs = @(
+    "/nologo",
+    "/target:winexe",
+    "/platform:x64",
+    "/optimize+",
+    "/out:$SetupOut",
+    "/win32manifest:$SetupManifest",
+    "/resource:$CerPath,LiteWarden.cer",
+    "/resource:$MsixOut,LiteWarden.msix",
+    "/reference:System.Drawing.dll",
+    "/reference:System.Windows.Forms.dll",
+    $SetupCs
+  )
+  if (Test-Path $IconIco) {
+    $cscArgs = @("/win32icon:$IconIco") + $cscArgs
+  }
+  & $Csc @cscArgs | Out-Host
+  if ($LASTEXITCODE -ne 0) { throw "csc.exe failed to build LiteWarden-Setup.exe" }
+}
+
+if ($Install) {
+  $ExistingPkg = Get-AppxPackage -Name "com.litewarden.app" -ErrorAction SilentlyContinue
+  if ($ExistingPkg) {
+    Write-Host "Removing previous package before installing full MSIX..." -ForegroundColor Yellow
+    Remove-AppxPackage -Package $ExistingPkg.PackageFullName
+  }
+  Write-Host "Installing $MsixOut ..." -ForegroundColor Cyan
+  Add-AppxPackage -Path $MsixOut
+}
+
+Write-Host ""
+Write-Host "Full MSIX ready: $MsixOut" -ForegroundColor Green
+Write-Host "Certificate (for other PCs): $CerPath" -ForegroundColor Green
+if (Test-Path $SetupOut) {
+  Write-Host "Single-file Setup (recommended for sharing): $SetupOut" -ForegroundColor Green
+}

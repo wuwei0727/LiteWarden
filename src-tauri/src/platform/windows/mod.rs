@@ -1,0 +1,11 @@
+pub mod autostart;
+pub mod autotype;
+pub mod browser_url;
+pub mod dpapi;
+pub mod hotkey;
+pub mod passkey_plugin;
+pub mod pe_meta;
+pub mod qr_scan;
+pub mod session_watch;
+pub mod win_hello;
+pub mod window_probe;

@@ -1,0 +1,2101 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD},
+};
+use tokio::sync::Mutex;
+
+use litewarden_core::api::{BitwardenClient, ServerEndpoints};
+use litewarden_core::crypto::{
+    KdfConfig, SymmetricKey, decrypt_bytes, decrypt_rsa_bytes, decrypt_string, decrypt_user_key,
+    derive_master_key, derive_master_password_hash, encrypt_string,
+};
+use litewarden_core::error::CoreError;
+use litewarden_core::matcher::TargetWindowInfo;
+use litewarden_core::models::{
+    CipherWriteInput, LoginOutcome, RawCipher, RawSyncResponse, TwoFactorChallenge, VaultSnapshot,
+};
+use litewarden_core::passkey::{
+    CreatePasskeyRequest, CreatePasskeyResponse, PasskeySelfTestResult, SignAssertionRequest,
+    create_passkey, credential_id_to_bytes, decrypt_passkey_record, encrypt_passkey_record,
+    self_test_passkey_record, sign_assertion, user_handle_to_bytes,
+};
+use litewarden_core::pin::{
+    PinPolicy, PinProtectedPayload, seal_user_key_with_pin, unseal_user_key_with_pin,
+};
+use litewarden_core::store::{StoredAccountMeta, VaultStore};
+use litewarden_core::vault::{
+    build_cipher_update_request, decrypt_sync_response, encrypt_cipher_for_create,
+    encrypt_cipher_for_update, encrypt_folder_name,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+#[cfg(windows)]
+use crate::platform::windows::{dpapi, win_hello};
+
+pub struct UnlockedSession {
+    pub meta: StoredAccountMeta,
+    pub user_key: SymmetricKey,
+    pub access_token: Option<String>,
+    pub snapshot: VaultSnapshot,
+}
+
+pub struct AppState {
+    pub db_path: PathBuf,
+    pub session: Mutex<Option<UnlockedSession>>,
+    pub captured_target: std::sync::Mutex<Option<TargetWindowInfo>>,
+    pub session_pin: std::sync::Mutex<Option<PinProtectedPayload>>,
+    pub hide_on_blur: AtomicBool,
+    pub clear_before_type: AtomicBool,
+    pub use_hardware_scancode: AtomicBool,
+    pub tab_delay_ms: AtomicU64,
+    pub char_delay_ms: AtomicU64,
+    pub default_sequence: std::sync::Mutex<String>,
+    /// "idle" | "system_lock_only"
+    pub auto_lock_mode: std::sync::Mutex<String>,
+    /// 闲置自动锁定分钟数（1..=60）
+    pub auto_lock_minutes: AtomicU64,
+    /// 剪贴板密码自动清空秒数（0 = 不清空，否则 5..=300）
+    pub clipboard_clear_secs: AtomicU64,
+    /// 最近一次有效用户活动时间（Unix 秒）
+    pub last_activity_unix: AtomicU64,
+    /// 关闭主窗口时是否最小化到系统托盘（默认 true）
+    pub close_to_tray: AtomicBool,
+    /// 后台自动同步间隔（分钟；0 表示仅手动，默认 15 分钟）
+    pub auto_sync_interval_mins: AtomicU64,
+    pub qa_positioned: AtomicBool,
+}
+
+impl AppState {
+    pub fn new(db_path: PathBuf) -> Self {
+        let store = VaultStore::open(&db_path).ok();
+        let hide_on_blur = store
+            .as_ref()
+            .and_then(|s| s.get_setting("quick_access_hide_on_blur").ok().flatten())
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let clear_before_type = store
+            .as_ref()
+            .and_then(|s| s.get_setting("autotype_clear_before_type").ok().flatten())
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let use_hardware_scancode = store
+            .as_ref()
+            .and_then(|s| s.get_setting("autotype_use_hardware_scancode").ok().flatten())
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let tab_delay_ms = store
+            .as_ref()
+            .and_then(|s| s.get_setting("autotype_tab_delay_ms").ok().flatten())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(90)
+            .clamp(10, 1500);
+        let char_delay_ms = store
+            .as_ref()
+            .and_then(|s| s.get_setting("autotype_char_delay_ms").ok().flatten())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(11)
+            .clamp(0, 200);
+        let default_sequence = store
+            .as_ref()
+            .and_then(|s| s.get_setting("autotype_default_sequence").ok().flatten())
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "{USERNAME}{TAB}{PASSWORD}".into());
+        let auto_lock_mode = store
+            .as_ref()
+            .and_then(|s| s.get_setting("security_auto_lock_mode").ok().flatten())
+            .filter(|v| v == "idle" || v == "system_lock_only")
+            .unwrap_or_else(|| "idle".into());
+        let auto_lock_minutes = store
+            .as_ref()
+            .and_then(|s| s.get_setting("security_auto_lock_minutes").ok().flatten())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15)
+            .clamp(1, 60);
+        let clipboard_clear_secs = store
+            .as_ref()
+            .and_then(|s| s.get_setting("security_clipboard_clear_secs").ok().flatten())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30)
+            .min(300);
+        let close_to_tray = store
+            .as_ref()
+            .and_then(|s| s.get_setting("desktop_close_to_tray").ok().flatten())
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let auto_sync_interval_mins = store
+            .as_ref()
+            .and_then(|s| s.get_setting("sync_interval_minutes").ok().flatten())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|v| if v == 0 { 0 } else { v.clamp(5, 120) })
+            .unwrap_or(15);
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        Self {
+            db_path,
+            session: Mutex::new(None),
+            captured_target: std::sync::Mutex::new(None),
+            session_pin: std::sync::Mutex::new(None),
+            hide_on_blur: AtomicBool::new(hide_on_blur),
+            clear_before_type: AtomicBool::new(clear_before_type),
+            use_hardware_scancode: AtomicBool::new(use_hardware_scancode),
+            tab_delay_ms: AtomicU64::new(tab_delay_ms),
+            char_delay_ms: AtomicU64::new(char_delay_ms),
+            default_sequence: std::sync::Mutex::new(default_sequence),
+            auto_lock_mode: std::sync::Mutex::new(auto_lock_mode),
+            auto_lock_minutes: AtomicU64::new(auto_lock_minutes),
+            clipboard_clear_secs: AtomicU64::new(clipboard_clear_secs),
+            last_activity_unix: AtomicU64::new(now_unix),
+            close_to_tray: AtomicBool::new(close_to_tray),
+            auto_sync_interval_mins: AtomicU64::new(auto_sync_interval_mins),
+            qa_positioned: AtomicBool::new(false),
+        }
+    }
+
+    pub fn touch_activity(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.last_activity_unix.store(now, Ordering::SeqCst);
+    }
+
+    pub fn get_last_activity_unix(&self) -> u64 {
+        self.last_activity_unix.load(Ordering::SeqCst)
+    }
+
+    pub fn get_auto_lock_mode(&self) -> String {
+        self.auto_lock_mode
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "idle".into())
+    }
+
+    pub fn set_auto_lock_mode(&self, mode: &str) -> Result<(), String> {
+        let normalized = if mode == "system_lock_only" {
+            "system_lock_only"
+        } else {
+            "idle"
+        };
+        if let Ok(mut guard) = self.auto_lock_mode.lock() {
+            *guard = normalized.to_string();
+        }
+        let store = self.open_store()?;
+        store
+            .set_setting("security_auto_lock_mode", normalized)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_auto_lock_minutes(&self) -> u64 {
+        self.auto_lock_minutes.load(Ordering::SeqCst)
+    }
+
+    pub fn set_auto_lock_minutes(&self, minutes: u64) -> Result<(), String> {
+        let clamped = minutes.clamp(1, 60);
+        self.auto_lock_minutes.store(clamped, Ordering::SeqCst);
+        let store = self.open_store()?;
+        store
+            .set_setting("security_auto_lock_minutes", &clamped.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_clipboard_clear_secs(&self) -> u64 {
+        self.clipboard_clear_secs.load(Ordering::SeqCst)
+    }
+
+    pub fn set_clipboard_clear_secs(&self, secs: u64) -> Result<(), String> {
+        let clamped = if secs == 0 { 0 } else { secs.clamp(5, 300) };
+        self.clipboard_clear_secs.store(clamped, Ordering::SeqCst);
+        let store = self.open_store()?;
+        store
+            .set_setting("security_clipboard_clear_secs", &clamped.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_hide_on_blur(&self) -> bool {
+        self.hide_on_blur.load(Ordering::SeqCst)
+    }
+
+    pub fn set_hide_on_blur(&self, value: bool) -> Result<(), String> {
+        self.hide_on_blur.store(value, Ordering::SeqCst);
+        let store = self.open_store()?;
+        store
+            .set_setting(
+                "quick_access_hide_on_blur",
+                if value { "true" } else { "false" },
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_clear_before_type(&self) -> bool {
+        self.clear_before_type.load(Ordering::SeqCst)
+    }
+
+    pub fn set_clear_before_type(&self, value: bool) -> Result<(), String> {
+        self.clear_before_type.store(value, Ordering::SeqCst);
+        let store = self.open_store()?;
+        store
+            .set_setting(
+                "autotype_clear_before_type",
+                if value { "true" } else { "false" },
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_use_hardware_scancode(&self) -> bool {
+        self.use_hardware_scancode.load(Ordering::SeqCst)
+    }
+
+    pub fn set_use_hardware_scancode(&self, value: bool) -> Result<(), String> {
+        self.use_hardware_scancode.store(value, Ordering::SeqCst);
+        let store = self.open_store()?;
+        store
+            .set_setting(
+                "autotype_use_hardware_scancode",
+                if value { "true" } else { "false" },
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_tab_delay_ms(&self) -> u64 {
+        self.tab_delay_ms.load(Ordering::SeqCst)
+    }
+
+    pub fn set_tab_delay_ms(&self, ms: u64) -> Result<(), String> {
+        let clamped = ms.clamp(10, 1500);
+        self.tab_delay_ms.store(clamped, Ordering::SeqCst);
+        let store = self.open_store()?;
+        store
+            .set_setting("autotype_tab_delay_ms", &clamped.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_char_delay_ms(&self) -> u64 {
+        self.char_delay_ms.load(Ordering::SeqCst)
+    }
+
+    pub fn set_char_delay_ms(&self, ms: u64) -> Result<(), String> {
+        let clamped = ms.clamp(0, 200);
+        self.char_delay_ms.store(clamped, Ordering::SeqCst);
+        let store = self.open_store()?;
+        store
+            .set_setting("autotype_char_delay_ms", &clamped.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_default_sequence(&self) -> String {
+        self.default_sequence
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "{USERNAME}{TAB}{PASSWORD}".into())
+    }
+
+    pub fn set_default_sequence(&self, seq: String) -> Result<(), String> {
+        let trimmed = seq.trim();
+        let final_seq = if trimmed.is_empty() {
+            "{USERNAME}{TAB}{PASSWORD}".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        if let Ok(mut guard) = self.default_sequence.lock() {
+            *guard = final_seq.clone();
+        }
+        let store = self.open_store()?;
+        store
+            .set_setting("autotype_default_sequence", &final_seq)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mark_qa_positioned(&self) -> bool {
+        self.qa_positioned.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn load_default_pin_policy(&self) -> PinPolicy {
+        self.open_store()
+            .ok()
+            .and_then(|s| s.get_setting("pin_default_policy").ok().flatten())
+            .and_then(|json| serde_json::from_str::<PinPolicy>(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_default_pin_policy(&self, policy: &PinPolicy) -> Result<(), String> {
+        let store = self.open_store()?;
+        let json = serde_json::to_string(policy).map_err(|e| e.to_string())?;
+        store
+            .set_setting("pin_default_policy", &json)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn load_pin_payload(&self) -> Option<PinProtectedPayload> {
+        if let Ok(guard) = self.session_pin.lock() {
+            if let Some(p) = guard.as_ref() {
+                return Some(p.clone());
+            }
+        }
+        let store = self.open_store().ok()?;
+        let encoded = store.get_setting("pin_payload_dpapi").ok().flatten()?;
+        let raw_bytes = BASE64.decode(encoded).ok()?;
+
+        #[cfg(windows)]
+        let plain_bytes = dpapi::unprotect_bytes(&raw_bytes).ok()?;
+        #[cfg(not(windows))]
+        let plain_bytes = raw_bytes;
+
+        serde_json::from_slice::<PinProtectedPayload>(&plain_bytes).ok()
+    }
+
+    pub fn save_pin_payload(&self, payload: &PinProtectedPayload) -> Result<(), String> {
+        self.save_default_pin_policy(&payload.policy)?;
+        if payload.policy.require_master_on_restart {
+            if let Ok(mut guard) = self.session_pin.lock() {
+                *guard = Some(payload.clone());
+            }
+            let store = self.open_store()?;
+            store
+                .delete_setting("pin_payload_dpapi")
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+
+        if let Ok(mut guard) = self.session_pin.lock() {
+            *guard = None;
+        }
+        let plain_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+
+        #[cfg(windows)]
+        let protected = dpapi::protect_bytes(&plain_bytes)?;
+        #[cfg(not(windows))]
+        let protected = plain_bytes;
+
+        let encoded = BASE64.encode(protected);
+        let store = self.open_store()?;
+        store
+            .set_setting("pin_payload_dpapi", &encoded)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn clear_pin(&self) -> Result<(), String> {
+        if let Ok(mut guard) = self.session_pin.lock() {
+            *guard = None;
+        }
+        let store = self.open_store()?;
+        store
+            .delete_setting("pin_payload_dpapi")
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_pin_status(&self) -> PinStatusDto {
+        if let Some(payload) = self.load_pin_payload() {
+            let remaining = payload
+                .policy
+                .max_attempts
+                .saturating_sub(payload.failed_attempts);
+            PinStatusDto {
+                enabled: true,
+                policy: payload.policy,
+                failed_attempts: payload.failed_attempts,
+                remaining_attempts: remaining,
+            }
+        } else {
+            let policy = self.load_default_pin_policy();
+            PinStatusDto {
+                enabled: false,
+                remaining_attempts: policy.max_attempts,
+                policy,
+                failed_attempts: 0,
+            }
+        }
+    }
+
+    pub fn get_close_to_tray(&self) -> bool {
+        self.close_to_tray.load(Ordering::SeqCst)
+    }
+
+    pub fn set_close_to_tray(&self, value: bool) -> Result<(), String> {
+        self.close_to_tray.store(value, Ordering::SeqCst);
+        let store = self.open_store()?;
+        store
+            .set_setting("desktop_close_to_tray", if value { "true" } else { "false" })
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_auto_sync_interval_mins(&self) -> u64 {
+        self.auto_sync_interval_mins.load(Ordering::SeqCst)
+    }
+
+    pub fn set_auto_sync_interval_mins(&self, mins: u64) -> Result<(), String> {
+        let clamped = if mins == 0 { 0 } else { mins.clamp(5, 120) };
+        self.auto_sync_interval_mins.store(clamped, Ordering::SeqCst);
+        let store = self.open_store()?;
+        store
+            .set_setting("sync_interval_minutes", &clamped.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn has_winhello_key(&self) -> bool {
+        self.open_store()
+            .ok()
+            .and_then(|s| s.get_setting("winhello_protected_key").ok().flatten())
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn clear_winhello(&self) -> Result<(), String> {
+        let store = self.open_store()?;
+        store
+            .delete_setting("winhello_protected_key")
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_winhello_status(&self) -> WinHelloStatusDto {
+        #[cfg(windows)]
+        {
+            let (available, reason) = win_hello::check_availability();
+            let enabled = available && self.has_winhello_key();
+            WinHelloStatusDto {
+                available,
+                enabled,
+                reason,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            WinHelloStatusDto {
+                available: false,
+                enabled: false,
+                reason: "当前平台不支持 Windows Hello".into(),
+            }
+        }
+    }
+
+    pub fn set_captured_target(&self, target: Option<TargetWindowInfo>) {
+        if let Ok(mut guard) = self.captured_target.lock() {
+            *guard = target;
+        }
+    }
+
+    pub fn get_captured_target(&self) -> Option<TargetWindowInfo> {
+        self.captured_target.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn open_store(&self) -> Result<VaultStore, String> {
+        VaultStore::open(&self.db_path).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinStatusDto {
+    pub enabled: bool,
+    pub policy: PinPolicy,
+    pub failed_attempts: u32,
+    pub remaining_attempts: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WinHelloStatusDto {
+    pub available: bool,
+    pub enabled: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopBehaviorDto {
+    pub close_to_tray: bool,
+    pub autostart_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStatusDto {
+    /// "logged_out" | "locked" | "unlocked"
+    pub status: String,
+    pub email: Option<String>,
+    pub server_url: Option<String>,
+    pub synced_at: Option<String>,
+    pub pin_enabled: bool,
+    pub pin_remaining_attempts: u32,
+    pub winhello_available: bool,
+    pub winhello_enabled: bool,
+    pub snapshot: Option<VaultSnapshot>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginRequestDto {
+    pub server_url: String,
+    pub email: String,
+    pub master_password: String,
+    pub accept_invalid_certs: Option<bool>,
+    pub two_factor_provider: Option<u8>,
+    pub two_factor_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginApiKeyRequestDto {
+    pub server_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub master_password: String,
+    pub accept_invalid_certs: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LoginResultDto {
+    Unlocked { snapshot: VaultSnapshot },
+    TwoFactorRequired { challenge: TwoFactorChallenge },
+}
+
+pub fn build_kdf_config(
+    kdf: u8,
+    iterations: u32,
+    memory: Option<u32>,
+    parallelism: Option<u32>,
+) -> Result<KdfConfig, CoreError> {
+    match kdf {
+        0 => Ok(KdfConfig::Pbkdf2Sha256 { iterations }),
+        1 => Ok(KdfConfig::Argon2id {
+            iterations,
+            memory_mib: memory.unwrap_or(64),
+            parallelism: parallelism.unwrap_or(4),
+        }),
+        other => Err(CoreError::UnsupportedKdf(other)),
+    }
+}
+
+pub async fn perform_login(
+    state: &AppState,
+    req: LoginRequestDto,
+) -> Result<LoginResultDto, String> {
+    let accept_invalid = req.accept_invalid_certs.unwrap_or(false);
+    let endpoints = ServerEndpoints::from_input(&req.server_url).map_err(|e| e.to_string())?;
+    let client = BitwardenClient::new(endpoints.clone(), accept_invalid).map_err(|e| e.to_string())?;
+
+    let prelogin = client.prelogin(&req.email).await.map_err(|e| e.to_string())?;
+    let kdf_cfg = build_kdf_config(
+        prelogin.kdf,
+        prelogin.kdf_iterations,
+        prelogin.kdf_memory,
+        prelogin.kdf_parallelism,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // KDF 属于计算密集任务，放到阻塞线程池避免卡住 UI
+    let email_clone = req.email.clone();
+    let password_clone = req.master_password.clone();
+    let (master_key, password_hash) = tokio::task::spawn_blocking(move || {
+        let mk = derive_master_key(&email_clone, &password_clone, kdf_cfg)?;
+        let hash = derive_master_password_hash(&mk, &password_clone);
+        Ok::<_, CoreError>((mk, hash))
+    })
+    .await
+    .map_err(|e| format!("密钥派生线程异常: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    // 复用已有 device_id，避免每次登录都被服务端当成新设备发告警邮件
+    let device_id = state
+        .open_store()
+        .ok()
+        .and_then(|s| s.load_account().ok().flatten())
+        .map(|(m, _)| m.device_id)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let outcome = client
+        .login(
+            &req.email,
+            &password_hash,
+            &device_id,
+            req.two_factor_provider,
+            req.two_factor_token.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    match outcome {
+        LoginOutcome::TwoFactorRequired(challenge) => {
+            Ok(LoginResultDto::TwoFactorRequired { challenge })
+        }
+        LoginOutcome::Authenticated(token) => {
+            let raw_sync = client
+                .sync(&token.access_token)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let protected_key = token
+                .key
+                .clone()
+                .or_else(|| raw_sync.profile.key.clone())
+                .ok_or_else(|| "服务端未返回受保护的对称密钥".to_string())?;
+
+            let user_key = decrypt_user_key(&protected_key, &master_key)
+                .map_err(|e| format!("主密钥解密对称密钥失败: {e}"))?;
+
+            let synced_at = chrono::Utc::now().to_rfc3339();
+            let meta = StoredAccountMeta {
+                server_url: endpoints.base_url.clone(),
+                email: req.email.trim().to_lowercase(),
+                device_id,
+                kdf: token.kdf.unwrap_or(prelogin.kdf),
+                kdf_iterations: token.kdf_iterations.unwrap_or(prelogin.kdf_iterations),
+                kdf_memory: token.kdf_memory.or(prelogin.kdf_memory),
+                kdf_parallelism: token.kdf_parallelism.or(prelogin.kdf_parallelism),
+                protected_key,
+                refresh_token: token.refresh_token.clone(),
+                api_client_id: None,
+                encrypted_client_secret: None,
+                accept_invalid_certs: accept_invalid,
+                synced_at: Some(synced_at.clone()),
+            };
+
+            let raw_sync_json =
+                serde_json::to_string(&raw_sync).map_err(|e| e.to_string())?;
+            let store = state.open_store()?;
+            store
+                .save_account(&meta, Some(&raw_sync_json))
+                .map_err(|e| e.to_string())?;
+
+            let snapshot = decrypt_sync_response(
+                &raw_sync,
+                &user_key,
+                &endpoints.base_url,
+                Some(synced_at),
+            )
+            .map_err(|e| e.to_string())?;
+
+            let mut guard = state.session.lock().await;
+            *guard = Some(UnlockedSession {
+                meta,
+                user_key,
+                access_token: Some(token.access_token),
+                snapshot: snapshot.clone(),
+            });
+
+            Ok(LoginResultDto::Unlocked { snapshot })
+        }
+    }
+}
+
+pub async fn perform_login_api_key(
+    state: &AppState,
+    req: LoginApiKeyRequestDto,
+) -> Result<VaultSnapshot, String> {
+    let accept_invalid = req.accept_invalid_certs.unwrap_or(false);
+    let endpoints = ServerEndpoints::from_input(&req.server_url).map_err(|e| e.to_string())?;
+    let client =
+        BitwardenClient::new(endpoints.clone(), accept_invalid).map_err(|e| e.to_string())?;
+
+    let device_id = state
+        .open_store()
+        .ok()
+        .and_then(|s| s.load_account().ok().flatten())
+        .map(|(m, _)| m.device_id)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let token = client
+        .login_with_api_key(&req.client_id, &req.client_secret, &device_id)
+        .await
+        .map_err(|e| format!("API Key 认证失败：{e}"))?;
+
+    let raw_sync = client
+        .sync(&token.access_token)
+        .await
+        .map_err(|e| format!("拉取密码库失败：{e}"))?;
+
+    let email = raw_sync.profile.email.trim().to_lowercase();
+    let (kdf, kdf_iterations, kdf_memory, kdf_parallelism) =
+        if let (Some(k), Some(iters)) = (token.kdf, token.kdf_iterations) {
+            (k, iters, token.kdf_memory, token.kdf_parallelism)
+        } else {
+            let pre = client.prelogin(&email).await.map_err(|e| e.to_string())?;
+            (
+                pre.kdf,
+                pre.kdf_iterations,
+                pre.kdf_memory,
+                pre.kdf_parallelism,
+            )
+        };
+
+    let kdf_cfg = build_kdf_config(kdf, kdf_iterations, kdf_memory, kdf_parallelism)
+        .map_err(|e| e.to_string())?;
+
+    let protected_key = token
+        .key
+        .clone()
+        .or_else(|| raw_sync.profile.key.clone())
+        .ok_or_else(|| "服务端未返回受保护的对称密钥".to_string())?;
+
+    let email_clone = email.clone();
+    let password_clone = req.master_password.clone();
+    let protected_key_clone = protected_key.clone();
+    let user_key = tokio::task::spawn_blocking(move || {
+        let mk = derive_master_key(&email_clone, &password_clone, kdf_cfg)?;
+        decrypt_user_key(&protected_key_clone, &mk)
+    })
+    .await
+    .map_err(|e| format!("密钥派生线程异常: {e}"))?
+    .map_err(|_| "主密码错误，无法解密密码库（API Key 有效，请核对主密码）".to_string())?;
+
+    // 使用用户对称密钥加密 Client Secret 后落盘，避免明文泄露，同时支持解锁后静默刷新 Token
+    let encrypted_secret =
+        encrypt_string(req.client_secret.trim(), &user_key).map_err(|e| e.to_string())?;
+
+    let synced_at = chrono::Utc::now().to_rfc3339();
+    let meta = StoredAccountMeta {
+        server_url: endpoints.base_url.clone(),
+        email,
+        device_id,
+        kdf,
+        kdf_iterations,
+        kdf_memory,
+        kdf_parallelism,
+        protected_key,
+        refresh_token: token.refresh_token.clone(),
+        api_client_id: Some(req.client_id.trim().to_string()),
+        encrypted_client_secret: Some(encrypted_secret),
+        accept_invalid_certs: accept_invalid,
+        synced_at: Some(synced_at.clone()),
+    };
+
+    let raw_sync_json = serde_json::to_string(&raw_sync).map_err(|e| e.to_string())?;
+    let store = state.open_store()?;
+    store
+        .save_account(&meta, Some(&raw_sync_json))
+        .map_err(|e| e.to_string())?;
+
+    let snapshot = decrypt_sync_response(&raw_sync, &user_key, &endpoints.base_url, Some(synced_at))
+        .map_err(|e| e.to_string())?;
+
+    let mut guard = state.session.lock().await;
+    *guard = Some(UnlockedSession {
+        meta,
+        user_key,
+        access_token: Some(token.access_token),
+        snapshot: snapshot.clone(),
+    });
+
+    Ok(snapshot)
+}
+
+pub async fn perform_unlock(
+    state: &AppState,
+    master_password: String,
+) -> Result<VaultSnapshot, String> {
+    let store = state.open_store()?;
+    let (meta, raw_sync_json) = store
+        .load_account()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "尚未登录任何账号".to_string())?;
+
+    let kdf_cfg = build_kdf_config(
+        meta.kdf,
+        meta.kdf_iterations,
+        meta.kdf_memory,
+        meta.kdf_parallelism,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let email = meta.email.clone();
+    let protected_key = meta.protected_key.clone();
+    let user_key = tokio::task::spawn_blocking(move || {
+        let mk = derive_master_key(&email, &master_password, kdf_cfg)?;
+        decrypt_user_key(&protected_key, &mk)
+    })
+    .await
+    .map_err(|e| format!("解锁线程异常: {e}"))?
+    .map_err(|_| "主密码错误，无法解锁本地密码库".to_string())?;
+
+    let raw_sync: RawSyncResponse = match raw_sync_json {
+        Some(json) => serde_json::from_str(&json).map_err(|e| e.to_string())?,
+        None => return Err("本地尚无同步缓存，请重新登录同步".into()),
+    };
+
+    let snapshot = decrypt_sync_response(
+        &raw_sync,
+        &user_key,
+        &meta.server_url,
+        meta.synced_at.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut guard = state.session.lock().await;
+    *guard = Some(UnlockedSession {
+        meta,
+        user_key,
+        access_token: None,
+        snapshot: snapshot.clone(),
+    });
+    drop(guard);
+
+    // 用主密码解锁成功后，自动重置 PIN 错误次数计数
+    if let Some(mut pin_payload) = state.load_pin_payload() {
+        if pin_payload.failed_attempts > 0 {
+            pin_payload.failed_attempts = 0;
+            let _ = state.save_pin_payload(&pin_payload);
+        }
+    }
+
+    Ok(snapshot)
+}
+
+pub async fn perform_set_pin(
+    state: &AppState,
+    master_password: String,
+    pin: String,
+    policy: PinPolicy,
+) -> Result<PinStatusDto, String> {
+    let meta = {
+        let guard = state.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "请先解锁密码库再设置快速 PIN".to_string())?;
+        session.meta.clone()
+    };
+
+    let kdf_cfg = build_kdf_config(
+        meta.kdf,
+        meta.kdf_iterations,
+        meta.kdf_memory,
+        meta.kdf_parallelism,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let email = meta.email.clone();
+    let protected_key = meta.protected_key.clone();
+
+    let payload = tokio::task::spawn_blocking(move || {
+        // 先用主密码进行真实密码学核验，防止他人趁解锁态篡改 PIN
+        let mk = derive_master_key(&email, &master_password, kdf_cfg)
+            .map_err(|e| e.to_string())?;
+        let verified_user_key = decrypt_user_key(&protected_key, &mk)
+            .map_err(|_| "主密码验证失败，请核对当前主密码后再试".to_string())?;
+        seal_user_key_with_pin(&verified_user_key, &pin, policy).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PIN 封装线程异常: {e}"))??;
+
+    state.save_pin_payload(&payload)?;
+    Ok(state.get_pin_status())
+}
+
+pub fn perform_update_pin_policy(state: &AppState, policy: PinPolicy) -> Result<PinStatusDto, String> {
+    let sanitized = PinPolicy {
+        max_attempts: policy.max_attempts.clamp(1, 20),
+        require_master_on_restart: policy.require_master_on_restart,
+        min_length: policy.min_length.clamp(4, 32),
+    };
+    if let Some(mut payload) = state.load_pin_payload() {
+        payload.policy = sanitized;
+        if payload.failed_attempts >= payload.policy.max_attempts {
+            payload.failed_attempts = 0;
+        }
+        state.save_pin_payload(&payload)?;
+    } else {
+        state.save_default_pin_policy(&sanitized)?;
+    }
+    Ok(state.get_pin_status())
+}
+
+pub async fn perform_unlock_with_pin(
+    state: &AppState,
+    pin: String,
+) -> Result<VaultSnapshot, String> {
+    let mut payload = state
+        .load_pin_payload()
+        .ok_or_else(|| "当前未启用快速 PIN（或已设置重启后需用主密码），请使用主密码解锁".to_string())?;
+
+    if payload.failed_attempts >= payload.policy.max_attempts {
+        let _ = state.clear_pin();
+        return Err("PIN 错误次数已达上限，已自动清除本地 PIN，请使用主密码解锁".into());
+    }
+
+    let payload_clone = payload.clone();
+    let unseal_res = tokio::task::spawn_blocking(move || unseal_user_key_with_pin(&payload_clone, &pin))
+        .await
+        .map_err(|e| format!("PIN 解封线程异常: {e}"))?;
+
+    let user_key = match unseal_res {
+        Ok(k) => {
+            if payload.failed_attempts > 0 {
+                payload.failed_attempts = 0;
+                let _ = state.save_pin_payload(&payload);
+            }
+            k
+        }
+        Err(_) => {
+            payload.failed_attempts = payload.failed_attempts.saturating_add(1);
+            if payload.failed_attempts >= payload.policy.max_attempts {
+                let _ = state.clear_pin();
+                return Err(format!(
+                    "PIN 连续错误已达 {} 次上限，已自动销毁本地 PIN，请改用主密码解锁",
+                    payload.policy.max_attempts
+                ));
+            }
+            let remaining = payload
+                .policy
+                .max_attempts
+                .saturating_sub(payload.failed_attempts);
+            let _ = state.save_pin_payload(&payload);
+            return Err(format!("PIN 不正确（还可尝试 {remaining} 次，超限将自动清除 PIN）"));
+        }
+    };
+
+    let store = state.open_store()?;
+    let (meta, raw_sync_json) = store
+        .load_account()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "尚未登录任何账号".to_string())?;
+
+    let raw_sync: RawSyncResponse = match raw_sync_json {
+        Some(json) => serde_json::from_str(&json).map_err(|e| e.to_string())?,
+        None => return Err("本地尚无同步缓存，请重新登录同步".into()),
+    };
+
+    let snapshot = decrypt_sync_response(
+        &raw_sync,
+        &user_key,
+        &meta.server_url,
+        meta.synced_at.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut guard = state.session.lock().await;
+    *guard = Some(UnlockedSession {
+        meta,
+        user_key,
+        access_token: None,
+        snapshot: snapshot.clone(),
+    });
+
+    Ok(snapshot)
+}
+
+pub async fn perform_enable_winhello(
+    state: &AppState,
+    master_password: String,
+    parent_hwnd: isize,
+) -> Result<WinHelloStatusDto, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (state, master_password, parent_hwnd);
+        return Err("当前平台不支持 Windows Hello".into());
+    }
+
+    #[cfg(windows)]
+    {
+        let (available, reason) = win_hello::check_availability();
+        if !available {
+            return Err(reason);
+        }
+
+        let meta = {
+            let guard = state.session.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| "请先解锁密码库再启用 Windows Hello".to_string())?;
+            session.meta.clone()
+        };
+
+        let kdf_cfg = build_kdf_config(
+            meta.kdf,
+            meta.kdf_iterations,
+            meta.kdf_memory,
+            meta.kdf_parallelism,
+        )
+        .map_err(|e| e.to_string())?;
+        let email = meta.email.clone();
+        let protected_key = meta.protected_key.clone();
+
+        // 1. 先核验主密码真实正确性（防止解锁态下被他人私自绑定）
+        let verified_key = tokio::task::spawn_blocking(move || {
+            let mk = derive_master_key(&email, &master_password, kdf_cfg)
+                .map_err(|e| e.to_string())?;
+            decrypt_user_key(&protected_key, &mk)
+                .map_err(|_| "主密码验证失败，请核对当前主密码后再试".to_string())
+        })
+        .await
+        .map_err(|e| format!("主密码核验线程异常: {e}"))??;
+
+        // 2. 绑定当前窗口 HWND，唤起系统原生 Windows Hello 弹窗确认本人生物识别/系统 PIN
+        tokio::task::spawn_blocking(move || {
+            win_hello::request_verification_for_window(
+                parent_hwnd,
+                "验证你的身份以启用 LiteWarden Windows Hello 解锁",
+            )
+        })
+        .await
+        .map_err(|e| format!("Windows Hello 验证线程异常: {e}"))??;
+
+        // 3. 使用当前 Windows 用户 DPAPI 封装 user_key，绝不存明文主密码
+        let raw_bytes = Zeroizing::new(verified_key.to_bytes());
+        let sealed = dpapi::protect_bytes(&raw_bytes)?;
+        let encoded = BASE64.encode(&sealed);
+
+        let store = state.open_store()?;
+        store
+            .set_setting("winhello_protected_key", &encoded)
+            .map_err(|e| e.to_string())?;
+
+        Ok(state.get_winhello_status())
+    }
+}
+
+pub async fn perform_unlock_with_winhello(
+    state: &AppState,
+    parent_hwnd: isize,
+) -> Result<VaultSnapshot, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (state, parent_hwnd);
+        return Err("当前平台不支持 Windows Hello".into());
+    }
+
+    #[cfg(windows)]
+    {
+        let store = state.open_store()?;
+        let encoded = store
+            .get_setting("winhello_protected_key")
+            .map_err(|e| e.to_string())?
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "尚未启用 Windows Hello 解锁，请使用主密码或 PIN 解锁".to_string())?;
+
+        // 先通过系统原生 Windows Hello 生物识别/PIN 校验，通过后才允许 DPAPI 解封密钥
+        tokio::task::spawn_blocking(move || {
+            win_hello::request_verification_for_window(
+                parent_hwnd,
+                "验证你的身份以解锁 LiteWarden 密码库",
+            )
+        })
+        .await
+        .map_err(|e| format!("Windows Hello 验证线程异常: {e}"))??;
+
+        let sealed = BASE64
+            .decode(encoded.as_bytes())
+            .map_err(|e| format!("Windows Hello 密钥格式异常: {e}"))?;
+        let plain_bytes = Zeroizing::new(dpapi::unprotect_bytes(&sealed)?);
+        let user_key = SymmetricKey::from_bytes(&plain_bytes).map_err(|e| e.to_string())?;
+
+        let (meta, raw_sync_json) = store
+            .load_account()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "尚未登录任何账号".to_string())?;
+
+        let raw_sync: RawSyncResponse = match raw_sync_json {
+            Some(json) => serde_json::from_str(&json).map_err(|e| e.to_string())?,
+            None => return Err("本地尚无同步缓存，请重新登录同步".into()),
+        };
+
+        let snapshot = decrypt_sync_response(
+            &raw_sync,
+            &user_key,
+            &meta.server_url,
+            meta.synced_at.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut guard = state.session.lock().await;
+        *guard = Some(UnlockedSession {
+            meta,
+            user_key,
+            access_token: None,
+            snapshot: snapshot.clone(),
+        });
+
+        Ok(snapshot)
+    }
+}
+
+async fn acquire_fresh_token(
+    client: &BitwardenClient,
+    meta: &StoredAccountMeta,
+    refresh_token: Option<&str>,
+    user_key: &SymmetricKey,
+) -> Result<litewarden_core::models::TokenSuccessResponse, String> {
+    if let Some(rt) = refresh_token {
+        return client.refresh_token(rt).await.map_err(|e| e.to_string());
+    }
+    if let (Some(cid), Some(enc_secret)) = (
+        meta.api_client_id.as_deref(),
+        meta.encrypted_client_secret.as_deref(),
+    ) {
+        let secret = decrypt_string(enc_secret, user_key).map_err(|e| e.to_string())?;
+        return client
+            .login_with_api_key(cid, &secret, &meta.device_id)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    Err("登录凭证已过期，请退出后重新登录".to_string())
+}
+
+pub async fn perform_sync(state: &AppState) -> Result<VaultSnapshot, String> {
+    let (meta, user_key, existing_access_token) = {
+        let guard = state.session.lock().await;
+        let session = guard.as_ref().ok_or_else(|| "密码库处于锁定状态".to_string())?;
+        (
+            session.meta.clone(),
+            session.user_key.clone(),
+            session.access_token.clone(),
+        )
+    };
+
+    let endpoints = ServerEndpoints::from_input(&meta.server_url).map_err(|e| e.to_string())?;
+    let client = BitwardenClient::new(endpoints.clone(), meta.accept_invalid_certs)
+        .map_err(|e| e.to_string())?;
+
+    let mut access_token = existing_access_token;
+    let mut updated_refresh_token = meta.refresh_token.clone();
+
+    // 若当前无有效 access_token，优先用 refresh_token 或加密存储的 API Key 静默换取
+    if access_token.is_none() {
+        let refreshed =
+            acquire_fresh_token(&client, &meta, updated_refresh_token.as_deref(), &user_key)
+                .await?;
+        access_token = Some(refreshed.access_token);
+        if refreshed.refresh_token.is_some() {
+            updated_refresh_token = refreshed.refresh_token;
+        }
+    }
+
+    let token_str = access_token.as_deref().unwrap();
+    let raw_sync = match client.sync(token_str).await {
+        Ok(res) => res,
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            let refreshed = acquire_fresh_token(
+                &client,
+                &meta,
+                updated_refresh_token.as_deref(),
+                &user_key,
+            )
+            .await?;
+            access_token = Some(refreshed.access_token.clone());
+            if refreshed.refresh_token.is_some() {
+                updated_refresh_token = refreshed.refresh_token;
+            }
+            client
+                .sync(&refreshed.access_token)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let synced_at = chrono::Utc::now().to_rfc3339();
+    let mut new_meta = meta;
+    new_meta.refresh_token = updated_refresh_token;
+    new_meta.synced_at = Some(synced_at.clone());
+
+    let raw_sync_json = serde_json::to_string(&raw_sync).map_err(|e| e.to_string())?;
+    let store = state.open_store()?;
+    store
+        .save_account(&new_meta, Some(&raw_sync_json))
+        .map_err(|e| e.to_string())?;
+
+    let snapshot = decrypt_sync_response(&raw_sync, &user_key, &new_meta.server_url, Some(synced_at))
+        .map_err(|e| e.to_string())?;
+
+    let mut guard = state.session.lock().await;
+    if let Some(session) = guard.as_mut() {
+        session.meta = new_meta;
+        session.access_token = access_token;
+        session.snapshot = snapshot.clone();
+    }
+
+    Ok(snapshot)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CipherMutationResultDto {
+    pub snapshot: VaultSnapshot,
+    pub cipher_id: String,
+}
+
+struct AuthedWriteCtx {
+    client: BitwardenClient,
+    meta: StoredAccountMeta,
+    user_key: SymmetricKey,
+    access_token: String,
+}
+
+async fn prepare_authed_write(state: &AppState) -> Result<AuthedWriteCtx, String> {
+    let (mut meta, user_key, existing_access_token) = {
+        let guard = state.session.lock().await;
+        let session = guard.as_ref().ok_or_else(|| "密码库处于锁定状态".to_string())?;
+        (
+            session.meta.clone(),
+            session.user_key.clone(),
+            session.access_token.clone(),
+        )
+    };
+
+    let endpoints = ServerEndpoints::from_input(&meta.server_url).map_err(|e| e.to_string())?;
+    let client =
+        BitwardenClient::new(endpoints, meta.accept_invalid_certs).map_err(|e| e.to_string())?;
+
+    let access_token = match existing_access_token {
+        Some(t) => t,
+        None => {
+            let refreshed =
+                acquire_fresh_token(&client, &meta, meta.refresh_token.as_deref(), &user_key)
+                    .await?;
+            if refreshed.refresh_token.is_some() {
+                meta.refresh_token = refreshed.refresh_token;
+            }
+            refreshed.access_token
+        }
+    };
+
+    Ok(AuthedWriteCtx {
+        client,
+        meta,
+        user_key,
+        access_token,
+    })
+}
+
+async fn refresh_write_token(ctx: &mut AuthedWriteCtx) -> Result<(), String> {
+    let refreshed = acquire_fresh_token(
+        &ctx.client,
+        &ctx.meta,
+        ctx.meta.refresh_token.as_deref(),
+        &ctx.user_key,
+    )
+    .await?;
+    ctx.access_token = refreshed.access_token;
+    if refreshed.refresh_token.is_some() {
+        ctx.meta.refresh_token = refreshed.refresh_token;
+    }
+    Ok(())
+}
+
+fn load_cached_raw_sync(state: &AppState) -> Result<RawSyncResponse, String> {
+    let store = state.open_store()?;
+    let (_, raw_json) = store
+        .load_account()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "尚未登录任何账号".to_string())?;
+    let json = raw_json.ok_or_else(|| "本地缓存为空，请先执行一次同步".to_string())?;
+    serde_json::from_str(&json).map_err(|e| format!("解析本地缓存失败: {e}"))
+}
+
+async fn commit_raw_sync_mutation(
+    state: &AppState,
+    ctx: AuthedWriteCtx,
+    raw_sync: RawSyncResponse,
+) -> Result<VaultSnapshot, String> {
+    let synced_at = chrono::Utc::now().to_rfc3339();
+    let mut new_meta = ctx.meta;
+    new_meta.synced_at = Some(synced_at.clone());
+
+    let raw_sync_json = serde_json::to_string(&raw_sync).map_err(|e| e.to_string())?;
+    let store = state.open_store()?;
+    store
+        .save_account(&new_meta, Some(&raw_sync_json))
+        .map_err(|e| e.to_string())?;
+
+    let snapshot =
+        decrypt_sync_response(&raw_sync, &ctx.user_key, &new_meta.server_url, Some(synced_at))
+            .map_err(|e| e.to_string())?;
+
+    let mut guard = state.session.lock().await;
+    if let Some(session) = guard.as_mut() {
+        session.meta = new_meta;
+        session.access_token = Some(ctx.access_token);
+        session.snapshot = snapshot.clone();
+    }
+
+    Ok(snapshot)
+}
+
+pub async fn perform_create_cipher(
+    state: &AppState,
+    input: CipherWriteInput,
+) -> Result<CipherMutationResultDto, String> {
+    let mut ctx = prepare_authed_write(state).await?;
+    let payload = encrypt_cipher_for_create(&input, &ctx.user_key).map_err(|e| e.to_string())?;
+
+    let created = match ctx.client.create_cipher(&ctx.access_token, &payload).await {
+        Ok(c) => c,
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(&mut ctx).await?;
+            ctx.client
+                .create_cipher(&ctx.access_token, &payload)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let new_id = created.id.clone();
+    let mut raw_sync = load_cached_raw_sync(state)?;
+    raw_sync.ciphers.push(created);
+    let snapshot = commit_raw_sync_mutation(state, ctx, raw_sync).await?;
+    Ok(CipherMutationResultDto {
+        snapshot,
+        cipher_id: new_id,
+    })
+}
+
+async fn fetch_latest_raw_cipher(
+    ctx: &mut AuthedWriteCtx,
+    cipher_id: &str,
+) -> Result<litewarden_core::models::RawCipher, String> {
+    match ctx.client.get_cipher(&ctx.access_token, cipher_id).await {
+        Ok(c) => Ok(c),
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(ctx).await?;
+            ctx.client
+                .get_cipher(&ctx.access_token, cipher_id)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub async fn perform_update_cipher(
+    state: &AppState,
+    cipher_id: String,
+    input: CipherWriteInput,
+) -> Result<VaultSnapshot, String> {
+    let mut ctx = prepare_authed_write(state).await?;
+    let mut raw_sync = load_cached_raw_sync(state)?;
+
+    // 写回前先从云端拉取最新单条记录，确保 revisionDate、Passkey 与其他设备修改绝不被旧缓存覆盖
+    let latest_existing = match fetch_latest_raw_cipher(&mut ctx, &cipher_id).await {
+        Ok(c) => c,
+        Err(_) => raw_sync
+            .ciphers
+            .iter()
+            .find(|c| c.id == cipher_id)
+            .cloned()
+            .ok_or_else(|| "找不到要修改的条目，请先同步刷新".to_string())?,
+    };
+
+    let encrypted = encrypt_cipher_for_update(&latest_existing, &input, &ctx.user_key)
+        .map_err(|e| e.to_string())?;
+    let req_body = build_cipher_update_request(&encrypted);
+
+    let updated = match ctx
+        .client
+        .update_cipher(&ctx.access_token, &cipher_id, &req_body)
+        .await
+    {
+        Ok(c) => c,
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(&mut ctx).await?;
+            ctx.client
+                .update_cipher(&ctx.access_token, &cipher_id, &req_body)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    if let Some(pos) = raw_sync.ciphers.iter().position(|c| c.id == cipher_id) {
+        raw_sync.ciphers[pos] = updated;
+    } else {
+        raw_sync.ciphers.push(updated);
+    }
+    commit_raw_sync_mutation(state, ctx, raw_sync).await
+}
+
+pub async fn perform_toggle_cipher_favorite(
+    state: &AppState,
+    cipher_id: String,
+    favorite: bool,
+) -> Result<VaultSnapshot, String> {
+    let mut ctx = prepare_authed_write(state).await?;
+    let mut raw_sync = load_cached_raw_sync(state)?;
+
+    let mut latest_existing = match fetch_latest_raw_cipher(&mut ctx, &cipher_id).await {
+        Ok(c) => c,
+        Err(_) => raw_sync
+            .ciphers
+            .iter()
+            .find(|c| c.id == cipher_id)
+            .cloned()
+            .ok_or_else(|| "找不到指定条目".to_string())?,
+    };
+
+    if latest_existing.organization_id.is_some() {
+        return Err("组织共享条目当前处于只读保护模式，暂不支持修改".into());
+    }
+
+    latest_existing.favorite = favorite;
+    let req_body = build_cipher_update_request(&latest_existing);
+
+    let updated = match ctx
+        .client
+        .update_cipher(&ctx.access_token, &cipher_id, &req_body)
+        .await
+    {
+        Ok(c) => c,
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(&mut ctx).await?;
+            ctx.client
+                .update_cipher(&ctx.access_token, &cipher_id, &req_body)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    if let Some(pos) = raw_sync.ciphers.iter().position(|c| c.id == cipher_id) {
+        raw_sync.ciphers[pos] = updated;
+    } else {
+        raw_sync.ciphers.push(updated);
+    }
+    commit_raw_sync_mutation(state, ctx, raw_sync).await
+}
+
+pub async fn perform_soft_delete_cipher(
+    state: &AppState,
+    cipher_id: String,
+) -> Result<VaultSnapshot, String> {
+    let mut ctx = prepare_authed_write(state).await?;
+    let mut raw_sync = load_cached_raw_sync(state)?;
+    let existing_idx = raw_sync
+        .ciphers
+        .iter()
+        .position(|c| c.id == cipher_id)
+        .ok_or_else(|| "找不到指定条目".to_string())?;
+
+    if raw_sync.ciphers[existing_idx].organization_id.is_some() {
+        return Err("组织共享条目当前处于只读保护模式，暂不支持删除".into());
+    }
+
+    match ctx.client.soft_delete_cipher(&ctx.access_token, &cipher_id).await {
+        Ok(()) => {}
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(&mut ctx).await?;
+            ctx.client
+                .soft_delete_cipher(&ctx.access_token, &cipher_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+
+    raw_sync.ciphers[existing_idx].deleted_date = Some(chrono::Utc::now().to_rfc3339());
+    commit_raw_sync_mutation(state, ctx, raw_sync).await
+}
+
+pub async fn perform_restore_cipher(
+    state: &AppState,
+    cipher_id: String,
+) -> Result<VaultSnapshot, String> {
+    let mut ctx = prepare_authed_write(state).await?;
+    let mut raw_sync = load_cached_raw_sync(state)?;
+    let existing_idx = raw_sync
+        .ciphers
+        .iter()
+        .position(|c| c.id == cipher_id)
+        .ok_or_else(|| "找不到指定条目".to_string())?;
+
+    let restored = match ctx.client.restore_cipher(&ctx.access_token, &cipher_id).await {
+        Ok(c) => c,
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(&mut ctx).await?;
+            ctx.client
+                .restore_cipher(&ctx.access_token, &cipher_id)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    raw_sync.ciphers[existing_idx] = restored;
+    commit_raw_sync_mutation(state, ctx, raw_sync).await
+}
+
+pub async fn perform_permanent_delete_cipher(
+    state: &AppState,
+    cipher_id: String,
+) -> Result<VaultSnapshot, String> {
+    let mut ctx = prepare_authed_write(state).await?;
+    let mut raw_sync = load_cached_raw_sync(state)?;
+    let existing_idx = raw_sync
+        .ciphers
+        .iter()
+        .position(|c| c.id == cipher_id)
+        .ok_or_else(|| "找不到指定条目".to_string())?;
+
+    if raw_sync.ciphers[existing_idx].organization_id.is_some() {
+        return Err("组织共享条目当前处于只读保护模式，暂不支持删除".into());
+    }
+    if raw_sync.ciphers[existing_idx].deleted_date.is_none() {
+        return Err("为防止误删，请先将条目移入回收站后再永久删除".into());
+    }
+
+    match ctx
+        .client
+        .permanent_delete_cipher(&ctx.access_token, &cipher_id)
+        .await
+    {
+        Ok(()) => {}
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(&mut ctx).await?;
+            ctx.client
+                .permanent_delete_cipher(&ctx.access_token, &cipher_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+
+    raw_sync.ciphers.remove(existing_idx);
+    commit_raw_sync_mutation(state, ctx, raw_sync).await
+}
+
+pub async fn perform_create_folder(state: &AppState, name: String) -> Result<VaultSnapshot, String> {
+    let mut ctx = prepare_authed_write(state).await?;
+    let enc_name = encrypt_folder_name(&name, &ctx.user_key).map_err(|e| e.to_string())?;
+
+    let created = match ctx.client.create_folder(&ctx.access_token, &enc_name).await {
+        Ok(f) => f,
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(&mut ctx).await?;
+            ctx.client
+                .create_folder(&ctx.access_token, &enc_name)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let mut raw_sync = load_cached_raw_sync(state)?;
+    raw_sync.folders.push(created);
+    commit_raw_sync_mutation(state, ctx, raw_sync).await
+}
+
+pub async fn perform_rename_folder(
+    state: &AppState,
+    folder_id: String,
+    name: String,
+) -> Result<VaultSnapshot, String> {
+    let mut ctx = prepare_authed_write(state).await?;
+    let enc_name = encrypt_folder_name(&name, &ctx.user_key).map_err(|e| e.to_string())?;
+
+    let updated = match ctx
+        .client
+        .update_folder(&ctx.access_token, &folder_id, &enc_name)
+        .await
+    {
+        Ok(f) => f,
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(&mut ctx).await?;
+            ctx.client
+                .update_folder(&ctx.access_token, &folder_id, &enc_name)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let mut raw_sync = load_cached_raw_sync(state)?;
+    if let Some(pos) = raw_sync.folders.iter().position(|f| f.id == folder_id) {
+        raw_sync.folders[pos] = updated;
+    } else {
+        raw_sync.folders.push(updated);
+    }
+    commit_raw_sync_mutation(state, ctx, raw_sync).await
+}
+
+pub async fn perform_delete_folder(
+    state: &AppState,
+    folder_id: String,
+) -> Result<VaultSnapshot, String> {
+    let mut ctx = prepare_authed_write(state).await?;
+
+    match ctx.client.delete_folder(&ctx.access_token, &folder_id).await {
+        Ok(()) => {}
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(&mut ctx).await?;
+            ctx.client
+                .delete_folder(&ctx.access_token, &folder_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+
+    let mut raw_sync = load_cached_raw_sync(state)?;
+    raw_sync.folders.retain(|f| f.id != folder_id);
+    for cipher in &mut raw_sync.ciphers {
+        if cipher.folder_id.as_deref() == Some(folder_id.as_str()) {
+            cipher.folder_id = None;
+        }
+    }
+    commit_raw_sync_mutation(state, ctx, raw_sync).await
+}
+
+/// 零写入本地密码学自检：从本地密文缓存解封真实 Passkey 私钥，跑通一次 W3C WebAuthn ES256 签名与验签后立即内存清零
+/// 解密某条 RawCipher 实际使用的有效对称密钥（自动处理组织密钥与独立 cipher.key）
+fn resolve_cipher_effective_key(
+    raw_sync: &RawSyncResponse,
+    raw_cipher: &RawCipher,
+    user_key: &SymmetricKey,
+) -> Result<SymmetricKey, String> {
+    let base_key_owned = if let Some(org_id) = raw_cipher.organization_id.as_deref() {
+        let enc_priv = raw_sync
+            .profile
+            .private_key
+            .as_deref()
+            .ok_or_else(|| "缺少用户 RSA 私钥，无法解封组织密钥".to_string())?;
+        let priv_der =
+            Zeroizing::new(decrypt_bytes(enc_priv, user_key).map_err(|e| e.to_string())?);
+        let org = raw_sync
+            .profile
+            .organizations
+            .iter()
+            .find(|o| o.id == org_id)
+            .and_then(|o| o.key.as_deref())
+            .ok_or_else(|| "找不到对应的组织密钥".to_string())?;
+        let org_bytes =
+            Zeroizing::new(decrypt_rsa_bytes(org, &priv_der).map_err(|e| e.to_string())?);
+        Some(SymmetricKey::from_bytes(&org_bytes).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let base_key = base_key_owned.as_ref().unwrap_or(user_key);
+
+    if let Some(enc_ck) = raw_cipher.key.as_deref() {
+        if !enc_ck.is_empty() {
+            let ck_bytes =
+                Zeroizing::new(decrypt_bytes(enc_ck, base_key).map_err(|e| e.to_string())?);
+            return SymmetricKey::from_bytes(&ck_bytes).map_err(|e| e.to_string());
+        }
+    }
+    Ok(base_key.clone())
+}
+
+pub async fn perform_self_test_cipher_passkey(
+    state: &AppState,
+    cipher_id: String,
+    credential_id: String,
+) -> Result<PasskeySelfTestResult, String> {
+    let user_key = {
+        let guard = state.session.lock().await;
+        let session = guard.as_ref().ok_or_else(|| "密码库处于锁定状态".to_string())?;
+        session.user_key.clone()
+    };
+
+    let raw_sync = load_cached_raw_sync(state)?;
+    let raw_cipher = raw_sync
+        .ciphers
+        .iter()
+        .find(|c| c.id == cipher_id)
+        .ok_or_else(|| "找不到指定的密码条目".to_string())?;
+
+    let effective_key = resolve_cipher_effective_key(&raw_sync, raw_cipher, &user_key)?;
+
+    let creds = raw_cipher
+        .login
+        .as_ref()
+        .and_then(|l| l.fido2_credentials.as_ref())
+        .ok_or_else(|| "该条目不包含通行密钥".to_string())?;
+
+    for raw_cred in creds {
+        if let Ok(record) = decrypt_passkey_record(raw_cred, &effective_key) {
+            if record.credential_id == credential_id {
+                return self_test_passkey_record(&record).map_err(|e| e.to_string());
+            }
+        }
+    }
+
+    Err("未能找到或解密指定的通行密钥".into())
+}
+
+/// 从指定条目中移除一条 Passkey 凭据并同步到云端与本地缓存
+pub async fn perform_delete_cipher_passkey(
+    state: &AppState,
+    cipher_id: String,
+    credential_id: String,
+) -> Result<VaultSnapshot, String> {
+    let mut ctx = prepare_authed_write(state).await?;
+    let mut raw_sync = load_cached_raw_sync(state)?;
+    let mut latest = fetch_latest_raw_cipher(&mut ctx, &cipher_id).await?;
+    let effective_key = resolve_cipher_effective_key(&raw_sync, &latest, &ctx.user_key)?;
+
+    let mut removed = false;
+    if let Some(ref mut login) = latest.login {
+        if let Some(ref mut list) = login.fido2_credentials {
+            let before = list.len();
+            list.retain(|raw_cred| {
+                match decrypt_passkey_record(raw_cred, &effective_key) {
+                    Ok(rec) => rec.credential_id != credential_id,
+                    Err(_) => true,
+                }
+            });
+            removed = list.len() < before;
+        }
+    }
+
+    if !removed {
+        return Err("未在当前条目中找到该通行密钥".into());
+    }
+
+    let req_body = build_cipher_update_request(&latest);
+    let updated = match ctx
+        .client
+        .update_cipher(&ctx.access_token, &cipher_id, &req_body)
+        .await
+    {
+        Ok(c) => c,
+        Err(CoreError::ApiError { status: 401, .. }) => {
+            refresh_write_token(&mut ctx).await?;
+            ctx.client
+                .update_cipher(&ctx.access_token, &cipher_id, &req_body)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    if let Some(pos) = raw_sync.ciphers.iter().position(|c| c.id == cipher_id) {
+        raw_sync.ciphers[pos] = updated;
+    }
+    commit_raw_sync_mutation(state, ctx, raw_sync).await
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct PluginCredentialMeta {
+    pub credential_id_bytes: Vec<u8>,
+    pub rp_id: String,
+    pub rp_name: String,
+    pub user_id_bytes: Vec<u8>,
+    pub user_name: String,
+    pub user_display_name: String,
+}
+
+#[cfg(windows)]
+pub struct PluginAssertionOutput {
+    pub credential_id_bytes: Vec<u8>,
+    pub user_handle_bytes: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub signature_der: Vec<u8>,
+    pub user_name: String,
+    pub user_display_name: String,
+}
+
+#[cfg(windows)]
+pub async fn is_vault_unlocked(state: &AppState) -> bool {
+    state.session.lock().await.is_some()
+}
+
+#[cfg(windows)]
+pub async fn collect_plugin_passkey_metadata(
+    state: &AppState,
+) -> Result<Vec<PluginCredentialMeta>, String> {
+    let user_key = {
+        let guard = state.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "密码库处于锁定状态".to_string())?;
+        session.user_key.clone()
+    };
+
+    let raw_sync = load_cached_raw_sync(state)?;
+    let mut out = Vec::new();
+    for raw_cipher in &raw_sync.ciphers {
+        if raw_cipher.deleted_date.is_some() || raw_cipher.cipher_type != 1 {
+            continue;
+        }
+        let Some(creds) = raw_cipher
+            .login
+            .as_ref()
+            .and_then(|l| l.fido2_credentials.as_ref())
+        else {
+            continue;
+        };
+        if creds.is_empty() {
+            continue;
+        }
+        let Ok(eff_key) = resolve_cipher_effective_key(&raw_sync, raw_cipher, &user_key) else {
+            continue;
+        };
+        for raw_cred in creds {
+            if let Ok(rec) = decrypt_passkey_record(raw_cred, &eff_key) {
+                let cred_bytes = credential_id_to_bytes(&rec.credential_id);
+                let user_bytes = user_handle_to_bytes(rec.user_handle.as_deref());
+                let user_id_bytes = if user_bytes.is_empty() {
+                    cred_bytes.clone()
+                } else {
+                    user_bytes
+                };
+                let rp_name = rec
+                    .rp_name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| rec.rp_id.clone());
+                let user_name = rec
+                    .user_name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Passkey User".into());
+                let user_display_name = rec
+                    .user_display_name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| user_name.clone());
+                out.push(PluginCredentialMeta {
+                    credential_id_bytes: cred_bytes,
+                    rp_id: rec.rp_id.clone(),
+                    rp_name,
+                    user_id_bytes,
+                    user_name,
+                    user_display_name,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+pub async fn sign_passkey_for_plugin(
+    state: &AppState,
+    rp_id: &str,
+    client_data_hash: &[u8],
+    allowed_cred_ids: &[Vec<u8>],
+) -> Result<PluginAssertionOutput, String> {
+    let user_key = {
+        let guard = state.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "密码库处于锁定状态，请先解锁 LiteWarden".to_string())?;
+        session.user_key.clone()
+    };
+
+    let raw_sync = load_cached_raw_sync(state)?;
+    for raw_cipher in &raw_sync.ciphers {
+        if raw_cipher.deleted_date.is_some() || raw_cipher.cipher_type != 1 {
+            continue;
+        }
+        let Some(creds) = raw_cipher
+            .login
+            .as_ref()
+            .and_then(|l| l.fido2_credentials.as_ref())
+        else {
+            continue;
+        };
+        if creds.is_empty() {
+            continue;
+        }
+        let Ok(eff_key) = resolve_cipher_effective_key(&raw_sync, raw_cipher, &user_key) else {
+            continue;
+        };
+
+        for raw_cred in creds {
+            let Ok(rec) = decrypt_passkey_record(raw_cred, &eff_key) else {
+                continue;
+            };
+            if !rec.rp_id.eq_ignore_ascii_case(rp_id) {
+                continue;
+            }
+            let cred_bytes = credential_id_to_bytes(&rec.credential_id);
+            if !allowed_cred_ids.is_empty()
+                && !allowed_cred_ids.iter().any(|allowed| allowed == &cred_bytes)
+            {
+                continue;
+            }
+
+            let signed = sign_assertion(
+                &rec,
+                &SignAssertionRequest {
+                    rp_id: rp_id.to_string(),
+                    challenge_b64url: String::new(),
+                    origin: format!("https://{rp_id}"),
+                    client_data_hash: Some(client_data_hash.to_vec()),
+                    user_verified: true,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+            let user_handle_bytes = user_handle_to_bytes(rec.user_handle.as_deref());
+            let user_name = rec.user_name.clone().unwrap_or_default();
+            let user_display_name = rec
+                .user_display_name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| user_name.clone());
+
+            return Ok(PluginAssertionOutput {
+                credential_id_bytes: cred_bytes,
+                user_handle_bytes,
+                authenticator_data: signed.authenticator_data,
+                signature_der: signed.signature_der,
+                user_name,
+                user_display_name,
+            });
+        }
+    }
+
+    Err(format!("密码库中未找到适用于 {rp_id} 的通行密钥"))
+}
+
+#[cfg(windows)]
+pub async fn create_passkey_for_plugin(
+    state: &AppState,
+    rp_id: String,
+    rp_name: Option<String>,
+    user_handle_bytes: &[u8],
+    user_name: String,
+    user_display_name: Option<String>,
+    client_data_hash: &[u8],
+) -> Result<(CreatePasskeyResponse, Vec<u8>), String> {
+    let req = CreatePasskeyRequest {
+        rp_id: rp_id.clone(),
+        rp_name: rp_name.clone(),
+        user_handle_b64url: URL_SAFE_NO_PAD.encode(user_handle_bytes),
+        user_name: user_name.clone(),
+        user_display_name: user_display_name.clone(),
+        challenge_b64url: String::new(),
+        origin: format!("https://{rp_id}"),
+        client_data_hash: Some(client_data_hash.to_vec()),
+        discoverable: true,
+        user_verified: true,
+    };
+    let (record, response) = create_passkey(&req).map_err(|e| e.to_string())?;
+    let cred_bytes = credential_id_to_bytes(&record.credential_id);
+
+    // 尝试将新生成的 Passkey 写入个人密码库并加密同步到云端
+    let mut ctx = prepare_authed_write(state).await?;
+    let mut raw_sync = load_cached_raw_sync(state)?;
+
+    let target_cipher_id = {
+        let guard = state.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "密码库处于锁定状态".to_string())?;
+        let rp_lower = rp_id.to_ascii_lowercase();
+        let uname_trimmed = user_name.trim();
+        let uri_matches: Vec<_> = session
+            .snapshot
+            .ciphers
+            .iter()
+            .filter(|c| {
+                !c.deleted
+                    && c.organization_id.is_none()
+                    && c.cipher_type == 1
+                    && c.uris.iter().any(|u| u.to_ascii_lowercase().contains(&rp_lower))
+            })
+            .collect();
+
+        // 1. 优先精确匹配同站点且用户名一致的条目（避免多账号站点串号挂到第一个账号上）
+        let exact_user = if !uname_trimmed.is_empty() {
+            uri_matches.iter().find(|c| {
+                c.username
+                    .as_deref()
+                    .map(|u| u.trim().eq_ignore_ascii_case(uname_trimmed))
+                    .unwrap_or(false)
+            })
+        } else {
+            None
+        };
+
+        // 2. 若无用户名精确匹配：仅当已有条目未填用户名（或本次注册未提供用户名）时才复用
+        exact_user
+            .or_else(|| {
+                if uname_trimmed.is_empty() {
+                    uri_matches.first()
+                } else {
+                    uri_matches
+                        .iter()
+                        .find(|c| c.username.as_deref().map(|u| u.trim().is_empty()).unwrap_or(true))
+                }
+            })
+            .map(|c| c.id.clone())
+    };
+
+    if let Some(cid) = target_cipher_id {
+        let mut latest = fetch_latest_raw_cipher(&mut ctx, &cid).await?;
+        let eff_key = resolve_cipher_effective_key(&raw_sync, &latest, &ctx.user_key)?;
+        let enc_cred = encrypt_passkey_record(&record, &eff_key).map_err(|e| e.to_string())?;
+        if let Some(ref mut login) = latest.login {
+            let list = login.fido2_credentials.get_or_insert_with(Vec::new);
+            list.push(enc_cred);
+        }
+        let req_body = build_cipher_update_request(&latest);
+        let updated = match ctx
+            .client
+            .update_cipher(&ctx.access_token, &cid, &req_body)
+            .await
+        {
+            Ok(c) => c,
+            Err(CoreError::ApiError { status: 401, .. }) => {
+                refresh_write_token(&mut ctx).await?;
+                ctx.client
+                    .update_cipher(&ctx.access_token, &cid, &req_body)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        if let Some(pos) = raw_sync.ciphers.iter().position(|c| c.id == cid) {
+            raw_sync.ciphers[pos] = updated;
+        }
+        let _ = commit_raw_sync_mutation(state, ctx, raw_sync).await?;
+    } else {
+        // 未找到已有登录条目时自动创建一条关联该站点的登录条目
+        let display = rp_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rp_id.clone());
+        let create_input = CipherWriteInput {
+            cipher_type: 1,
+            folder_id: None,
+            name: display,
+            favorite: false,
+            username: if user_name.is_empty() {
+                None
+            } else {
+                Some(user_name)
+            },
+            password: None,
+            totp_secret: None,
+            notes: None,
+            uris: vec![format!("https://{rp_id}")],
+            uri_entries: None,
+            fields: vec![],
+            card: None,
+            identity: None,
+        };
+        let mut payload =
+            encrypt_cipher_for_create(&create_input, &ctx.user_key).map_err(|e| e.to_string())?;
+        let enc_cred = encrypt_passkey_record(&record, &ctx.user_key).map_err(|e| e.to_string())?;
+        if let Some(login_obj) = payload.get_mut("login").and_then(|v| v.as_object_mut()) {
+            login_obj.insert(
+                "fido2Credentials".into(),
+                serde_json::to_value(vec![enc_cred]).map_err(|e| e.to_string())?,
+            );
+        }
+        let created = match ctx.client.create_cipher(&ctx.access_token, &payload).await {
+            Ok(c) => c,
+            Err(CoreError::ApiError { status: 401, .. }) => {
+                refresh_write_token(&mut ctx).await?;
+                ctx.client
+                    .create_cipher(&ctx.access_token, &payload)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        raw_sync.ciphers.push(created);
+        let _ = commit_raw_sync_mutation(state, ctx, raw_sync).await?;
+    }
+
+    Ok((response, cred_bytes))
+}

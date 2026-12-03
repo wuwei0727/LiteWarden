@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+dist/
+
+# Rust / Cargo
+target/
+
+# Tauri & packaging outputs
+src-tauri/gen/
+packaging/win11-passkey/out/
+packaging/win11-passkey/Assets/
+*.exe
+*.msix
+*.cer
+*.pfx
+*.log
+
+# Local runtime & vault data
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
