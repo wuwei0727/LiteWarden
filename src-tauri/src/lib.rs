@@ -1,0 +1,2133 @@
+mod clipboard;
+mod platform;
+mod state;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static LAST_QA_OPEN_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn mark_qa_opened_now() {
+    LAST_QA_OPEN_MS.store(now_epoch_ms(), Ordering::SeqCst);
+}
+
+fn is_within_qa_open_grace_period() -> bool {
+    let opened = LAST_QA_OPEN_MS.load(Ordering::SeqCst);
+    opened > 0 && now_epoch_ms().saturating_sub(opened) < 350
+}
+
+use litewarden_core::crypto::{decrypt_user_key, derive_master_key};
+use litewarden_core::export::{ExportFormat, build_vault_export};
+use litewarden_core::matcher::{
+    RankedCandidate, TargetWindowInfo, compile_autotype_sequence, extract_url_host_and_base,
+    inject_clear_before_fields, is_mobile_app_only_cipher, rank_ciphers_for_window,
+    strip_browser_title_suffix,
+};
+use litewarden_core::models::{CipherWriteInput, VaultCipher};
+use litewarden_core::passkey::PasskeySelfTestResult;
+use litewarden_core::password_gen::{
+    PassphraseOptions, PasswordOptions, PinOptions, duckduckgo_generate_alias,
+    generate_passphrase, generate_password, generate_pin,
+};
+use litewarden_core::pin::PinPolicy;
+use litewarden_core::totp::{TotpCode, generate_totp_now};
+use serde::Serialize;
+use state::{
+    AppState, AppStatusDto, CipherMutationResultDto, DesktopBehaviorDto, LoginApiKeyRequestDto,
+    LoginRequestDto, LoginResultDto, PinStatusDto, WinHelloStatusDto, perform_create_cipher,
+    perform_create_folder, perform_delete_folder, perform_enable_winhello, perform_login,
+    perform_login_api_key, perform_permanent_delete_cipher, perform_rename_folder,
+    perform_restore_cipher, perform_self_test_cipher_passkey, perform_set_pin,
+    perform_soft_delete_cipher, perform_sync, perform_toggle_cipher_favorite, perform_unlock,
+    perform_unlock_with_pin, perform_unlock_with_winhello, perform_update_cipher,
+    perform_update_pin_policy,
+};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HotkeyStatusDto {
+    registered: bool,
+    shortcut: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoTypeSettingsDto {
+    hide_on_blur: bool,
+    clear_before_type: bool,
+    use_hardware_scancode: bool,
+    tab_delay_ms: u64,
+    char_delay_ms: u64,
+    default_sequence: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SecuritySettingsDto {
+    /// "idle" | "system_lock_only"
+    auto_lock_mode: String,
+    auto_lock_minutes: u64,
+    clipboard_clear_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncSettingsDto {
+    /// 自动同步间隔（分钟；0 = 仅手动）
+    interval_mins: u64,
+}
+
+/// 若已解锁且开启了自动同步，且距离上次同步超过 min_stale_secs 秒，则静默拉取最新云端数据
+fn spawn_silent_sync_if_stale(app: tauri::AppHandle, min_stale_secs: i64) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        if state.get_auto_sync_interval_mins() == 0 {
+            return;
+        }
+        let should_sync = {
+            let guard = state.session.lock().await;
+            let Some(session) = guard.as_ref() else {
+                return;
+            };
+            match session
+                .meta
+                .synced_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            {
+                Some(dt) => {
+                    let elapsed = chrono::Utc::now()
+                        .signed_duration_since(dt.with_timezone(&chrono::Utc))
+                        .num_seconds();
+                    elapsed >= min_stale_secs
+                }
+                None => true,
+            }
+        };
+        if !should_sync {
+            return;
+        }
+
+        let _ = app.emit("vault-sync-started", ());
+        match perform_sync(&state).await {
+            Ok(snapshot) => {
+                let _ = app.emit("vault-synced", snapshot);
+            }
+            Err(err) => {
+                let _ = app.emit("vault-sync-error", err);
+            }
+        }
+    });
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickAccessContextDto {
+    status: String,
+    email: Option<String>,
+    server_url: Option<String>,
+    target: Option<TargetWindowInfo>,
+    ranked: Vec<RankedCandidate>,
+    ciphers: Vec<VaultCipher>,
+    hotkey_registered: bool,
+    hotkey_label: String,
+    hide_on_blur: bool,
+    clear_before_type: bool,
+    pin_enabled: bool,
+    pin_remaining_attempts: u32,
+    winhello_available: bool,
+    winhello_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickFillResultDto {
+    completed: bool,
+    aborted_by_user: bool,
+    totp_copied: bool,
+    message: String,
+}
+
+#[tauri::command]
+async fn get_app_status(state: State<'_, AppState>) -> Result<AppStatusDto, String> {
+    let pin_status = state.get_pin_status();
+    let wh_status = state.get_winhello_status();
+    let guard = state.session.lock().await;
+    if let Some(session) = guard.as_ref() {
+        return Ok(AppStatusDto {
+            status: "unlocked".into(),
+            email: Some(session.meta.email.clone()),
+            server_url: Some(session.meta.server_url.clone()),
+            synced_at: session.meta.synced_at.clone(),
+            pin_enabled: pin_status.enabled,
+            pin_remaining_attempts: pin_status.remaining_attempts,
+            winhello_available: wh_status.available,
+            winhello_enabled: wh_status.enabled,
+            snapshot: Some(session.snapshot.clone()),
+        });
+    }
+    drop(guard);
+
+    let store = state.open_store()?;
+    if let Some((meta, _)) = store.load_account().map_err(|e| e.to_string())? {
+        return Ok(AppStatusDto {
+            status: "locked".into(),
+            email: Some(meta.email),
+            server_url: Some(meta.server_url),
+            synced_at: meta.synced_at,
+            pin_enabled: pin_status.enabled,
+            pin_remaining_attempts: pin_status.remaining_attempts,
+            winhello_available: wh_status.available,
+            winhello_enabled: wh_status.enabled,
+            snapshot: None,
+        });
+    }
+
+    Ok(AppStatusDto {
+        status: "logged_out".into(),
+        email: None,
+        server_url: None,
+        synced_at: None,
+        pin_enabled: false,
+        pin_remaining_attempts: 0,
+        winhello_available: wh_status.available,
+        winhello_enabled: false,
+        snapshot: None,
+    })
+}
+
+#[tauri::command]
+async fn login_vault(
+    state: State<'_, AppState>,
+    req: LoginRequestDto,
+) -> Result<LoginResultDto, String> {
+    state.touch_activity();
+    perform_login(&state, req).await
+}
+
+#[tauri::command]
+async fn login_vault_api_key(
+    state: State<'_, AppState>,
+    req: LoginApiKeyRequestDto,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    perform_login_api_key(&state, req).await
+}
+
+#[tauri::command]
+async fn unlock_vault(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    master_password: String,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let res = perform_unlock(&state, master_password).await?;
+    let _ = app.emit("vault-unlocked", ());
+    spawn_silent_sync_if_stale(app.clone(), 120);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn unlock_vault_with_pin(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    pin: String,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let res = perform_unlock_with_pin(&state, pin).await;
+    let _ = app.emit("pin-status-changed", state.get_pin_status());
+    if res.is_ok() {
+        let _ = app.emit("vault-unlocked", ());
+        spawn_silent_sync_if_stale(app.clone(), 120);
+    }
+    res
+}
+
+#[tauri::command]
+fn get_winhello_status(state: State<'_, AppState>) -> WinHelloStatusDto {
+    state.get_winhello_status()
+}
+
+#[tauri::command]
+async fn enable_winhello(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    master_password: String,
+) -> Result<WinHelloStatusDto, String> {
+    #[cfg(windows)]
+    let parent_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    #[cfg(not(windows))]
+    let parent_hwnd = {
+        let _ = window;
+        0isize
+    };
+    let dto = perform_enable_winhello(&state, master_password, parent_hwnd).await?;
+    let _ = app.emit("winhello-status-changed", &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+fn disable_winhello(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WinHelloStatusDto, String> {
+    state.clear_winhello()?;
+    let dto = state.get_winhello_status();
+    let _ = app.emit("winhello-status-changed", &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn unlock_vault_with_winhello(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    #[cfg(windows)]
+    let parent_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    #[cfg(not(windows))]
+    let parent_hwnd = {
+        let _ = window;
+        0isize
+    };
+    let res = perform_unlock_with_winhello(&state, parent_hwnd).await?;
+    let _ = app.emit("vault-unlocked", ());
+    spawn_silent_sync_if_stale(app.clone(), 120);
+    Ok(res)
+}
+
+#[tauri::command]
+fn get_sync_settings(state: State<'_, AppState>) -> SyncSettingsDto {
+    SyncSettingsDto {
+        interval_mins: state.get_auto_sync_interval_mins(),
+    }
+}
+
+#[tauri::command]
+fn set_sync_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    interval_mins: u64,
+) -> Result<SyncSettingsDto, String> {
+    state.set_auto_sync_interval_mins(interval_mins)?;
+    let dto = SyncSettingsDto {
+        interval_mins: state.get_auto_sync_interval_mins(),
+    };
+    let _ = app.emit("sync-settings-changed", &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+fn get_desktop_behavior(state: State<'_, AppState>) -> DesktopBehaviorDto {
+    #[cfg(windows)]
+    let autostart_enabled = platform::windows::autostart::is_autostart_enabled();
+    #[cfg(not(windows))]
+    let autostart_enabled = false;
+    DesktopBehaviorDto {
+        close_to_tray: state.get_close_to_tray(),
+        autostart_enabled,
+    }
+}
+
+#[tauri::command]
+fn set_desktop_behavior(
+    state: State<'_, AppState>,
+    close_to_tray: Option<bool>,
+    autostart_enabled: Option<bool>,
+) -> Result<DesktopBehaviorDto, String> {
+    if let Some(v) = close_to_tray {
+        state.set_close_to_tray(v)?;
+    }
+    if let Some(v) = autostart_enabled {
+        #[cfg(windows)]
+        platform::windows::autostart::set_autostart_enabled(v)?;
+        #[cfg(not(windows))]
+        let _ = v;
+    }
+    Ok(get_desktop_behavior(state))
+}
+
+#[tauri::command]
+fn get_pin_status(state: State<'_, AppState>) -> PinStatusDto {
+    state.get_pin_status()
+}
+
+#[tauri::command]
+async fn set_pin(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    master_password: String,
+    pin: String,
+    policy: PinPolicy,
+) -> Result<PinStatusDto, String> {
+    let dto = perform_set_pin(&state, master_password, pin, policy).await?;
+    let _ = app.emit("pin-status-changed", &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+fn update_pin_policy(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    policy: PinPolicy,
+) -> Result<PinStatusDto, String> {
+    let dto = perform_update_pin_policy(&state, policy)?;
+    let _ = app.emit("pin-status-changed", &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+fn clear_pin(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<PinStatusDto, String> {
+    state.clear_pin()?;
+    let dto = state.get_pin_status();
+    let _ = app.emit("pin-status-changed", &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn sync_vault(
+    state: State<'_, AppState>,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    perform_sync(&state).await
+}
+
+#[tauri::command]
+async fn create_cipher(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    input: CipherWriteInput,
+) -> Result<CipherMutationResultDto, String> {
+    state.touch_activity();
+    let res = perform_create_cipher(&state, input).await?;
+    let _ = app.emit("vault-synced", &res.snapshot);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn update_cipher(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    cipher_id: String,
+    input: CipherWriteInput,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let snapshot = perform_update_cipher(&state, cipher_id, input).await?;
+    let _ = app.emit("vault-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn toggle_cipher_favorite(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    cipher_id: String,
+    favorite: bool,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let snapshot = perform_toggle_cipher_favorite(&state, cipher_id, favorite).await?;
+    let _ = app.emit("vault-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn soft_delete_cipher(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    cipher_id: String,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let snapshot = perform_soft_delete_cipher(&state, cipher_id).await?;
+    let _ = app.emit("vault-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn restore_cipher(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    cipher_id: String,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let snapshot = perform_restore_cipher(&state, cipher_id).await?;
+    let _ = app.emit("vault-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn permanent_delete_cipher(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    cipher_id: String,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let snapshot = perform_permanent_delete_cipher(&state, cipher_id).await?;
+    let _ = app.emit("vault-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn create_folder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let snapshot = perform_create_folder(&state, name).await?;
+    let _ = app.emit("vault-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn rename_folder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+    name: String,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let snapshot = perform_rename_folder(&state, folder_id, name).await?;
+    let _ = app.emit("vault-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn delete_folder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let snapshot = perform_delete_folder(&state, folder_id).await?;
+    let _ = app.emit("vault-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn lock_vault(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state.session.lock().await;
+    *guard = None; // SymmetricKey 触发 ZeroizeOnDrop，自动擦除内存密钥
+    Ok(())
+}
+
+#[tauri::command]
+async fn logout_vault(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state.session.lock().await;
+    *guard = None;
+    drop(guard);
+
+    let _ = state.clear_pin();
+    let _ = state.clear_winhello();
+    let store = state.open_store()?;
+    store.clear_account().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_win11_passkey_status(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let passkey_count = {
+        let guard = state.session.lock().await;
+        guard
+            .as_ref()
+            .map(|s| {
+                s.snapshot
+                    .ciphers
+                    .iter()
+                    .filter(|c| !c.deleted)
+                    .map(|c| c.passkeys.len())
+                    .sum::<usize>()
+            })
+            .unwrap_or(0)
+    };
+    #[cfg(windows)]
+    {
+        let status = platform::windows::passkey_plugin::inspect_win11_passkey_environment(passkey_count);
+        serde_json::to_value(status).map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(serde_json::json!({
+            "webauthnApiVersion": 0,
+            "pluginApiSupported": false,
+            "hasPackageIdentity": false,
+            "isPackagedMsix": false,
+            "systemRegistrationReady": false,
+            "pluginRegistered": false,
+            "pluginEnabled": false,
+            "vaultPasskeyCount": passkey_count,
+            "skipUvWhenUnlocked": false,
+            "statusLabel": "非 Windows 平台",
+            "detail": "当前平台不使用 Win11 Passkey 插件接口。"
+        }))
+    }
+}
+
+#[tauri::command]
+async fn register_win11_passkey_plugin(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    {
+        let msg = platform::windows::passkey_plugin::register_win11_passkey_plugin()?;
+        let mut synced = 0usize;
+        if let Ok(creds) = state::collect_plugin_passkey_metadata(&state).await {
+            if let Ok(n) = platform::windows::passkey_plugin::sync_win11_passkey_credentials(&creds) {
+                synced = n;
+            }
+        }
+        let passkey_count = {
+            let guard = state.session.lock().await;
+            guard
+                .as_ref()
+                .map(|s| {
+                    s.snapshot
+                        .ciphers
+                        .iter()
+                        .filter(|c| !c.deleted)
+                        .map(|c| c.passkeys.len())
+                        .sum::<usize>()
+                })
+                .unwrap_or(0)
+        };
+        let status = platform::windows::passkey_plugin::inspect_win11_passkey_environment(passkey_count);
+        Ok(serde_json::json!({
+            "message": format!("{msg}（已同步 {synced} 个通行密钥到系统自动填充列表）"),
+            "status": status
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Err("仅支持 Windows 11 24H2+ 平台".into())
+    }
+}
+
+#[tauri::command]
+async fn unregister_win11_passkey_plugin(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    {
+        platform::windows::passkey_plugin::unregister_win11_passkey_plugin()?;
+        let passkey_count = {
+            let guard = state.session.lock().await;
+            guard
+                .as_ref()
+                .map(|s| {
+                    s.snapshot
+                        .ciphers
+                        .iter()
+                        .filter(|c| !c.deleted)
+                        .map(|c| c.passkeys.len())
+                        .sum::<usize>()
+                })
+                .unwrap_or(0)
+        };
+        let status = platform::windows::passkey_plugin::inspect_win11_passkey_environment(passkey_count);
+        Ok(serde_json::json!({
+            "message": "已取消 LiteWarden 的系统 Passkey 提供程序注册",
+            "status": status
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Err("仅支持 Windows 11 24H2+ 平台".into())
+    }
+}
+
+#[tauri::command]
+async fn sync_win11_passkey_credentials(state: State<'_, AppState>) -> Result<usize, String> {
+    #[cfg(windows)]
+    {
+        let creds = state::collect_plugin_passkey_metadata(&state).await?;
+        platform::windows::passkey_plugin::sync_win11_passkey_credentials(&creds)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Ok(0)
+    }
+}
+
+#[tauri::command]
+async fn provision_win11_passkey_identity(state: State<'_, AppState>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let data_dir = state
+            .db_path
+            .parent()
+            .ok_or_else(|| "无法解析应用数据目录".to_string())?
+            .to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            platform::windows::passkey_plugin::provision_local_passkey_identity(&data_dir)
+        })
+        .await
+        .map_err(|e| format!("后台配置任务异常: {e}"))?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Err("仅支持 Windows 11 平台".into())
+    }
+}
+
+#[tauri::command]
+async fn remove_win11_passkey_identity(state: State<'_, AppState>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let data_dir = state
+            .db_path
+            .parent()
+            .ok_or_else(|| "无法解析应用数据目录".to_string())?
+            .to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            platform::windows::passkey_plugin::remove_local_passkey_identity(&data_dir)
+        })
+        .await
+        .map_err(|e| format!("移除本机包身份任务异常: {e}"))?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Err("仅支持 Windows 11 平台".into())
+    }
+}
+
+#[tauri::command]
+async fn uninstall_app_and_certs(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        platform::windows::passkey_plugin::launch_uninstall_app_and_certs()?;
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            app.exit(0);
+        });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("仅支持 Windows 平台".into())
+    }
+}
+
+#[tauri::command]
+fn open_windows_developer_settings() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        platform::windows::passkey_plugin::open_windows_developer_settings()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows 平台".into())
+    }
+}
+
+#[tauri::command]
+fn open_windows_passkey_settings() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        platform::windows::passkey_plugin::open_windows_passkey_settings()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows 平台".into())
+    }
+}
+
+#[tauri::command]
+fn set_win11_passkey_skip_uv(state: State<'_, AppState>, skip: bool) -> Result<bool, String> {
+    let store = state.open_store()?;
+    store
+        .set_setting("passkey_skip_uv_when_unlocked", if skip { "true" } else { "false" })
+        .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        platform::windows::passkey_plugin::set_skip_uv_when_unlocked(skip);
+    }
+    Ok(skip)
+}
+
+#[tauri::command]
+async fn self_test_cipher_passkey(
+    state: State<'_, AppState>,
+    cipher_id: String,
+    credential_id: String,
+) -> Result<PasskeySelfTestResult, String> {
+    state.touch_activity();
+    perform_self_test_cipher_passkey(&state, cipher_id, credential_id).await
+}
+
+#[tauri::command]
+async fn delete_cipher_passkey(
+    state: State<'_, AppState>,
+    cipher_id: String,
+    credential_id: String,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    state.touch_activity();
+    let snapshot = state::perform_delete_cipher_passkey(&state, cipher_id, credential_id).await?;
+    #[cfg(windows)]
+    {
+        if let Ok(creds) = state::collect_plugin_passkey_metadata(&state).await {
+            let _ = platform::windows::passkey_plugin::sync_win11_passkey_credentials(&creds);
+        }
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn get_totp(secret: String) -> Result<TotpCode, String> {
+    generate_totp_now(&secret).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn scan_screen_totp_qr(app: tauri::AppHandle) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+        }
+        // 等待 Win11 DWM 窗口淡出动画完全结束，避免半透明残影遮挡浏览器二维码
+        tokio::time::sleep(std::time::Duration::from_millis(360)).await;
+        let res = tokio::task::spawn_blocking(
+            platform::windows::qr_scan::capture_virtual_screen_totp_qr,
+        )
+        .await
+        .map_err(|e| format!("截屏扫码任务异常: {e}"))?;
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+        res
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("当前平台暂不支持截屏识别二维码".into())
+    }
+}
+
+#[tauri::command]
+fn decode_totp_qr_luma(width: usize, height: usize, luma_base64: String) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(luma_base64.trim())
+            .map_err(|e| format!("图像数据解码失败: {e}"))?;
+        platform::windows::qr_scan::decode_totp_qr_from_luma(width, height, &bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (width, height, luma_base64);
+        Err("当前平台暂不支持图像二维码解码".into())
+    }
+}
+
+#[tauri::command]
+async fn read_clipboard_totp_qr() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(platform::windows::qr_scan::read_clipboard_totp_qr)
+            .await
+            .map_err(|e| format!("剪贴板识别任务异常: {e}"))?
+    }
+    #[cfg(not(windows))]
+    {
+        Err("当前平台暂不支持剪贴板二维码识别".into())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportBackupResultDto {
+    cancelled: bool,
+    path: Option<String>,
+    item_count: usize,
+    folder_count: usize,
+}
+
+#[cfg(windows)]
+fn pick_export_save_path(owner_hwnd: Option<isize>, is_csv: bool, default_name: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let mut file_buf: Vec<u16> = default_name.encode_utf16().collect();
+    file_buf.resize(1024, 0);
+
+    let filter: Vec<u16> = if is_csv {
+        "CSV 备份文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect()
+    } else {
+        "Bitwarden 备份文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect()
+    };
+    let def_ext: Vec<u16> = (if is_csv { "csv\0" } else { "json\0" }).encode_utf16().collect();
+    let title: Vec<u16> = "选择密码库备份保存位置\0".encode_utf16().collect();
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner_hwnd
+            .map(|h| HWND(h as *mut std::ffi::c_void))
+            .unwrap_or_default(),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    let ok = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path_str = String::from_utf16_lossy(&file_buf[..len]);
+    if path_str.trim().is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(path_str))
+    }
+}
+
+#[tauri::command]
+async fn export_vault_backup(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    master_password: String,
+    format: ExportFormat,
+    backup_password: Option<String>,
+    include_deleted: Option<bool>,
+) -> Result<ExportBackupResultDto, String> {
+    if master_password.is_empty() {
+        return Err("请输入主密码以验证身份".into());
+    }
+    state.touch_activity();
+
+    let (meta, snapshot) = {
+        let guard = state.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "密码库尚未解锁，请先解锁后再导出".to_string())?;
+        (session.meta.clone(), session.snapshot.clone())
+    };
+
+    // 离线验证主密码正确性（防止他人趁未锁屏导出数据）
+    let master_pwd_clone = master_password.clone();
+    let meta_clone = meta.clone();
+    let kdf_cfg = match meta_clone.kdf {
+        0 => litewarden_core::crypto::KdfConfig::Pbkdf2Sha256 {
+            iterations: meta_clone.kdf_iterations.max(100_000),
+        },
+        1 => litewarden_core::crypto::KdfConfig::Argon2id {
+            iterations: meta_clone.kdf_iterations.max(1),
+            memory_mib: meta_clone.kdf_memory.unwrap_or(64),
+            parallelism: meta_clone.kdf_parallelism.unwrap_or(4),
+        },
+        other => return Err(format!("不支持的 KDF 类型: {other}")),
+    };
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mk = derive_master_key(&meta_clone.email, &master_pwd_clone, kdf_cfg)
+            .map_err(|e| format!("密钥派生失败: {e}"))?;
+        decrypt_user_key(&meta_clone.protected_key, &mk)
+            .map_err(|_| "主密码验证失败，请检查主密码是否正确".to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("验证任务异常: {e}"))??;
+
+    let effective_backup_pwd = backup_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&master_password)
+        .to_string();
+
+    let inc_del = include_deleted.unwrap_or(false);
+    let export_out = tokio::task::spawn_blocking(move || {
+        build_vault_export(&snapshot, format, Some(&effective_backup_pwd), inc_del)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("生成备份内容异常: {e}"))??;
+
+    let date_tag = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let (is_csv, default_name) = match format {
+        ExportFormat::EncryptedJson => (false, format!("litewarden-encrypted-backup-{date_tag}.json")),
+        ExportFormat::PlainJson => (false, format!("litewarden-plain-backup-{date_tag}.json")),
+        ExportFormat::PlainCsv => (true, format!("litewarden-plain-backup-{date_tag}.csv")),
+    };
+
+    #[cfg(windows)]
+    let chosen_path = {
+        let owner_hwnd = app
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize);
+        tokio::task::spawn_blocking(move || pick_export_save_path(owner_hwnd, is_csv, &default_name))
+            .await
+            .map_err(|e| format!("打开保存对话框异常: {e}"))?
+    };
+
+    #[cfg(not(windows))]
+    let chosen_path: Option<std::path::PathBuf> = {
+        let _ = (app, is_csv, default_name);
+        return Err("当前平台暂不支持导出对话框".into());
+    };
+
+    let Some(save_path) = chosen_path else {
+        return Ok(ExportBackupResultDto {
+            cancelled: true,
+            path: None,
+            item_count: export_out.item_count,
+            folder_count: export_out.folder_count,
+        });
+    };
+
+    std::fs::write(&save_path, export_out.content.as_bytes())
+        .map_err(|e| format!("写入备份文件失败: {e}"))?;
+
+    Ok(ExportBackupResultDto {
+        cancelled: false,
+        path: Some(save_path.to_string_lossy().to_string()),
+        item_count: export_out.item_count,
+        folder_count: export_out.folder_count,
+    })
+}
+
+#[tauri::command]
+fn generate_password_cmd(options: PasswordOptions) -> String {
+    generate_password(&options)
+}
+
+#[tauri::command]
+fn generate_passphrase_cmd(options: PassphraseOptions) -> String {
+    generate_passphrase(&options)
+}
+
+#[tauri::command]
+fn generate_pin_cmd(options: PinOptions) -> String {
+    generate_pin(&options)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DdgConfigDto {
+    configured: bool,
+    username: String,
+}
+
+#[tauri::command]
+fn duckduckgo_get_config(state: State<'_, AppState>) -> Result<DdgConfigDto, String> {
+    let store = state.open_store()?;
+    let token = store
+        .get_setting("ddg_email_token")
+        .map_err(|e| format!("读取 DuckDuckGo 配置失败: {e}"))?
+        .unwrap_or_default();
+    let username = store
+        .get_setting("ddg_email_username")
+        .map_err(|e| format!("读取 DuckDuckGo 用户名失败: {e}"))?
+        .unwrap_or_default();
+    Ok(DdgConfigDto {
+        configured: !token.trim().is_empty(),
+        username,
+    })
+}
+
+#[tauri::command]
+fn duckduckgo_save_token(
+    state: State<'_, AppState>,
+    username: Option<String>,
+    token: String,
+) -> Result<DdgConfigDto, String> {
+    let clean_token = token.trim().strip_prefix("Bearer ").unwrap_or(token.trim()).trim();
+    if clean_token.is_empty() {
+        return Err("Token 不能为空".into());
+    }
+    let clean_user = username
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches("@duck.com")
+        .trim()
+        .to_string();
+    let store = state.open_store()?;
+    store
+        .set_setting("ddg_email_token", clean_token)
+        .map_err(|e| format!("保存 DuckDuckGo Token 失败: {e}"))?;
+    if !clean_user.is_empty() {
+        store
+            .set_setting("ddg_email_username", &clean_user)
+            .map_err(|e| format!("保存 DuckDuckGo 用户名失败: {e}"))?;
+    }
+    Ok(DdgConfigDto {
+        configured: true,
+        username: clean_user,
+    })
+}
+
+#[tauri::command]
+fn duckduckgo_clear_config(state: State<'_, AppState>) -> Result<(), String> {
+    let store = state.open_store()?;
+    let _ = store.set_setting("ddg_email_token", "");
+    let _ = store.set_setting("ddg_email_username", "");
+    Ok(())
+}
+
+#[tauri::command]
+async fn duckduckgo_generate_alias_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let token = {
+        let store = state.open_store()?;
+        store
+            .get_setting("ddg_email_token")
+            .map_err(|e| format!("读取 DuckDuckGo Token 失败: {e}"))?
+            .unwrap_or_default()
+    };
+    duckduckgo_generate_alias(&token).await
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        platform::windows::window_probe::open_http_url_in_browser(&url)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("当前平台暂不支持打开外部链接".into())
+    }
+}
+
+#[tauri::command]
+fn copy_secret(
+    state: State<'_, AppState>,
+    text: String,
+    is_secret: bool,
+    clear_after_secs: Option<u64>,
+) -> Result<u64, String> {
+    state.touch_activity();
+    let secs = if is_secret {
+        clear_after_secs.unwrap_or_else(|| state.get_clipboard_clear_secs())
+    } else {
+        0
+    };
+    clipboard::copy_to_clipboard(&text, is_secret, Some(secs))?;
+    Ok(secs)
+}
+
+#[tauri::command]
+fn get_security_settings(state: State<'_, AppState>) -> SecuritySettingsDto {
+    SecuritySettingsDto {
+        auto_lock_mode: state.get_auto_lock_mode(),
+        auto_lock_minutes: state.get_auto_lock_minutes(),
+        clipboard_clear_secs: state.get_clipboard_clear_secs(),
+    }
+}
+
+#[tauri::command]
+fn set_security_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    auto_lock_mode: Option<String>,
+    auto_lock_minutes: Option<u64>,
+    clipboard_clear_secs: Option<u64>,
+) -> Result<SecuritySettingsDto, String> {
+    if let Some(m) = auto_lock_mode {
+        state.set_auto_lock_mode(&m)?;
+    }
+    if let Some(mins) = auto_lock_minutes {
+        state.set_auto_lock_minutes(mins)?;
+    }
+    if let Some(secs) = clipboard_clear_secs {
+        state.set_clipboard_clear_secs(secs)?;
+    }
+    state.touch_activity();
+    let dto = get_security_settings(state);
+    let _ = app.emit("security-settings-changed", &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+fn report_activity(state: State<'_, AppState>) {
+    state.touch_activity();
+}
+
+#[tauri::command]
+fn is_running_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        platform::windows::window_probe::is_current_process_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if platform::windows::window_probe::is_current_process_elevated() {
+            return Ok(());
+        }
+        platform::windows::window_probe::relaunch_as_administrator()?;
+        // 立即关闭当前普通权限实例，释放 WebView2 数据目录与全局热键供管理员实例接管
+        if let Some(qa) = app.get_webview_window("quick-access") {
+            let _ = qa.hide();
+        }
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.hide();
+        }
+        app.exit(0);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("仅 Windows 平台支持以管理员身份重启".into())
+    }
+}
+
+#[tauri::command]
+fn get_hotkey_status() -> HotkeyStatusDto {
+    #[cfg(windows)]
+    {
+        HotkeyStatusDto {
+            registered: platform::windows::hotkey::is_hotkey_registered(),
+            shortcut: platform::windows::hotkey::current_shortcut_label(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        HotkeyStatusDto {
+            registered: false,
+            shortcut: "Ctrl + Alt + Space".into(),
+        }
+    }
+}
+
+#[tauri::command]
+fn set_global_hotkey(
+    state: State<'_, AppState>,
+    shortcut: String,
+) -> Result<HotkeyStatusDto, String> {
+    #[cfg(windows)]
+    {
+        let (registered, normalized) =
+            platform::windows::hotkey::update_global_hotkey(&shortcut)?;
+        let store = state.open_store()?;
+        store
+            .set_setting("quick_access_hotkey", &normalized)
+            .map_err(|e| e.to_string())?;
+        Ok(HotkeyStatusDto {
+            registered,
+            shortcut: normalized,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, shortcut);
+        Err("当前平台暂不支持全局热键".into())
+    }
+}
+
+#[tauri::command]
+fn get_autotype_settings(state: State<'_, AppState>) -> AutoTypeSettingsDto {
+    AutoTypeSettingsDto {
+        hide_on_blur: state.get_hide_on_blur(),
+        clear_before_type: state.get_clear_before_type(),
+        use_hardware_scancode: state.get_use_hardware_scancode(),
+        tab_delay_ms: state.get_tab_delay_ms(),
+        char_delay_ms: state.get_char_delay_ms(),
+        default_sequence: state.get_default_sequence(),
+    }
+}
+
+#[tauri::command]
+fn set_autotype_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    hide_on_blur: Option<bool>,
+    clear_before_type: Option<bool>,
+    use_hardware_scancode: Option<bool>,
+    tab_delay_ms: Option<u64>,
+    char_delay_ms: Option<u64>,
+    default_sequence: Option<String>,
+) -> Result<AutoTypeSettingsDto, String> {
+    if let Some(v) = hide_on_blur {
+        state.set_hide_on_blur(v)?;
+    }
+    if let Some(v) = clear_before_type {
+        state.set_clear_before_type(v)?;
+    }
+    if let Some(v) = use_hardware_scancode {
+        state.set_use_hardware_scancode(v)?;
+    }
+    if let Some(v) = tab_delay_ms {
+        state.set_tab_delay_ms(v)?;
+    }
+    if let Some(v) = char_delay_ms {
+        state.set_char_delay_ms(v)?;
+    }
+    if let Some(v) = default_sequence {
+        state.set_default_sequence(v)?;
+    }
+    let dto = get_autotype_settings(state);
+    let _ = app.emit("autotype-settings-changed", &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn get_quick_access_context(
+    state: State<'_, AppState>,
+) -> Result<QuickAccessContextDto, String> {
+    let target = state.get_captured_target();
+    let hotkey = get_hotkey_status();
+    let hide_on_blur = state.get_hide_on_blur();
+    let clear_before_type = state.get_clear_before_type();
+    let pin_status = state.get_pin_status();
+    let wh_status = state.get_winhello_status();
+
+    let guard = state.session.lock().await;
+    if let Some(session) = guard.as_ref() {
+        let (remembered, usage_scores) = if let Some(t) = target.as_ref() {
+            let web_scope_key = if t.is_browser {
+                t.browser_url
+                    .as_deref()
+                    .and_then(extract_url_host_and_base)
+                    .map(|(host, _)| host)
+                    .unwrap_or_else(|| strip_browser_title_suffix(&t.title))
+            } else {
+                t.title.clone()
+            };
+            let store_opt = state.open_store().ok();
+            let rem = store_opt
+                .as_ref()
+                .and_then(|s| s.get_bound_ciphers(&t.exe_name).ok())
+                .unwrap_or_default();
+            let usage = store_opt
+                .as_ref()
+                .and_then(|s| s.get_usage_scores(&t.exe_name, &web_scope_key, t.is_browser).ok())
+                .unwrap_or_default();
+            (rem, usage)
+        } else {
+            (vec![], HashMap::new())
+        };
+
+        let ranked = rank_ciphers_for_window(
+            &session.snapshot.ciphers,
+            target.as_ref(),
+            &remembered,
+            &usage_scores,
+        );
+        return Ok(QuickAccessContextDto {
+            status: "unlocked".into(),
+            email: Some(session.meta.email.clone()),
+            server_url: Some(session.meta.server_url.clone()),
+            target,
+            ranked,
+            ciphers: session.snapshot.ciphers.clone(),
+            hotkey_registered: hotkey.registered,
+            hotkey_label: hotkey.shortcut,
+            hide_on_blur,
+            clear_before_type,
+            pin_enabled: pin_status.enabled,
+            pin_remaining_attempts: pin_status.remaining_attempts,
+            winhello_available: wh_status.available,
+            winhello_enabled: wh_status.enabled,
+        });
+    }
+    drop(guard);
+
+    let store = state.open_store()?;
+    if let Some((meta, _)) = store.load_account().map_err(|e| e.to_string())? {
+        return Ok(QuickAccessContextDto {
+            status: "locked".into(),
+            email: Some(meta.email),
+            server_url: Some(meta.server_url),
+            target,
+            ranked: vec![],
+            ciphers: vec![],
+            hotkey_registered: hotkey.registered,
+            hotkey_label: hotkey.shortcut,
+            hide_on_blur,
+            clear_before_type,
+            pin_enabled: pin_status.enabled,
+            pin_remaining_attempts: pin_status.remaining_attempts,
+            winhello_available: wh_status.available,
+            winhello_enabled: wh_status.enabled,
+        });
+    }
+
+    Ok(QuickAccessContextDto {
+        status: "logged_out".into(),
+        email: None,
+        server_url: None,
+        target,
+        ranked: vec![],
+        ciphers: vec![],
+        hotkey_registered: hotkey.registered,
+        hotkey_label: hotkey.shortcut,
+        hide_on_blur,
+        clear_before_type,
+        pin_enabled: false,
+        pin_remaining_attempts: 0,
+        winhello_available: wh_status.available,
+        winhello_enabled: false,
+    })
+}
+
+#[tauri::command]
+fn open_quick_access_preview(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if state.get_captured_target().is_none() {
+            let target = platform::windows::window_probe::capture_foreground_window();
+            state.set_captured_target(target);
+        }
+    }
+
+    if let Some(qa) = app.get_webview_window("quick-access") {
+        mark_qa_opened_now();
+        if !state.mark_qa_positioned() {
+            let _ = qa.center();
+        }
+        let _ = qa.unminimize();
+        let _ = qa.show();
+        #[cfg(windows)]
+        if let Ok(hwnd) = qa.hwnd() {
+            platform::windows::window_probe::restore_foreground_window(hwnd.0 as isize);
+        }
+        let _ = qa.set_focus();
+        let _ = qa.emit("quick-access-opened", ());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_quick_access(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    restore_focus: Option<bool>,
+) -> Result<(), String> {
+    if let Some(qa) = app.get_webview_window("quick-access") {
+        let _ = qa.hide();
+    }
+    #[cfg(windows)]
+    if restore_focus.unwrap_or(true) {
+        if let Some(target) = state.get_captured_target() {
+            platform::windows::window_probe::restore_foreground_window(target.hwnd);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn bind_target_to_cipher(
+    state: State<'_, AppState>,
+    cipher_id: String,
+) -> Result<String, String> {
+    let target = state
+        .get_captured_target()
+        .ok_or_else(|| "当前没有捕获到外部桌面窗口".to_string())?;
+
+    if target.is_browser {
+        return Err("浏览器进程不建议绑定整应用，请改用标题规则或直接搜索".into());
+    }
+    if target.exe_name.trim().is_empty() {
+        return Err("无法读取目标窗口进程名".into());
+    }
+
+    let store = state.open_store()?;
+    store
+        .bind_window_cipher(&target.exe_name, &cipher_id)
+        .map_err(|e| e.to_string())?;
+    Ok(format!("已记住 {} 的优先推荐条目", target.exe_name))
+}
+
+#[tauri::command]
+async fn forget_window_recommendation(
+    state: State<'_, AppState>,
+    cipher_id: String,
+) -> Result<String, String> {
+    let target = state
+        .get_captured_target()
+        .ok_or_else(|| "当前没有捕获到目标窗口".to_string())?;
+
+    let web_scope_key = if target.is_browser {
+        target
+            .browser_url
+            .as_deref()
+            .and_then(extract_url_host_and_base)
+            .map(|(host, _)| host)
+            .unwrap_or_else(|| strip_browser_title_suffix(&target.title))
+    } else {
+        target.title.clone()
+    };
+
+    let store = state.open_store()?;
+    store
+        .forget_fill_usage(&target.exe_name, &web_scope_key, target.is_browser, &cipher_id)
+        .map_err(|e| e.to_string())?;
+    if !target.is_browser && !target.exe_name.trim().is_empty() {
+        store
+            .unbind_window_cipher(&target.exe_name, &cipher_id)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok("已忘掉该条目的当前窗口推荐记录".into())
+}
+
+#[tauri::command]
+fn probe_cursor_window() -> Option<TargetWindowInfo> {
+    #[cfg(windows)]
+    {
+        platform::windows::window_probe::probe_window_at_cursor()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[tauri::command]
+async fn wait_for_drag_probe() -> Option<TargetWindowInfo> {
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(platform::windows::window_probe::wait_for_drag_probe_window)
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[tauri::command]
+async fn execute_quick_fill(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    cipher_id: String,
+    mode: String,
+    copy_totp_after: Option<bool>,
+    clear_before_type: Option<bool>,
+) -> Result<QuickFillResultDto, String> {
+    let target = state
+        .get_captured_target()
+        .ok_or_else(|| "未检测到目标外部窗口，请在需要填充的软件内按 Ctrl+Alt+Space 呼出".to_string())?;
+
+    let (cipher, matched_seq) = {
+        let guard = state.session.lock().await;
+        let session = guard.as_ref().ok_or_else(|| "密码库已锁定".to_string())?;
+        let found = session
+            .snapshot
+            .ciphers
+            .iter()
+            .find(|c| c.id == cipher_id)
+            .cloned()
+            .ok_or_else(|| "找不到指定的密码条目".to_string())?;
+
+        let remembered = state
+            .open_store()
+            .ok()
+            .and_then(|s| s.get_bound_ciphers(&target.exe_name).ok())
+            .unwrap_or_default();
+        let empty_usage = HashMap::new();
+        let ranked = rank_ciphers_for_window(
+            &[found.clone()],
+            Some(&target),
+            &remembered,
+            &empty_usage,
+        );
+        let seq = ranked.first().and_then(|r| r.matched_sequence.clone());
+        (found, seq)
+    };
+
+    let live_totp = cipher
+        .totp_secret
+        .as_deref()
+        .and_then(|s| generate_totp_now(s).ok())
+        .map(|t| t.code);
+
+    let default_seq = state.get_default_sequence();
+    let template = match mode.as_str() {
+        "username" => "{USERNAME}".to_string(),
+        "password" => "{PASSWORD}".to_string(),
+        "totp" => "{TOTP}".to_string(),
+        "standard" => "{USERNAME}{TAB}{PASSWORD}".to_string(),
+        "submit" => {
+            let base = matched_seq.unwrap_or_else(|| default_seq.clone());
+            if base.to_ascii_uppercase().ends_with("{ENTER}") {
+                base
+            } else {
+                format!("{base}{{ENTER}}")
+            }
+        }
+        _ => matched_seq.unwrap_or(default_seq),
+    };
+
+    let field_map: HashMap<String, String> = cipher
+        .fields
+        .iter()
+        .map(|f| (f.name.clone(), f.value.clone()))
+        .collect();
+
+    let mut steps = compile_autotype_sequence(
+        &template,
+        cipher.username.as_deref(),
+        cipher.password.as_deref(),
+        live_totp.as_deref(),
+        &field_map,
+    );
+
+    if steps.is_empty() {
+        return Err("选中条目缺少该填充模式所需的字段内容".into());
+    }
+
+    let should_clear = clear_before_type.unwrap_or_else(|| state.get_clear_before_type());
+    if should_clear {
+        steps = inject_clear_before_fields(steps);
+    }
+
+    // 先隐藏浮窗，再恢复焦点执行键入
+    if let Some(qa) = app.get_webview_window("quick-access") {
+        let _ = qa.hide();
+    }
+
+    #[cfg(windows)]
+    let mut result = {
+        let target_clone = target.clone();
+        let timing = platform::windows::autotype::AutoTypeTiming {
+            char_delay_ms: state.get_char_delay_ms(),
+            tab_delay_ms: state.get_tab_delay_ms(),
+            use_hardware_scancode: state.get_use_hardware_scancode(),
+        };
+        tokio::task::spawn_blocking(move || {
+            platform::windows::autotype::execute_autotype(&target_clone, &steps, timing)
+        })
+        .await
+        .map_err(|e| format!("自动填充执行线程异常: {e}"))??
+    };
+
+    #[cfg(not(windows))]
+    let mut result = {
+        let _ = steps;
+        return Err("当前平台暂不支持桌面模拟键入".into());
+    };
+
+    // 2FA 接力 + 自动隐式学习（浏览器优先按真实域名学习，桌面程序按进程学习；纯手机条目不写入网页学习）
+    state.touch_activity();
+    if result.completed && !(target.is_browser && is_mobile_app_only_cipher(&cipher)) {
+        let web_scope_key = if target.is_browser {
+            target
+                .browser_url
+                .as_deref()
+                .and_then(extract_url_host_and_base)
+                .map(|(host, _)| host)
+                .unwrap_or_else(|| strip_browser_title_suffix(&target.title))
+        } else {
+            target.title.clone()
+        };
+        if let Ok(store) = state.open_store() {
+            let _ = store.record_fill_usage(
+                &target.exe_name,
+                &web_scope_key,
+                target.is_browser,
+                &cipher.id,
+            );
+        }
+    }
+    if result.completed && copy_totp_after.unwrap_or(true) && mode != "totp" {
+        if let Some(code) = live_totp.as_deref() {
+            let clear_secs = state.get_clipboard_clear_secs();
+            if clipboard::copy_to_clipboard(code, true, Some(clear_secs)).is_ok() {
+                result.totp_copied = true;
+                result.message = if clear_secs > 0 {
+                    format!("已完成自动填充，并已安全复制 2FA 验证码（{clear_secs} 秒后清空）")
+                } else {
+                    "已完成自动填充，并已安全复制 2FA 验证码".into()
+                };
+            }
+        }
+    }
+
+    let dto = QuickFillResultDto {
+        completed: result.completed,
+        aborted_by_user: result.aborted_by_user,
+        totp_copied: result.totp_copied,
+        message: result.message,
+    };
+
+    let _ = app.emit("autotype-finished", &dto);
+    Ok(dto)
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    #[cfg(windows)]
+    {
+        let wait_for_relaunch = std::env::args().any(|a| a == "--relaunch");
+        if !platform::windows::session_watch::acquire_single_instance_or_wake(wait_for_relaunch) {
+            return;
+        }
+    }
+
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    // 必须在 Builder 上提前注册 AppState，避免 release/MSIX 下前端 0ms 启动抢在 setup() 前调用 get_app_status
+    let early_data_dir = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+        .join("com.litewarden.app");
+    let _ = std::fs::create_dir_all(&early_data_dir);
+    let early_db_path = early_data_dir.join("vault.db");
+
+    tauri::Builder::default()
+        .manage(AppState::new(early_db_path))
+        .setup(move |app| {
+
+            // 系统托盘图标与右键菜单（左键点击唤起主窗口）
+            {
+                let item_show = MenuItem::with_id(app, "tray-show", "显示主窗口", true, None::<&str>)?;
+                let item_qa = MenuItem::with_id(app, "tray-quick-access", "呼出快捷填充", true, None::<&str>)?;
+                let item_sync = MenuItem::with_id(app, "tray-sync", "立即同步密码库", true, None::<&str>)?;
+                let item_lock = MenuItem::with_id(app, "tray-lock", "锁定密码库", true, None::<&str>)?;
+                let sep = PredefinedMenuItem::separator(app)?;
+                let item_quit = MenuItem::with_id(app, "tray-quit", "退出 LiteWarden", true, None::<&str>)?;
+                let menu = Menu::with_items(
+                    app,
+                    &[&item_show, &item_qa, &item_sync, &item_lock, &sep, &item_quit],
+                )?;
+
+                let mut builder = TrayIconBuilder::with_id("main-tray")
+                    .tooltip("LiteWarden 密码管理器")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            show_main_window(tray.app_handle());
+                        }
+                    })
+                    .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                        "tray-show" => show_main_window(app_handle),
+                        "tray-quick-access" => {
+                            #[cfg(windows)]
+                            {
+                                let target =
+                                    platform::windows::window_probe::capture_foreground_window();
+                                app_handle.state::<AppState>().set_captured_target(target);
+                            }
+                            if let Some(qa) = app_handle.get_webview_window("quick-access") {
+                                mark_qa_opened_now();
+                                if !app_handle.state::<AppState>().mark_qa_positioned() {
+                                    let _ = qa.center();
+                                }
+                                let _ = qa.unminimize();
+                                let _ = qa.show();
+                                #[cfg(windows)]
+                                if let Ok(hwnd) = qa.hwnd() {
+                                    platform::windows::window_probe::restore_foreground_window(
+                                        hwnd.0 as isize,
+                                    );
+                                }
+                                let _ = qa.set_focus();
+                                let _ = qa.emit("quick-access-opened", ());
+                            }
+                        }
+                        "tray-sync" => {
+                            let handle = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let state = handle.state::<AppState>();
+                                if let Ok(snapshot) = perform_sync(&state).await {
+                                    let _ = handle.emit("vault-synced", snapshot);
+                                }
+                            });
+                        }
+                        "tray-lock" => {
+                            let handle = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                {
+                                    let state = handle.state::<AppState>();
+                                    let mut guard = state.session.lock().await;
+                                    *guard = None;
+                                }
+                                if let Some(qa) = handle.get_webview_window("quick-access") {
+                                    let _ = qa.hide();
+                                }
+                                let _ = handle.emit("vault-locked", "manual_tray");
+                            });
+                        }
+                        "tray-quit" => {
+                            app_handle.exit(0);
+                        }
+                        _ => {}
+                    });
+
+                if let Some(icon) = app.default_window_icon() {
+                    builder = builder.icon(icon.clone());
+                }
+                let _ = builder.build(app)?;
+            }
+
+            if let Some(window) = app.get_webview_window("main") {
+                if start_minimized {
+                    let _ = window.hide();
+                } else {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+
+                // 点击主窗口关闭按钮时：按用户设置最小化到托盘或彻底退出
+                let main_clone = window.clone();
+                let app_for_close = app.handle().clone();
+                window.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        if app_for_close.state::<AppState>().get_close_to_tray() {
+                            api.prevent_close();
+                            let _ = main_clone.hide();
+                        } else {
+                            app_for_close.exit(0);
+                        }
+                    }
+                });
+            }
+
+            // Quick Access 浮窗失焦事件：受用户设置 quick_access_hide_on_blur 控制（呼出 350ms 内防焦点抖动秒关）
+            if let Some(qa) = app.get_webview_window("quick-access") {
+                let qa_clone = qa.clone();
+                let app_for_blur = app.handle().clone();
+                qa.on_window_event(move |event| {
+                    if let WindowEvent::Focused(false) = event {
+                        if is_within_qa_open_grace_period() {
+                            return;
+                        }
+                        if app_for_blur.state::<AppState>().get_hide_on_blur() {
+                            let _ = qa_clone.hide();
+                        }
+                    }
+                });
+            }
+
+            // 启动 Windows 11 Passkey 插件进程外 COM 服务（若已安装稀疏包身份）
+            #[cfg(windows)]
+            {
+                let skip_uv = app
+                    .state::<AppState>()
+                    .open_store()
+                    .ok()
+                    .and_then(|s| s.get_setting("passkey_skip_uv_when_unlocked").ok().flatten())
+                    .map(|v| v == "true")
+                    .unwrap_or(false);
+                platform::windows::passkey_plugin::set_skip_uv_when_unlocked(skip_uv);
+                platform::windows::passkey_plugin::start_passkey_com_server(app.handle().clone());
+                if std::env::args().any(|a| a.eq_ignore_ascii_case("--passkey-plugin")) {
+                    if let Some(main_win) = app.get_webview_window("main") {
+                        let _ = main_win.hide();
+                    }
+                }
+            }
+
+            // 启动 Windows 全局热键监听（从本地设置读取，默认 Ctrl + Alt + Space）
+            #[cfg(windows)]
+            {
+                let saved_hotkey = app
+                    .state::<AppState>()
+                    .open_store()
+                    .ok()
+                    .and_then(|s| s.get_setting("quick_access_hotkey").ok().flatten())
+                    .unwrap_or_else(|| "Ctrl + Alt + Space".into());
+
+                let app_handle = app.handle().clone();
+                platform::windows::hotkey::start_global_hotkey_listener(saved_hotkey, move || {
+                    let handle = app_handle.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        let Some(qa) = handle.get_webview_window("quick-access") else {
+                            return;
+                        };
+
+                        if qa.is_visible().unwrap_or(false) && qa.is_focused().unwrap_or(false) {
+                            let _ = qa.hide();
+                            let state = handle.state::<AppState>();
+                            if let Some(target) = state.get_captured_target() {
+                                platform::windows::window_probe::restore_foreground_window(
+                                    target.hwnd,
+                                );
+                            }
+                            return;
+                        }
+
+                        // 呼出浮窗前瞬间抓取前台窗口上下文
+                        let target = platform::windows::window_probe::capture_foreground_window();
+                        let state = handle.state::<AppState>();
+                        state.touch_activity();
+                        state.set_captured_target(target);
+
+                        mark_qa_opened_now();
+                        // 仅首次呼出时居中，之后保留用户拖动后的位置
+                        if !state.mark_qa_positioned() {
+                            let _ = qa.center();
+                        }
+                        let _ = qa.unminimize();
+                        let _ = qa.show();
+                        if let Ok(hwnd) = qa.hwnd() {
+                            platform::windows::window_probe::restore_foreground_window(
+                                hwnd.0 as isize,
+                            );
+                        }
+                        let _ = qa.set_focus();
+                        let _ = qa.emit("quick-access-opened", ());
+                    });
+                });
+
+                // 启动 Windows 锁屏（Win+L）、系统睡眠/休眠与单实例唤醒监听
+                let app_for_syslock = app.handle().clone();
+                let app_for_wake = app.handle().clone();
+                platform::windows::session_watch::start_session_lock_watcher(
+                    move |reason| {
+                        let handle = app_for_syslock.clone();
+                        let reason_str = reason.to_string();
+                        tauri::async_runtime::spawn(async move {
+                            let locked_now = {
+                                let state = handle.state::<AppState>();
+                                let mut guard = state.session.lock().await;
+                                if guard.is_some() {
+                                    *guard = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if locked_now {
+                                if let Some(qa) = handle.get_webview_window("quick-access") {
+                                    let _ = qa.hide();
+                                }
+                                let _ = handle.emit("vault-locked", reason_str);
+                            }
+                        });
+                    },
+                    move || {
+                        show_main_window(&app_for_wake);
+                    },
+                );
+                // 浮窗处于“钉住不关闭”且可见时，自动跟随用户点击的新外部窗口实时刷新推荐列表
+                let app_for_follow = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(350));
+                    loop {
+                        interval.tick().await;
+                        let Some(qa) = app_for_follow.get_webview_window("quick-access") else {
+                            continue;
+                        };
+                        if !qa.is_visible().unwrap_or(false) {
+                            continue;
+                        }
+                        let state = app_for_follow.state::<AppState>();
+                        if state.get_hide_on_blur() {
+                            continue;
+                        }
+                        if let Some(new_target) =
+                            platform::windows::window_probe::capture_foreground_window()
+                        {
+                            let changed = match state.get_captured_target() {
+                                Some(prev) => {
+                                    prev.hwnd != new_target.hwnd
+                                        || prev.title != new_target.title
+                                        || prev.browser_url != new_target.browser_url
+                                }
+                                None => true,
+                            };
+                            if changed {
+                                state.set_captured_target(Some(new_target));
+                                let _ = qa.emit("quick-access-target-changed", ());
+                            }
+                        }
+                    }
+                });
+            }
+
+            // 启动后台闲置自动锁定轮询任务（每 10 秒检查一次，CPU 占用可忽略）
+            {
+                let app_for_idle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+                    loop {
+                        interval.tick().await;
+                        let state = app_for_idle.state::<AppState>();
+                        if state.get_auto_lock_mode() != "idle" {
+                            continue;
+                        }
+                        let timeout_secs = state.get_auto_lock_minutes().saturating_mul(60);
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let elapsed = now.saturating_sub(state.get_last_activity_unix());
+                        if elapsed < timeout_secs {
+                            continue;
+                        }
+                        let locked_now = {
+                            let mut guard = state.session.lock().await;
+                            if guard.is_some() {
+                                *guard = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if locked_now {
+                            if let Some(qa) = app_for_idle.get_webview_window("quick-access") {
+                                let _ = qa.hide();
+                            }
+                            let _ = app_for_idle.emit("vault-locked", "idle_timeout");
+                        }
+                    }
+                });
+            }
+
+            // 启动后台定时自动同步任务（默认每 15 分钟静默同步一次，可在设置中调整或关闭）
+            {
+                let app_for_autosync = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    loop {
+                        interval.tick().await;
+                        let mins = app_for_autosync
+                            .state::<AppState>()
+                            .get_auto_sync_interval_mins();
+                        if mins == 0 {
+                            continue;
+                        }
+                        spawn_silent_sync_if_stale(app_for_autosync.clone(), (mins * 60) as i64);
+                    }
+                });
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_status,
+            login_vault,
+            login_vault_api_key,
+            unlock_vault,
+            unlock_vault_with_pin,
+            get_winhello_status,
+            enable_winhello,
+            disable_winhello,
+            unlock_vault_with_winhello,
+            get_desktop_behavior,
+            set_desktop_behavior,
+            get_sync_settings,
+            set_sync_settings,
+            get_pin_status,
+            set_pin,
+            update_pin_policy,
+            clear_pin,
+            sync_vault,
+            create_cipher,
+            update_cipher,
+            toggle_cipher_favorite,
+            soft_delete_cipher,
+            restore_cipher,
+            permanent_delete_cipher,
+            create_folder,
+            rename_folder,
+            delete_folder,
+            get_win11_passkey_status,
+            register_win11_passkey_plugin,
+            unregister_win11_passkey_plugin,
+            sync_win11_passkey_credentials,
+            provision_win11_passkey_identity,
+            remove_win11_passkey_identity,
+            uninstall_app_and_certs,
+            open_windows_developer_settings,
+            open_windows_passkey_settings,
+            set_win11_passkey_skip_uv,
+            self_test_cipher_passkey,
+            delete_cipher_passkey,
+            lock_vault,
+            logout_vault,
+            get_totp,
+            scan_screen_totp_qr,
+            decode_totp_qr_luma,
+            read_clipboard_totp_qr,
+            generate_password_cmd,
+            export_vault_backup,
+            generate_passphrase_cmd,
+            generate_pin_cmd,
+            duckduckgo_get_config,
+            duckduckgo_save_token,
+            duckduckgo_clear_config,
+            duckduckgo_generate_alias_cmd,
+            open_external_url,
+            copy_secret,
+            get_security_settings,
+            set_security_settings,
+            report_activity,
+            is_running_elevated,
+            relaunch_as_admin,
+            get_hotkey_status,
+            set_global_hotkey,
+            get_autotype_settings,
+            set_autotype_settings,
+            get_quick_access_context,
+            open_quick_access_preview,
+            hide_quick_access,
+            bind_target_to_cipher,
+            forget_window_recommendation,
+            probe_cursor_window,
+            wait_for_drag_probe,
+            execute_quick_fill,
+        ])
+        .build(tauri::generate_context!())
+        .expect("启动 LiteWarden 桌面端失败")
+        .run(|_app_handle, event| {
+            // 防止后台 COM 服务 / 消息循环线程导致进程退出阶段在任务管理器残留无窗口僵尸进程
+            if matches!(event, tauri::RunEvent::Exit) {
+                #[cfg(windows)]
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    unsafe {
+                        let _ = windows::Win32::System::Threading::TerminateProcess(
+                            windows::Win32::System::Threading::GetCurrentProcess(),
+                            0,
+                        );
+                    }
+                });
+            }
+        });
+}

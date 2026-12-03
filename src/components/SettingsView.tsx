@@ -1,0 +1,1653 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { listen } from "@tauri-apps/api/event";
+import {
+  Check,
+  Copy,
+  Crosshair,
+  Download,
+  Eye,
+  EyeOff,
+  Fingerprint,
+  KeyRound,
+  Keyboard,
+  Lock,
+  LogOut,
+  Monitor,
+  Moon,
+  Shield,
+  Sun,
+  Trash2,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
+import {
+  api,
+  type AutoTypeSettingsDto,
+  type DesktopBehaviorDto,
+  type HotkeyStatusDto,
+  type PinStatusDto,
+  type SecuritySettingsDto,
+  type TargetWindowInfo,
+  type VaultExportFormat,
+  type VaultSnapshot,
+  type Win11PasskeyStatusDto,
+  type WinHelloStatusDto,
+} from "@/lib/tauri";
+import {
+  applyThemePreference,
+  getSystemResolvedScheme,
+  readThemePreference,
+  type ThemePreference,
+} from "@/lib/theme";
+
+interface SettingsViewProps {
+  snapshot: VaultSnapshot;
+  onLock: () => Promise<void>;
+  onLogout: () => Promise<void>;
+}
+
+export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) {
+  const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
+  const [systemScheme, setSystemScheme] = useState<"light" | "dark">(() =>
+    getSystemResolvedScheme(),
+  );
+  const [hotkey, setHotkey] = useState<HotkeyStatusDto | null>(null);
+  const [autoTypeSettings, setAutoTypeSettings] = useState<AutoTypeSettingsDto>({
+    hideOnBlur: true,
+    clearBeforeType: true,
+    useHardwareScancode: false,
+    tabDelayMs: 90,
+    charDelayMs: 11,
+    defaultSequence: "{USERNAME}{TAB}{PASSWORD}",
+  });
+  const [seqDraft, setSeqDraft] = useState("{USERNAME}{TAB}{PASSWORD}");
+  const [seqSavedTip, setSeqSavedTip] = useState(false);
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const [hotkeyMessage, setHotkeyMessage] = useState<string | null>(null);
+  const [draggingProbe, setDraggingProbe] = useState(false);
+  const [probedWindow, setProbedWindow] = useState<TargetWindowInfo | null>(null);
+  const [copiedRule, setCopiedRule] = useState(false);
+  const [isElevated, setIsElevated] = useState(false);
+  const [elevateError, setElevateError] = useState<string | null>(null);
+
+  // 自动锁定与剪贴板策略
+  const [securitySettings, setSecuritySettings] = useState<SecuritySettingsDto>({
+    autoLockMode: "idle",
+    autoLockMinutes: 15,
+    clipboardClearSecs: 30,
+  });
+  const [lockMinsInput, setLockMinsInput] = useState("15");
+  const [clipSecsInput, setClipSecsInput] = useState("30");
+  const [securityTip, setSecurityTip] = useState<string | null>(null);
+
+  // 快速 PIN 状态
+  const [pinStatus, setPinStatus] = useState<PinStatusDto>({
+    enabled: false,
+    policy: { maxAttempts: 5, requireMasterOnRestart: false, minLength: 4 },
+    failedAttempts: 0,
+    remainingAttempts: 5,
+  });
+  const [pinEditorOpen, setPinEditorOpen] = useState(false);
+  const [pinMasterPassword, setPinMasterPassword] = useState("");
+  const [showPinMaster, setShowPinMaster] = useState(false);
+  const [newPin, setNewPin] = useState("");
+  const [confirmPin, setConfirmPin] = useState("");
+  const [showNewPin, setShowNewPin] = useState(false);
+  const [pinSaving, setPinSaving] = useState(false);
+  const [pinNotice, setPinNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  // Windows Hello 生物识别解锁状态
+  const [winHello, setWinHello] = useState<WinHelloStatusDto>({
+    available: false,
+    enabled: false,
+    reason: "",
+  });
+  const [whEditorOpen, setWhEditorOpen] = useState(false);
+  const [whMasterPassword, setWhMasterPassword] = useState("");
+  const [showWhMaster, setShowWhMaster] = useState(false);
+  const [whSaving, setWhSaving] = useState(false);
+  const [whNotice, setWhNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  // 桌面常驻与开机自启
+  const [desktopBehavior, setDesktopBehavior] = useState<DesktopBehaviorDto>({
+    closeToTray: true,
+    autostartEnabled: false,
+  });
+  const [desktopTip, setDesktopTip] = useState<string | null>(null);
+  const [passkeyStatus, setPasskeyStatus] = useState<Win11PasskeyStatusDto | null>(null);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyMsg, setPasskeyMsg] = useState<string | null>(null);
+  const [passkeyErr, setPasskeyErr] = useState<string | null>(null);
+  const [confirmUninstall, setConfirmUninstall] = useState(false);
+  const [uninstallBusy, setUninstallBusy] = useState(false);
+  const [uninstallErr, setUninstallErr] = useState<string | null>(null);
+  const [exportFormat, setExportFormat] = useState<VaultExportFormat>("encryptedJson");
+  const [exportMasterPwd, setExportMasterPwd] = useState("");
+  const [exportBackupPwd, setExportBackupPwd] = useState("");
+  const [exportIncludeDeleted, setExportIncludeDeleted] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [exportErr, setExportErr] = useState<string | null>(null);
+  const [syncIntervalMins, setSyncIntervalMins] = useState<number>(15);
+
+  useEffect(() => {
+    void api.getHotkeyStatus().then(setHotkey).catch(() => {});
+    void api.isRunningElevated().then(setIsElevated).catch(() => {});
+    void api.getPinStatus().then(setPinStatus).catch(() => {});
+    void api.getWinHelloStatus().then(setWinHello).catch(() => {});
+    void api.getDesktopBehavior().then(setDesktopBehavior).catch(() => {});
+    void api.getWin11PasskeyStatus().then(setPasskeyStatus).catch(() => {});
+    void api
+      .getSyncSettings()
+      .then((s) => setSyncIntervalMins(s.intervalMins))
+      .catch(() => {});
+    void api
+      .getSecuritySettings()
+      .then((s) => {
+        setSecuritySettings(s);
+        setLockMinsInput(String(s.autoLockMinutes));
+        setClipSecsInput(String(s.clipboardClearSecs));
+      })
+      .catch(() => {});
+    void api
+      .getAutoTypeSettings()
+      .then((s) => {
+        setAutoTypeSettings(s);
+        setSeqDraft(s.defaultSequence);
+      })
+      .catch(() => {});
+
+    let unlistenSettings: (() => void) | undefined;
+    let unlistenPin: (() => void) | undefined;
+    let unlistenSecurity: (() => void) | undefined;
+    let unlistenWh: (() => void) | undefined;
+    void listen<AutoTypeSettingsDto>("autotype-settings-changed", (event) => {
+      setAutoTypeSettings(event.payload);
+      setSeqDraft(event.payload.defaultSequence);
+    }).then((fn) => {
+      unlistenSettings = fn;
+    });
+    void listen<PinStatusDto>("pin-status-changed", (event) => {
+      setPinStatus(event.payload);
+    }).then((fn) => {
+      unlistenPin = fn;
+    });
+    void listen<SecuritySettingsDto>("security-settings-changed", (event) => {
+      setSecuritySettings(event.payload);
+      setLockMinsInput(String(event.payload.autoLockMinutes));
+      setClipSecsInput(String(event.payload.clipboardClearSecs));
+    }).then((fn) => {
+      unlistenSecurity = fn;
+    });
+    void listen<WinHelloStatusDto>("winhello-status-changed", (event) => {
+      setWinHello(event.payload);
+    }).then((fn) => {
+      unlistenWh = fn;
+    });
+    return () => {
+      if (unlistenSettings) unlistenSettings();
+      if (unlistenPin) unlistenPin();
+      if (unlistenSecurity) unlistenSecurity();
+      if (unlistenWh) unlistenWh();
+    };
+  }, []);
+
+  const updateSecurityOption = async (patch: Partial<SecuritySettingsDto>) => {
+    try {
+      const updated = await api.setSecuritySettings(patch);
+      setSecuritySettings(updated);
+      setLockMinsInput(String(updated.autoLockMinutes));
+      setClipSecsInput(String(updated.clipboardClearSecs));
+      setSecurityTip("策略已保存并生效");
+      window.setTimeout(() => setSecurityTip(null), 1600);
+    } catch {
+      // 忽略异常
+    }
+  };
+
+  const handleSavePin = async (e: FormEvent) => {
+    e.preventDefault();
+    setPinNotice(null);
+    if (!pinMasterPassword) {
+      setPinNotice({ kind: "err", text: "请先输入当前主密码进行身份核验" });
+      return;
+    }
+    if (newPin.length < 4) {
+      setPinNotice({ kind: "err", text: "PIN 长度至少需要 4 位" });
+      return;
+    }
+    if (newPin !== confirmPin) {
+      setPinNotice({ kind: "err", text: "两次输入的 PIN 不一致" });
+      return;
+    }
+    setPinSaving(true);
+    try {
+      const updated = await api.setPin(pinMasterPassword, newPin, pinStatus.policy);
+      setPinStatus(updated);
+      setPinMasterPassword("");
+      setNewPin("");
+      setConfirmPin("");
+      setPinEditorOpen(false);
+      setPinNotice({ kind: "ok", text: "快捷 PIN 已启用" });
+      window.setTimeout(() => setPinNotice(null), 2000);
+    } catch (err) {
+      setPinNotice({ kind: "err", text: typeof err === "string" ? err : String(err) });
+    } finally {
+      setPinSaving(false);
+    }
+  };
+
+  const handleClearPin = async () => {
+    setPinNotice(null);
+    try {
+      const updated = await api.clearPin();
+      setPinStatus(updated);
+      setPinEditorOpen(false);
+      setPinNotice({ kind: "ok", text: "已清除快捷 PIN" });
+      window.setTimeout(() => setPinNotice(null), 2000);
+    } catch (err) {
+      setPinNotice({ kind: "err", text: typeof err === "string" ? err : String(err) });
+    }
+  };
+
+  const handleEnableWinHello = async (e: FormEvent) => {
+    e.preventDefault();
+    setWhNotice(null);
+    if (!whMasterPassword) {
+      setWhNotice({ kind: "err", text: "请先输入当前主密码进行身份核验" });
+      return;
+    }
+    setWhSaving(true);
+    try {
+      const updated = await api.enableWinHello(whMasterPassword);
+      setWinHello(updated);
+      setWhMasterPassword("");
+      setWhEditorOpen(false);
+      setWhNotice({ kind: "ok", text: "Windows Hello 已启用" });
+      window.setTimeout(() => setWhNotice(null), 2200);
+    } catch (err) {
+      setWhNotice({ kind: "err", text: typeof err === "string" ? err : String(err) });
+    } finally {
+      setWhSaving(false);
+    }
+  };
+
+  const handleDisableWinHello = async () => {
+    setWhNotice(null);
+    try {
+      const updated = await api.disableWinHello();
+      setWinHello(updated);
+      setWhEditorOpen(false);
+      setWhNotice({ kind: "ok", text: "已停用 Windows Hello" });
+      window.setTimeout(() => setWhNotice(null), 2000);
+    } catch (err) {
+      setWhNotice({ kind: "err", text: typeof err === "string" ? err : String(err) });
+    }
+  };
+
+  const updateDesktopBehavior = async (patch: Partial<DesktopBehaviorDto>) => {
+    try {
+      const updated = await api.setDesktopBehavior(patch);
+      setDesktopBehavior(updated);
+      setDesktopTip("设置已生效");
+      window.setTimeout(() => setDesktopTip(null), 1600);
+    } catch (err) {
+      setDesktopTip(typeof err === "string" ? err : String(err));
+      window.setTimeout(() => setDesktopTip(null), 3000);
+    }
+  };
+
+  const updateAutoTypeOption = async (patch: Partial<AutoTypeSettingsDto>) => {
+    try {
+      const next = await api.setAutoTypeSettings(patch);
+      setAutoTypeSettings(next);
+      if (patch.defaultSequence !== undefined) {
+        setSeqDraft(next.defaultSequence);
+        setSeqSavedTip(true);
+        window.setTimeout(() => setSeqSavedTip(false), 1600);
+      }
+    } catch {
+      // 忽略异常
+    }
+  };
+
+  const applyHotkey = async (shortcut: string) => {
+    setHotkeyMessage(null);
+    try {
+      const next = await api.setGlobalHotkey(shortcut);
+      setHotkey(next);
+      setHotkeyMessage(
+        next.registered
+          ? `全局快捷键已切换为 ${next.shortcut} 并立即生效`
+          : `${next.shortcut} 当前仍被其他软件占用，请换一个组合键`,
+      );
+    } catch (err) {
+      setHotkeyMessage(typeof err === "string" ? err : String(err));
+    }
+  };
+
+  useEffect(() => {
+    if (!recordingHotkey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === "Escape") {
+        setRecordingHotkey(false);
+        return;
+      }
+
+      const modKeys = ["Control", "Alt", "Shift", "Meta"];
+      if (modKeys.includes(e.key)) {
+        return;
+      }
+
+      const parts: string[] = [];
+      if (e.ctrlKey) parts.push("Ctrl");
+      if (e.altKey) parts.push("Alt");
+      if (e.shiftKey) parts.push("Shift");
+      if (e.metaKey) parts.push("Win");
+
+      let keyName = e.key;
+      if (e.code === "Space" || e.key === " ") keyName = "Space";
+      else if (e.code.startsWith("Key")) keyName = e.code.slice(3);
+      else if (e.code.startsWith("Digit")) keyName = e.code.slice(5);
+      else if (e.code === "Backquote") keyName = "`";
+      else if (e.code === "Backslash") keyName = "\\";
+      else if (e.code === "Semicolon") keyName = ";";
+      else if (e.code === "Slash") keyName = "/";
+      else if (/^F([1-9]|1[0-2])$/.test(e.code)) keyName = e.code;
+
+      parts.push(keyName);
+      setRecordingHotkey(false);
+      void applyHotkey(parts.join(" + "));
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recordingHotkey]);
+
+  const startSettingsDragProbe = async () => {
+    if (draggingProbe) return;
+    setDraggingProbe(true);
+    try {
+      const info = await api.waitForDragProbe();
+      if (info) {
+        setProbedWindow(info);
+      }
+    } catch {
+      // 忽略探测异常
+    } finally {
+      setDraggingProbe(false);
+    }
+  };
+
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onMediaChange = (e: MediaQueryListEvent) => {
+      setSystemScheme(e.matches ? "dark" : "light");
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "color-scheme") {
+        const next = readThemePreference();
+        setTheme(next);
+        applyThemePreference(next);
+      }
+    };
+    media.addEventListener("change", onMediaChange);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      media.removeEventListener("change", onMediaChange);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  const selectTheme = (next: ThemePreference) => {
+    setTheme(next);
+    applyThemePreference(next);
+  };
+
+  return (
+    <div className="lw-scroll h-full overflow-y-auto p-4 sm:p-6">
+      <div className="mx-auto max-w-xl space-y-5">
+        <div>
+          <h2 className="text-base font-semibold text-fg">设置与安全状态</h2>
+          <p className="text-xs text-fg-muted">统一外观配置与当前账号连接信息</p>
+        </div>
+
+        {/* 外观设置：三态主题控制 */}
+        <section className="rounded-xl border border-border bg-surface p-4 space-y-3">
+          <div className="text-xs font-medium text-fg">外观配色</div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {(
+              [
+                {
+                  id: "system" as const,
+                  label: `跟随系统（当前${systemScheme === "dark" ? "深色" : "浅色"}）`,
+                  icon: Monitor,
+                },
+                { id: "light" as const, label: "浅色模式", icon: Sun },
+                { id: "dark" as const, label: "深色模式", icon: Moon },
+              ] as const
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const active = theme === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => selectTheme(opt.id)}
+                  className={`flex items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition-colors cursor-pointer ${
+                    active
+                      ? "border-primary bg-primary-soft text-primary"
+                      : "border-border bg-surface-muted/40 text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span className="leading-snug">{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* 账号信息 */}
+        <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-medium text-fg">当前密码库连接</span>
+            <Badge variant="success">阶段 2C · 完整读写 + FIDO2 核心</Badge>
+          </div>
+          <div className="space-y-1.5 rounded-lg bg-surface-muted/50 p-3">
+            <div className="flex justify-between gap-2">
+              <span className="text-fg-subtle">账号邮箱</span>
+              <span className="font-medium text-fg">{snapshot.profile.email}</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-fg-subtle">服务端地址</span>
+              <span className="truncate font-mono text-fg">{snapshot.profile.serverUrl}</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-fg-subtle">已同步条目</span>
+              <span className="text-fg">
+                {snapshot.ciphers.length} 条（{snapshot.folders.length} 个分组）
+              </span>
+            </div>
+            {snapshot.syncedAt && (
+              <div className="flex justify-between gap-2">
+                <span className="text-fg-subtle">最近同步</span>
+                <span className="text-fg">
+                  {new Date(snapshot.syncedAt).toLocaleString("zh-CN")}
+                </span>
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/60">
+              <label htmlFor="sync-interval" className="text-fg-subtle">
+                后台自动同步频率
+              </label>
+              <select
+                id="sync-interval"
+                value={syncIntervalMins}
+                onChange={async (e) => {
+                  const val = Number(e.target.value);
+                  setSyncIntervalMins(val);
+                  try {
+                    const updated = await api.setSyncSettings(val);
+                    setSyncIntervalMins(updated.intervalMins);
+                  } catch {
+                    // 忽略异常
+                  }
+                }}
+                className="h-7 rounded-md border border-border bg-surface px-2 text-xs text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+              >
+                <option value={5}>每 5 分钟</option>
+                <option value={15}>每 15 分钟（推荐）</option>
+                <option value={30}>每 30 分钟</option>
+                <option value={60}>每 60 分钟</option>
+                <option value={0}>仅手动同步</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2 pt-1">
+            <Button variant="outline" size="sm" onClick={() => void onLock()}>
+              <Lock className="h-3.5 w-3.5" />
+              立即锁定（清除内存密钥）
+            </Button>
+            <Button variant="danger" size="sm" onClick={() => void onLogout()}>
+              <LogOut className="h-3.5 w-3.5" />
+              退出并清除本地缓存
+            </Button>
+          </div>
+        </section>
+
+        {/* 安全与解锁（精简合一：快捷 PIN + 自动锁定策略 + 剪贴板自动清空） */}
+        <section className="rounded-xl border border-border bg-surface p-4 space-y-3.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-fg">安全与解锁</h3>
+            {(securityTip ||
+              (pinNotice && pinNotice.kind === "ok") ||
+              (whNotice && whNotice.kind === "ok")) && (
+              <Badge variant="success">
+                {securityTip || pinNotice?.text || whNotice?.text}
+              </Badge>
+            )}
+          </div>
+
+          {/* 快捷 PIN 行 */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-fg-muted">
+              快捷 PIN：
+              <span className={pinStatus.enabled ? "font-medium text-fg" : "text-fg-subtle"}>
+                {pinStatus.enabled ? "已启用" : "未启用"}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setPinEditorOpen((v) => !v);
+                  setPinNotice(null);
+                }}
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                设置 / 修改快捷 PIN
+              </Button>
+              {pinStatus.enabled && (
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  onClick={() => void handleClearPin()}
+                >
+                  清除 PIN
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {/* 按需展开的 PIN 设置行（先核验主密码） */}
+          {pinEditorOpen && (
+            <form
+              onSubmit={handleSavePin}
+              className="space-y-2.5 rounded-lg border border-border bg-surface-muted/40 p-3"
+            >
+              <div className="relative">
+                <Input
+                  type={showPinMaster ? "text" : "password"}
+                  autoComplete="current-password"
+                  autoFocus
+                  required
+                  placeholder="输入当前主密码进行身份验证"
+                  value={pinMasterPassword}
+                  onChange={(e) => setPinMasterPassword(e.target.value)}
+                  className="h-8 pr-8 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPinMaster((v) => !v)}
+                  aria-label={showPinMaster ? "隐藏主密码" : "显示主密码"}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-subtle hover:text-fg cursor-pointer"
+                >
+                  {showPinMaster ? (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="relative">
+                  <Input
+                    type={showNewPin ? "text" : "password"}
+                    autoComplete="off"
+                    required
+                    placeholder="输入新 PIN（至少 4 位）"
+                    value={newPin}
+                    onChange={(e) => setNewPin(e.target.value)}
+                    className="h-8 pr-8 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPin((v) => !v)}
+                    aria-label={showNewPin ? "隐藏 PIN" : "显示 PIN"}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-subtle hover:text-fg cursor-pointer"
+                  >
+                    {showNewPin ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+                <Input
+                  type={showNewPin ? "text" : "password"}
+                  autoComplete="off"
+                  required
+                  placeholder="再次确认新 PIN"
+                  value={confirmPin}
+                  onChange={(e) => setConfirmPin(e.target.value)}
+                  className="h-8 text-xs"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-fg-subtle">
+                  连续输错 5 次自动清除 PIN 并切回主密码
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setPinEditorOpen(false);
+                      setPinMasterPassword("");
+                      setNewPin("");
+                      setConfirmPin("");
+                      setPinNotice(null);
+                    }}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={pinSaving || !pinMasterPassword || !newPin}
+                  >
+                    {pinSaving ? "核验并保存中..." : "验证并保存 PIN"}
+                  </Button>
+                </div>
+              </div>
+              {pinNotice && pinNotice.kind === "err" && (
+                <div className="text-[11px] text-danger">{pinNotice.text}</div>
+              )}
+            </form>
+          )}
+
+          {/* Windows Hello 生物识别解锁行 */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
+            <div className="min-w-0 text-fg-muted">
+              Windows Hello：
+              <span
+                className={
+                  winHello.enabled
+                    ? "font-medium text-success"
+                    : winHello.available
+                      ? "text-fg-subtle"
+                      : "text-fg-subtle"
+                }
+              >
+                {winHello.enabled
+                  ? "已启用"
+                  : winHello.available
+                    ? "未启用"
+                    : "系统未配置"}
+              </span>
+              {!winHello.available && winHello.reason && (
+                <div className="mt-0.5 text-[11px] text-fg-subtle">{winHello.reason}</div>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {!winHello.enabled ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={!winHello.available}
+                  onClick={() => {
+                    setWhEditorOpen((v) => !v);
+                    setWhNotice(null);
+                  }}
+                >
+                  <Fingerprint className="h-3.5 w-3.5" />
+                  启用 Windows Hello
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  onClick={() => void handleDisableWinHello()}
+                >
+                  停用 Windows Hello
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {whEditorOpen && !winHello.enabled && (
+            <form
+              onSubmit={handleEnableWinHello}
+              className="space-y-2 rounded-lg border border-border bg-surface-muted/40 p-3"
+            >
+              <div className="relative">
+                <Input
+                  type={showWhMaster ? "text" : "password"}
+                  autoComplete="current-password"
+                  autoFocus
+                  required
+                  placeholder="输入当前主密码，随后唤起 Windows Hello 确认本人身份"
+                  value={whMasterPassword}
+                  onChange={(e) => setWhMasterPassword(e.target.value)}
+                  className="h-8 pr-8 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowWhMaster((v) => !v)}
+                  aria-label={showWhMaster ? "隐藏主密码" : "显示主密码"}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-subtle hover:text-fg cursor-pointer"
+                >
+                  {showWhMaster ? (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-fg-subtle">
+                  仅使用系统 DPAPI 封装会话密钥，绝不保存明文主密码
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setWhEditorOpen(false);
+                      setWhMasterPassword("");
+                      setWhNotice(null);
+                    }}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={whSaving || !whMasterPassword}
+                  >
+                    {whSaving ? "等待系统验证..." : "验证并启用"}
+                  </Button>
+                </div>
+              </div>
+              {whNotice && whNotice.kind === "err" && (
+                <div className="text-[11px] text-danger">{whNotice.text}</div>
+              )}
+            </form>
+          )}
+
+          {/* 桌面常驻与启动 */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+              <label className="flex items-center gap-2 cursor-pointer select-none text-fg">
+                <input
+                  type="checkbox"
+                  checked={desktopBehavior.closeToTray}
+                  onChange={(e) =>
+                    void updateDesktopBehavior({ closeToTray: e.target.checked })
+                  }
+                  className="h-3.5 w-3.5 accent-primary"
+                />
+                关闭主窗口时最小化到系统托盘
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none text-fg">
+                <input
+                  type="checkbox"
+                  checked={desktopBehavior.autostartEnabled}
+                  onChange={(e) =>
+                    void updateDesktopBehavior({ autostartEnabled: e.target.checked })
+                  }
+                  className="h-3.5 w-3.5 accent-primary"
+                />
+                开机静默启动到系统托盘
+              </label>
+            </div>
+            {desktopTip && <Badge variant="success">{desktopTip}</Badge>}
+          </div>
+
+          {/* 自动锁定策略 & 剪贴板密码自动清空 */}
+          <div className="grid grid-cols-1 gap-3 pt-0.5 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label htmlFor="auto-lock-mode" className="block font-medium text-fg-muted">
+                自动锁定策略
+              </label>
+              <div className="flex items-center gap-2">
+                <select
+                  id="auto-lock-mode"
+                  value={securitySettings.autoLockMode}
+                  onChange={(e) =>
+                    void updateSecurityOption({
+                      autoLockMode: e.target.value as "idle" | "system_lock_only",
+                    })
+                  }
+                  className="flex h-9 min-w-0 flex-1 rounded-lg border border-border bg-surface px-2.5 text-xs text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                >
+                  <option value="idle">闲置自动锁定（分钟）</option>
+                  <option value="system_lock_only">仅在系统锁屏或睡眠时锁定</option>
+                </select>
+                {securitySettings.autoLockMode === "idle" && (
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Input
+                      id="auto-lock-mins"
+                      type="text"
+                      inputMode="numeric"
+                      value={lockMinsInput}
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/\D/g, "");
+                        if (digits === "") {
+                          setLockMinsInput("");
+                          return;
+                        }
+                        const num = Math.min(60, parseInt(digits, 10));
+                        setLockMinsInput(num === 0 ? "" : String(num));
+                      }}
+                      onBlur={() => {
+                        const parsed = parseInt(lockMinsInput, 10);
+                        const clamped = Number.isNaN(parsed)
+                          ? 15
+                          : Math.min(60, Math.max(1, parsed));
+                        void updateSecurityOption({ autoLockMinutes: clamped });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          (e.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      className="h-9 w-16 px-2 text-center font-mono text-xs"
+                    />
+                    <span className="text-[11px] text-fg-muted">分</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="clipboard-clear-secs" className="block font-medium text-fg-muted">
+                剪贴板密码自动清空（秒，0 为不清空）
+              </label>
+              <Input
+                id="clipboard-clear-secs"
+                type="text"
+                inputMode="numeric"
+                value={clipSecsInput}
+                onChange={(e) => {
+                  const digits = e.target.value.replace(/\D/g, "");
+                  if (digits === "") {
+                    setClipSecsInput("");
+                    return;
+                  }
+                  const num = Math.min(300, parseInt(digits, 10));
+                  setClipSecsInput(String(num));
+                }}
+                onBlur={() => {
+                  const parsed = parseInt(clipSecsInput, 10);
+                  const clamped =
+                    Number.isNaN(parsed) || parsed <= 0
+                      ? 0
+                      : Math.min(300, Math.max(5, parsed));
+                  void updateSecurityOption({ clipboardClearSecs: clamped });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    (e.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                className="h-9 font-mono text-xs"
+              />
+            </div>
+          </div>
+        </section>
+
+        {/* Windows 全局自动填充（Auto-Type）与拖拽识窗 */}
+        <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-medium text-fg">
+              <Keyboard className="h-4 w-4 text-primary" />
+              Windows 全局自动填充（Auto-Type）
+            </div>
+            {hotkey && (
+              <Badge variant={hotkey.registered ? "success" : "danger"}>
+                {hotkey.shortcut} · {hotkey.registered ? "已就绪" : "热键被占用"}
+              </Badge>
+            )}
+          </div>
+          <p className="text-fg-muted">
+            在任意桌面软件、终端或登录输入框中按{" "}
+            <kbd className="rounded border border-border bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-fg">
+              {hotkey?.shortcut || "Ctrl + Alt + Space"}
+            </kbd>{" "}
+            呼出快捷浮窗，回车即通过安全 Unicode 模拟键入账号密码（键入时若动鼠标或键盘将立即中止）。
+          </p>
+
+          <div className="space-y-2 rounded-lg border border-border bg-surface-muted/40 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-fg">修改全局呼出快捷键</span>
+              <Button
+                variant={recordingHotkey ? "default" : "outline"}
+                size="sm"
+                onClick={() => setRecordingHotkey((v) => !v)}
+              >
+                {recordingHotkey ? "请直接按下组合键... (Esc 取消)" : "点击录制快捷键"}
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-fg-subtle">快捷预设：</span>
+              {["Ctrl + Alt + L", "Ctrl + Shift + Space", "Alt + Q", "Ctrl + Alt + Space"].map(
+                (preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => void applyHotkey(preset)}
+                    className={`rounded border px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                      hotkey?.shortcut === preset
+                        ? "border-primary bg-primary-soft text-primary"
+                        : "border-border bg-surface text-fg-muted hover:text-fg"
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ),
+              )}
+            </div>
+            {hotkeyMessage && (
+              <div className="text-[11px] text-primary">{hotkeyMessage}</div>
+            )}
+          </div>
+
+          <div className="space-y-2 rounded-lg border border-border bg-surface-muted/40 p-3">
+            <label className="flex items-center justify-between gap-3 cursor-pointer select-none">
+              <div>
+                <div className="font-medium text-fg">快捷浮窗失焦后自动关闭</div>
+                <div className="text-[11px] text-fg-muted">
+                  关闭后浮窗将保持置顶显示（与浮窗右上角图钉实时同步），直到按 Esc、点关闭或执行填充
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={autoTypeSettings.hideOnBlur}
+                onChange={(e) => void updateAutoTypeOption({ hideOnBlur: e.target.checked })}
+                className="h-4 w-4 shrink-0 accent-primary"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-3 border-t border-border pt-2 cursor-pointer select-none">
+              <div>
+                <div className="font-medium text-fg">物理键码兼容模式（兼容 QQ / 游戏 / 特殊密码框）</div>
+                <div className="text-[11px] text-fg-muted">
+                  开启后 ASCII 字符改用真实虚拟键码 + 硬件扫描码发送，解决部分软件拦截 Unicode 键入的问题
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={autoTypeSettings.useHardwareScancode}
+                onChange={(e) =>
+                  void updateAutoTypeOption({ useHardwareScancode: e.target.checked })
+                }
+                className="h-4 w-4 shrink-0 accent-primary"
+              />
+            </label>
+          </div>
+
+          {/* 输入节奏与默认序列 */}
+          <div className="space-y-3 rounded-lg border border-border bg-surface-muted/40 p-3">
+            <div className="font-medium text-fg">输入节奏与默认序列</div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label htmlFor="tab-delay-ms" className="block text-[11px] text-fg-muted">
+                  Tab 切换输入框后等待（毫秒）
+                </label>
+                <Input
+                  id="tab-delay-ms"
+                  type="number"
+                  min={10}
+                  max={1500}
+                  step={10}
+                  value={autoTypeSettings.tabDelayMs}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (!Number.isNaN(v)) {
+                      setAutoTypeSettings((s) => ({ ...s, tabDelayMs: v }));
+                    }
+                  }}
+                  onBlur={() =>
+                    void updateAutoTypeOption({ tabDelayMs: autoTypeSettings.tabDelayMs })
+                  }
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="char-delay-ms" className="block text-[11px] text-fg-muted">
+                  单字符输入间隔（毫秒，防丢字）
+                </label>
+                <Input
+                  id="char-delay-ms"
+                  type="number"
+                  min={0}
+                  max={200}
+                  step={1}
+                  value={autoTypeSettings.charDelayMs}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (!Number.isNaN(v)) {
+                      setAutoTypeSettings((s) => ({ ...s, charDelayMs: v }));
+                    }
+                  }}
+                  onBlur={() =>
+                    void updateAutoTypeOption({ charDelayMs: autoTypeSettings.charDelayMs })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label htmlFor="default-seq" className="text-[11px] text-fg-muted">
+                  默认自动填充序列
+                </label>
+                {seqSavedTip && <span className="text-[11px] text-success">已保存</span>}
+              </div>
+              <div className="flex gap-2">
+                <Input
+                  id="default-seq"
+                  type="text"
+                  spellCheck={false}
+                  value={seqDraft}
+                  onChange={(e) => setSeqDraft(e.target.value)}
+                  className="font-mono text-xs"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void updateAutoTypeOption({ defaultSequence: seqDraft })}
+                >
+                  保存
+                </Button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                {[
+                  "{USERNAME}{TAB}{PASSWORD}",
+                  "{USERNAME}{TAB}{PASSWORD}{ENTER}",
+                  "{USERNAME}{TAB}{TAB}{PASSWORD}",
+                ].map((tpl) => (
+                  <button
+                    key={tpl}
+                    type="button"
+                    onClick={() => void updateAutoTypeOption({ defaultSequence: tpl })}
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors cursor-pointer ${
+                      autoTypeSettings.defaultSequence === tpl
+                        ? "border-primary bg-primary-soft text-primary"
+                        : "border-border bg-surface text-fg-muted hover:text-fg"
+                    }`}
+                  >
+                    {tpl}
+                  </button>
+                ))}
+              </div>
+              <div className="text-[10px] text-fg-subtle">
+                支持占位符：{"{USERNAME}"} {"{PASSWORD}"} {"{TOTP}"} {"{TAB}"} {"{SHIFT+TAB}"} {"{ENTER}"} {"{DELAY 200}"} {"{FIELD:名称}"}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void api.openQuickAccessPreview()}
+            >
+              预览快捷浮窗
+            </Button>
+            <Button
+              variant={draggingProbe ? "default" : "secondary"}
+              size="sm"
+              onPointerDown={() => void startSettingsDragProbe()}
+              className="cursor-crosshair"
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+              {draggingProbe ? "拖到目标窗口上松开鼠标..." : "按住拖动到任意窗口识窗"}
+            </Button>
+            {isElevated ? (
+              <Badge variant="success">
+                <Shield className="h-3 w-3" />
+                管理员权限运行中
+              </Badge>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={async () => {
+                  setElevateError(null);
+                  try {
+                    await api.relaunchAsAdmin();
+                  } catch (err) {
+                    setElevateError(typeof err === "string" ? err : String(err));
+                  }
+                }}
+              >
+                <Shield className="h-3.5 w-3.5" />
+                以管理员身份重启（支持管理员权限软件填充）
+              </Button>
+            )}
+          </div>
+          {elevateError && <div className="text-[11px] text-danger">{elevateError}</div>}
+
+          {probedWindow && (
+            <div className="space-y-1.5 rounded-lg border border-primary/25 bg-primary-soft/50 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-fg">识别结果</span>
+                <div className="flex items-center gap-1">
+                  {probedWindow.isBrowser && <Badge>浏览器</Badge>}
+                  {probedWindow.isElevated && <Badge variant="amber">管理员提权 (UIPI)</Badge>}
+                </div>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-fg-subtle">进程名</span>
+                <span className="font-mono text-fg">{probedWindow.exeName || "未知"}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-fg-subtle">窗口标题</span>
+                <span className="truncate text-fg">{probedWindow.title || "无标题"}</span>
+              </div>
+              {probedWindow.productName && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-fg-subtle">产品元数据</span>
+                  <span className="truncate text-fg">{probedWindow.productName}</span>
+                </div>
+              )}
+              {probedWindow.browserUrl && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-fg-subtle">识别到的网址</span>
+                  <span className="truncate font-mono text-success">{probedWindow.browserUrl}</span>
+                </div>
+              )}
+              {(probedWindow.exeName || probedWindow.title) && (() => {
+                const encodeSeg = (s: string) =>
+                  s
+                    .replace(/%/g, "%25")
+                    .replace(/\//g, "%2F")
+                    .replace(/\?/g, "%3F")
+                    .replace(/#/g, "%23")
+                    .replace(/&/g, "%26");
+                const suggestedUri = probedWindow.isBrowser
+                  ? probedWindow.browserUrl ||
+                    `litewarden://win/${encodeSeg(probedWindow.title || probedWindow.exeName)}?field=title`
+                  : `litewarden://win/${encodeSeg(probedWindow.exeName)}?field=exe`;
+                return (
+                  <div className="mt-1.5 flex items-center justify-between gap-2 rounded bg-surface px-2.5 py-1.5">
+                    <code className="truncate font-mono text-[11px] text-primary">
+                      {suggestedUri}
+                    </code>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={async () => {
+                        await api.copySecret(suggestedUri, false, 0);
+                        setCopiedRule(true);
+                        window.setTimeout(() => setCopiedRule(false), 1500);
+                      }}
+                    >
+                      {copiedRule ? (
+                        <Check className="h-3.5 w-3.5 text-success" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                    </Button>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+        </section>
+
+        {/* 通行密钥（Passkey / FIDO2）与 Win11 系统插件状态 */}
+        {passkeyStatus && (
+          <section className="rounded-xl border border-border bg-surface p-4 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-medium text-fg">
+                <Fingerprint className="h-4 w-4 text-success" />
+                通行密钥（Passkey / FIDO2）
+              </div>
+              <Badge
+                variant={
+                  passkeyStatus.pluginRegistered && passkeyStatus.pluginEnabled
+                    ? "success"
+                    : passkeyStatus.pluginApiSupported
+                      ? "primary"
+                      : "default"
+                }
+              >
+                {passkeyStatus.statusLabel}
+              </Badge>
+            </div>
+            <div className="grid grid-cols-1 gap-1.5 rounded-lg bg-surface-muted/50 p-3 sm:grid-cols-3">
+              <div>
+                <div className="text-[11px] text-fg-subtle">已同步通行密钥</div>
+                <div className="mt-0.5 font-mono font-medium text-fg">
+                  {passkeyStatus.vaultPasskeyCount} 个
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-fg-subtle">系统 webauthn.dll</div>
+                <div className="mt-0.5 font-mono font-medium text-fg">
+                  API v{passkeyStatus.webauthnApiVersion}
+                  {passkeyStatus.pluginApiSupported ? "（支持插件）" : "（旧版）"}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-fg-subtle">系统包身份（稀疏包）</div>
+                <div className="mt-0.5 font-medium text-fg">
+                  {passkeyStatus.hasPackageIdentity
+                    ? passkeyStatus.isPackagedMsix
+                      ? "已具备（MSIX 安装版）"
+                      : "已具备（本机稀疏包）"
+                    : "未安装"}
+                </div>
+              </div>
+            </div>
+            <p className="text-[11px] leading-relaxed text-fg-muted">{passkeyStatus.detail}</p>
+
+            {passkeyStatus.pluginApiSupported && !passkeyStatus.hasPackageIdentity && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  size="sm"
+                  disabled={passkeyBusy}
+                  onClick={async () => {
+                    setPasskeyBusy(true);
+                    setPasskeyMsg(null);
+                    setPasskeyErr(null);
+                    try {
+                      const msg = await api.provisionWin11PasskeyIdentity();
+                      const latest = await api.getWin11PasskeyStatus();
+                      setPasskeyStatus(latest);
+                      setPasskeyMsg(msg);
+                    } catch (err) {
+                      setPasskeyErr(typeof err === "string" ? err : String(err));
+                    } finally {
+                      setPasskeyBusy(false);
+                    }
+                  }}
+                >
+                  {passkeyBusy ? "正在生成本机签名..." : "一键本机自签名并启用身份"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={passkeyBusy}
+                  onClick={() => void api.openWindowsDeveloperSettings()}
+                >
+                  打开系统开发者设置
+                </Button>
+              </div>
+            )}
+
+            {passkeyStatus.pluginApiSupported && passkeyStatus.hasPackageIdentity && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {!passkeyStatus.pluginRegistered ? (
+                  <Button
+                    size="sm"
+                    disabled={passkeyBusy}
+                    onClick={async () => {
+                      setPasskeyBusy(true);
+                      setPasskeyMsg(null);
+                      setPasskeyErr(null);
+                      try {
+                        const res = await api.registerWin11PasskeyPlugin();
+                        setPasskeyStatus(res.status);
+                        setPasskeyMsg(res.message);
+                      } catch (err) {
+                        setPasskeyErr(typeof err === "string" ? err : String(err));
+                      } finally {
+                        setPasskeyBusy(false);
+                      }
+                    }}
+                  >
+                    注册为系统 Passkey 提供程序
+                  </Button>
+                ) : (
+                  <>
+                    {!passkeyStatus.pluginEnabled && (
+                      <Button
+                        size="sm"
+                        disabled={passkeyBusy}
+                        onClick={() => void api.openWindowsPasskeySettings()}
+                      >
+                        前往系统开启开关
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={passkeyBusy}
+                      onClick={async () => {
+                        setPasskeyBusy(true);
+                        setPasskeyMsg(null);
+                        setPasskeyErr(null);
+                        try {
+                          const count = await api.syncWin11PasskeyCredentials();
+                          const latest = await api.getWin11PasskeyStatus();
+                          setPasskeyStatus(latest);
+                          setPasskeyMsg(`已同步 ${count} 个通行密钥到 Windows 系统列表`);
+                        } catch (err) {
+                          setPasskeyErr(typeof err === "string" ? err : String(err));
+                        } finally {
+                          setPasskeyBusy(false);
+                        }
+                      }}
+                    >
+                      同步通行密钥到系统
+                    </Button>
+                    {passkeyStatus.pluginEnabled && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={passkeyBusy}
+                        onClick={() => void api.openWindowsPasskeySettings()}
+                      >
+                        系统通行密钥设置
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={passkeyBusy}
+                      onClick={async () => {
+                        setPasskeyBusy(true);
+                        setPasskeyMsg(null);
+                        setPasskeyErr(null);
+                        try {
+                          const res = await api.unregisterWin11PasskeyPlugin();
+                          setPasskeyStatus(res.status);
+                          setPasskeyMsg(res.message);
+                        } catch (err) {
+                          setPasskeyErr(typeof err === "string" ? err : String(err));
+                        } finally {
+                          setPasskeyBusy(false);
+                        }
+                      }}
+                    >
+                      取消系统注册
+                    </Button>
+                  </>
+                )}
+                {!passkeyStatus.isPackagedMsix && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={passkeyBusy}
+                    onClick={async () => {
+                      setPasskeyBusy(true);
+                      setPasskeyMsg(null);
+                      setPasskeyErr(null);
+                      try {
+                        const msg = await api.removeWin11PasskeyIdentity();
+                        const latest = await api.getWin11PasskeyStatus();
+                        setPasskeyStatus(latest);
+                        setPasskeyMsg(msg);
+                      } catch (err) {
+                        setPasskeyErr(typeof err === "string" ? err : String(err));
+                      } finally {
+                        setPasskeyBusy(false);
+                      }
+                    }}
+                    className="text-fg-muted hover:text-danger"
+                  >
+                    移除本机身份与证书
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {passkeyStatus.pluginRegistered && (
+              <label className="flex items-start justify-between gap-3 rounded-lg border border-border bg-bg/60 px-3 py-2.5 cursor-pointer select-none">
+                <div className="space-y-0.5">
+                  <div className="font-medium text-fg">
+                    密码库已解锁时跳过 Windows Hello 二次确认
+                  </div>
+                  <div className="text-[11px] text-fg-muted">
+                    开启后，LiteWarden 处于已解锁状态时创建或使用通行密钥将不再额外弹出 Windows PIN 确认（锁定时仍会自动弹窗解锁）。
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={passkeyStatus.skipUvWhenUnlocked}
+                  disabled={passkeyBusy}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    setPasskeyBusy(true);
+                    setPasskeyMsg(null);
+                    setPasskeyErr(null);
+                    try {
+                      const saved = await api.setWin11PasskeySkipUv(next);
+                      setPasskeyStatus((prev) =>
+                        prev ? { ...prev, skipUvWhenUnlocked: saved } : prev,
+                      );
+                      setPasskeyMsg(
+                        saved
+                          ? "已开启：密码库已解锁时跳过 Windows Hello 二次确认"
+                          : "已关闭：使用通行密钥前仍需通过 Windows Hello 确认",
+                      );
+                    } catch (err) {
+                      setPasskeyErr(typeof err === "string" ? err : String(err));
+                    } finally {
+                      setPasskeyBusy(false);
+                    }
+                  }}
+                  className="mt-0.5 h-4 w-4 accent-primary cursor-pointer"
+                />
+              </label>
+            )}
+
+            {passkeyMsg && <div className="text-[11px] text-success">{passkeyMsg}</div>}
+            {passkeyErr && <div className="text-[11px] text-danger">{passkeyErr}</div>}
+          </section>
+        )}
+
+        {/* 密码库本地导出备份 */}
+        <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
+          <div>
+            <div className="flex items-center gap-1.5 font-medium text-fg">
+              <Download className="h-4 w-4 text-primary" />
+              密码库本地导出备份
+            </div>
+            <p className="mt-0.5 text-[11px] text-fg-muted">
+              导出标准 Bitwarden 兼容格式文件（支持加密 JSON、明文 JSON 与 CSV），全流程在本地内存完成，不经过云端或前端缓存。
+            </p>
+          </div>
+
+          <form
+            onSubmit={async (e: FormEvent) => {
+              e.preventDefault();
+              if (!exportMasterPwd || exportBusy) return;
+              setExportBusy(true);
+              setExportMsg(null);
+              setExportErr(null);
+              try {
+                const res = await api.exportVaultBackup({
+                  masterPassword: exportMasterPwd,
+                  format: exportFormat,
+                  backupPassword:
+                    exportFormat === "encryptedJson" && exportBackupPwd.trim()
+                      ? exportBackupPwd.trim()
+                      : undefined,
+                  includeDeleted: exportIncludeDeleted,
+                });
+                setExportMasterPwd("");
+                setExportBackupPwd("");
+                if (res.cancelled) {
+                  setExportMsg("已取消导出");
+                } else {
+                  setExportMsg(
+                    `备份成功：共导出 ${res.itemCount} 条条目、${res.folderCount} 个分组，已保存至 ${res.path}`,
+                  );
+                }
+              } catch (err) {
+                setExportErr(typeof err === "string" ? err : String(err));
+              } finally {
+                setExportBusy(false);
+              }
+            }}
+            className="space-y-3"
+          >
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {(
+                [
+                  ["encryptedJson", "加密 JSON（推荐）", "密码保护，丢失文件也不泄露"],
+                  ["plainJson", "明文 JSON", "完整保留卡片/身份/匹配规则"],
+                  ["plainCsv", "明文 CSV", "通用表格，仅含登录与笔记"],
+                ] as const
+              ).map(([fmt, title, desc]) => {
+                const active = exportFormat === fmt;
+                return (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => {
+                      setExportFormat(fmt);
+                      setExportMsg(null);
+                      setExportErr(null);
+                    }}
+                    className={`rounded-lg border p-2.5 text-left transition-colors cursor-pointer ${
+                      active
+                        ? "border-primary bg-primary-soft/60"
+                        : "border-border bg-bg/50 hover:bg-surface-muted/40"
+                    }`}
+                  >
+                    <div className={`font-medium ${active ? "text-primary" : "text-fg"}`}>
+                      {title}
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-fg-muted">{desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {exportFormat !== "encryptedJson" && (
+              <div className="rounded-lg border border-amber/40 bg-amber-soft px-3 py-2 text-[11px] text-amber">
+                注意：明文备份不包含任何加密保护，任何人打开文件即可看到全部密码，仅建议用于立即迁移并在导入后及时彻底删除。
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="text-[11px] text-fg-muted">验证当前主密码 *</label>
+                <Input
+                  type="password"
+                  value={exportMasterPwd}
+                  onChange={(e) => setExportMasterPwd(e.target.value)}
+                  placeholder="输入主密码以确认导出"
+                  className="h-8 text-xs"
+                  required
+                />
+              </div>
+              {exportFormat === "encryptedJson" && (
+                <div className="space-y-1">
+                  <label className="text-[11px] text-fg-muted">
+                    独立备份保护密码（可选）
+                  </label>
+                  <Input
+                    type="password"
+                    value={exportBackupPwd}
+                    onChange={(e) => setExportBackupPwd(e.target.value)}
+                    placeholder="留空则默认使用当前主密码加密"
+                    className="h-8 text-xs"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-[11px] text-fg-muted cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={exportIncludeDeleted}
+                  onChange={(e) => setExportIncludeDeleted(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-primary"
+                />
+                <span>包含回收站中的已删除条目</span>
+              </label>
+              <Button type="submit" size="sm" disabled={exportBusy || !exportMasterPwd}>
+                <Download className="h-3.5 w-3.5" />
+                {exportBusy ? "正在生成并导出..." : "选择位置并导出"}
+              </Button>
+            </div>
+          </form>
+
+          {exportMsg && <div className="text-[11px] text-success break-all">{exportMsg}</div>}
+          {exportErr && <div className="text-[11px] text-danger">{exportErr}</div>}
+        </section>
+
+        {/* 卸载程序与清理证书 */}
+        <section className="rounded-xl border border-danger/30 bg-surface p-4 text-xs space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5 font-medium text-fg">
+                <Trash2 className="h-4 w-4 text-danger" />
+                卸载 LiteWarden 与自签名证书
+              </div>
+              <p className="mt-0.5 text-[11px] text-fg-muted">
+                一键卸载 MSIX 程序包并清理系统个人证书与受信任根证书（需确认一次 UAC 授权）。
+              </p>
+            </div>
+            {!confirmUninstall && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setUninstallErr(null);
+                  setConfirmUninstall(true);
+                }}
+                className="shrink-0 border-danger/40 text-danger hover:bg-danger/10"
+              >
+                卸载并清理证书
+              </Button>
+            )}
+          </div>
+
+          {confirmUninstall && (
+            <div className="rounded-lg border border-danger/40 bg-danger/5 p-3 space-y-2.5">
+              <div className="text-[11px] text-fg">
+                确认要卸载 LiteWarden 并移除本地信任的自签名证书吗？点击确认后当前窗口将自动关闭，并弹出独立卸载向导完成清理。
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  disabled={uninstallBusy}
+                  onClick={async () => {
+                    setUninstallBusy(true);
+                    setUninstallErr(null);
+                    try {
+                      await api.uninstallAppAndCerts();
+                    } catch (err) {
+                      setUninstallErr(typeof err === "string" ? err : String(err));
+                      setUninstallBusy(false);
+                    }
+                  }}
+                  className="bg-danger text-white hover:bg-danger/90"
+                >
+                  {uninstallBusy ? "正在启动卸载向导..." : "确认卸载并清理"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={uninstallBusy}
+                  onClick={() => setConfirmUninstall(false)}
+                >
+                  取消
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {uninstallErr && <div className="text-[11px] text-danger">{uninstallErr}</div>}
+        </section>
+
+        {/* 安全提示 */}
+        <section className="rounded-xl border border-border bg-surface p-4 text-xs text-fg-muted space-y-1.5">
+          <div className="flex items-center gap-1.5 font-medium text-fg">
+            <Shield className="h-4 w-4 text-primary" />
+            安全架构说明
+          </div>
+          <p>• 本地 SQLite 仅保存服务端加密密文，锁定后自动通过 Zeroize 擦除内存对称密钥。</p>
+          <p>• Windows 安全复制自动排除系统剪贴板历史（Win+V）与云同步，30 秒后核对哈希自动清空。</p>
+          <p>• 自动填充遵循「抓取 → 确认 → 恢复焦点 → 复核目标 → 键入」闭环，防误填串窗。</p>
+        </section>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,993 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  CreditCard,
+  FileText,
+  Fingerprint,
+  Folder,
+  KeyRound,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  ShieldCheck,
+  Star,
+  Trash2,
+  User,
+  Wand2,
+  X,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
+import { CipherDetail } from "@/components/CipherDetail";
+import { CipherEditor } from "@/components/CipherEditor";
+import { GeneratorView, type GeneratorHistoryItem } from "@/components/GeneratorView";
+import { SettingsView } from "@/components/SettingsView";
+import {
+  api,
+  type QuickFillResultDto,
+  type VaultCipher,
+  type VaultSnapshot,
+  type VaultUri,
+} from "@/lib/tauri";
+
+type NavSection = "vault" | "generator" | "settings";
+type VaultFilter =
+  | { kind: "all" }
+  | { kind: "favorites" }
+  | { kind: "logins" }
+  | { kind: "cards" }
+  | { kind: "identities" }
+  | { kind: "passkeys" }
+  | { kind: "notes" }
+  | { kind: "trash" }
+  | { kind: "folder"; folderId: string };
+
+function formatIdentityName(id: VaultCipher["identity"]): string {
+  if (!id) return "";
+  const parts = [id.firstName, id.middleName, id.lastName].filter(
+    (s): s is string => Boolean(s && s.trim()),
+  );
+  if (parts.length === 0) return "";
+  const joined = parts.join(" ");
+  // 全中文姓名习惯“姓+名”无缝拼接
+  const hasCjk = /[\u4e00-\u9fff]/.test(joined);
+  if (hasCjk && id.lastName && id.firstName && !id.middleName) {
+    return `${id.lastName}${id.firstName}`;
+  }
+  return joined;
+}
+
+function getCipherSubtitle(item: VaultCipher): string {
+  if (item.cipherType === 2) return "安全笔记";
+  if (item.cipherType === 3) {
+    const numberDigits = item.card?.number?.replace(/\s+/g, "") ?? "";
+    const last4 = numberDigits.length >= 4 ? `•••• ${numberDigits.slice(-4)}` : "";
+    const parts = [item.card?.brand, last4].filter(Boolean);
+    if (parts.length > 0) return parts.join(" · ");
+    return item.card?.cardholderName || "卡片";
+  }
+  if (item.cipherType === 4) {
+    const fullName = formatIdentityName(item.identity);
+    return fullName || item.identity?.email || item.identity?.phone || item.identity?.company || "身份";
+  }
+  return item.username || "无用户名";
+}
+
+interface VaultWorkspaceProps {
+  snapshot: VaultSnapshot;
+  sidebarCollapsed?: boolean;
+  onSnapshotUpdated: (snapshot: VaultSnapshot) => void;
+  onLocked: () => void;
+  onLoggedOut: () => void;
+}
+
+function formatRelativeSyncTime(iso: string | null | undefined, nowMs: number): string {
+  if (!iso) return "尚未同步";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "已同步";
+  const diffSecs = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSecs < 60) return "刚刚";
+  const mins = Math.floor(diffSecs / 60);
+  if (mins < 60) return `${mins}分钟前`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}小时前`;
+  const days = Math.floor(hours / 24);
+  return `${days}天前`;
+}
+
+export function VaultWorkspace({
+  snapshot,
+  sidebarCollapsed = false,
+  onSnapshotUpdated,
+  onLocked,
+  onLoggedOut,
+}: VaultWorkspaceProps) {
+  const [section, setSection] = useState<NavSection>("vault");
+  const [filter, setFilter] = useState<VaultFilter>({ kind: "all" });
+  const [query, setQuery] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(
+    snapshot.ciphers.find((c) => !c.deleted)?.id ?? null,
+  );
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [toast, setToast] = useState<string | null>(null);
+  const [editorState, setEditorState] = useState<
+    | null
+    | { mode: "create"; initialUsername?: string; initialPassword?: string }
+    | { mode: "edit"; cipher: VaultCipher }
+  >(null);
+  const [genHistory, setGenHistory] = useState<GeneratorHistoryItem[]>([]);
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+  const [renameFolderDraft, setRenameFolderDraft] = useState("");
+  const [folderBusy, setFolderBusy] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 2600);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSection("vault");
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    let unlisten: (() => void) | undefined;
+    let unlistenSyncStart: (() => void) | undefined;
+    let unlistenSynced: (() => void) | undefined;
+    let unlistenSyncErr: (() => void) | undefined;
+    let unlistenSnapshotUpdated: (() => void) | undefined;
+    void listen<QuickFillResultDto>("autotype-finished", (event) => {
+      showToast(event.payload.message);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    void listen("vault-sync-started", () => {
+      setSyncing(true);
+      setSyncError(null);
+    }).then((fn) => {
+      unlistenSyncStart = fn;
+    });
+    void listen("vault-synced", () => {
+      setSyncing(false);
+      setSyncError(null);
+      setNowTick(Date.now());
+    }).then((fn) => {
+      unlistenSynced = fn;
+    });
+    void listen<string>("vault-sync-error", (event) => {
+      setSyncing(false);
+      setSyncError(event.payload || "同步失败");
+    }).then((fn) => {
+      unlistenSyncErr = fn;
+    });
+    void listen("vault-snapshot-updated", () => {
+      void api.getAppStatus().then((st) => {
+        if (st.snapshot) {
+          onSnapshotUpdated(st.snapshot);
+        }
+      }).catch(() => {});
+    }).then((fn) => {
+      unlistenSnapshotUpdated = fn;
+    });
+
+    const relTimer = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 30_000);
+
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.clearInterval(relTimer);
+      if (unlisten) unlisten();
+      if (unlistenSyncStart) unlistenSyncStart();
+      if (unlistenSynced) unlistenSynced();
+      if (unlistenSyncErr) unlistenSyncErr();
+      if (unlistenSnapshotUpdated) unlistenSnapshotUpdated();
+    };
+  }, []);
+
+  const folderMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of snapshot.folders) {
+      map.set(f.id, f.name);
+    }
+    return map;
+  }, [snapshot.folders]);
+
+  const counts = useMemo(() => {
+    const active = snapshot.ciphers.filter((c) => !c.deleted);
+    return {
+      all: active.length,
+      favorites: active.filter((c) => c.favorite).length,
+      logins: active.filter((c) => c.cipherType === 1).length,
+      cards: active.filter((c) => c.cipherType === 3).length,
+      identities: active.filter((c) => c.cipherType === 4).length,
+      passkeys: active.filter((c) => c.passkeys.length > 0).length,
+      notes: active.filter((c) => c.cipherType === 2).length,
+      trash: snapshot.ciphers.filter((c) => c.deleted).length,
+    };
+  }, [snapshot.ciphers]);
+
+  const filteredCiphers = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return snapshot.ciphers.filter((c) => {
+      if (filter.kind === "trash") {
+        if (!c.deleted) return false;
+      } else {
+        if (c.deleted) return false;
+        if (filter.kind === "favorites" && !c.favorite) return false;
+        if (filter.kind === "logins" && c.cipherType !== 1) return false;
+        if (filter.kind === "cards" && c.cipherType !== 3) return false;
+        if (filter.kind === "identities" && c.cipherType !== 4) return false;
+        if (filter.kind === "passkeys" && c.passkeys.length === 0) return false;
+        if (filter.kind === "notes" && c.cipherType !== 2) return false;
+        if (filter.kind === "folder" && c.folderId !== filter.folderId) return false;
+      }
+
+      if (!q) return true;
+      return (
+        c.name.toLowerCase().includes(q) ||
+        (c.username?.toLowerCase().includes(q) ?? false) ||
+        (c.notes?.toLowerCase().includes(q) ?? false) ||
+        c.uris.some((u) => u.toLowerCase().includes(q)) ||
+        (c.card?.cardholderName?.toLowerCase().includes(q) ?? false) ||
+        (c.card?.brand?.toLowerCase().includes(q) ?? false) ||
+        (c.card?.number?.replace(/\s+/g, "").toLowerCase().includes(q) ?? false) ||
+        formatIdentityName(c.identity).toLowerCase().includes(q) ||
+        (c.identity?.email?.toLowerCase().includes(q) ?? false) ||
+        (c.identity?.phone?.toLowerCase().includes(q) ?? false) ||
+        (c.identity?.company?.toLowerCase().includes(q) ?? false) ||
+        (c.identity?.ssn?.toLowerCase().includes(q) ?? false) ||
+        (c.identity?.address1?.toLowerCase().includes(q) ?? false) ||
+        c.passkeys.some(
+          (p) =>
+            p.rpId.toLowerCase().includes(q) ||
+            (p.rpName?.toLowerCase().includes(q) ?? false) ||
+            (p.userName?.toLowerCase().includes(q) ?? false),
+        )
+      );
+    });
+  }, [snapshot.ciphers, filter, query]);
+
+  const selectedCipher = useMemo(
+    () =>
+      filteredCiphers.find((c) => c.id === selectedId) ??
+      filteredCiphers[0] ??
+      null,
+    [filteredCiphers, selectedId],
+  );
+
+  const handleSync = async () => {
+    setSyncing(true);
+    setSyncError(null);
+    try {
+      const next = await api.syncVault();
+      onSnapshotUpdated(next);
+      setNowTick(Date.now());
+      showToast(`同步完成，共 ${next.ciphers.length} 条记录`);
+    } catch (err) {
+      const msg = typeof err === "string" ? err : String(err);
+      setSyncError(msg);
+      showToast(`同步失败：${msg}`);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleLock = async () => {
+    await api.lockVault();
+    onLocked();
+  };
+
+  const handleLogout = async () => {
+    await api.logoutVault();
+    onLoggedOut();
+  };
+
+  const handleToggleFavorite = async (cipher: VaultCipher) => {
+    try {
+      const next = await api.toggleCipherFavorite(cipher.id, !cipher.favorite);
+      onSnapshotUpdated(next);
+      showToast(!cipher.favorite ? "已加入收藏夹" : "已取消收藏");
+    } catch (err) {
+      showToast(`操作失败：${typeof err === "string" ? err : String(err)}`);
+    }
+  };
+
+  const handleQuickUpdateUris = async (
+    cipher: VaultCipher,
+    nextUris: string[],
+    successMsg: string,
+    nextUriEntries?: VaultUri[],
+  ) => {
+    const next = await api.updateCipher(cipher.id, {
+      cipherType: cipher.cipherType,
+      folderId: cipher.folderId ?? null,
+      name: cipher.name,
+      favorite: cipher.favorite,
+      username: cipher.username ?? null,
+      password: cipher.password ?? null,
+      totpSecret: cipher.totpSecret ?? null,
+      notes: cipher.notes ?? null,
+      uris: nextUris,
+      uriEntries: nextUriEntries ?? null,
+      fields: cipher.fields,
+      card: cipher.card ?? null,
+      identity: cipher.identity ?? null,
+    });
+    onSnapshotUpdated(next);
+    showToast(successMsg);
+  };
+
+  const handleSoftDelete = async (cipher: VaultCipher) => {
+    try {
+      const next = await api.softDeleteCipher(cipher.id);
+      onSnapshotUpdated(next);
+      setEditorState(null);
+      showToast(`已将「${cipher.name}」移入回收站`);
+    } catch (err) {
+      showToast(`删除失败：${typeof err === "string" ? err : String(err)}`);
+    }
+  };
+
+  const handleRestore = async (cipher: VaultCipher) => {
+    try {
+      const next = await api.restoreCipher(cipher.id);
+      onSnapshotUpdated(next);
+      showToast(`已还原「${cipher.name}」`);
+    } catch (err) {
+      showToast(`还原失败：${typeof err === "string" ? err : String(err)}`);
+    }
+  };
+
+  const handlePermanentDelete = async (cipher: VaultCipher) => {
+    try {
+      const next = await api.permanentDeleteCipher(cipher.id);
+      onSnapshotUpdated(next);
+      showToast(`已永久删除「${cipher.name}」`);
+    } catch (err) {
+      showToast(`永久删除失败：${typeof err === "string" ? err : String(err)}`);
+    }
+  };
+
+  const handleCreateFolder = async () => {
+    const trimmed = newFolderName.trim();
+    if (!trimmed || folderBusy) return;
+    setFolderBusy(true);
+    try {
+      const next = await api.createFolder(trimmed);
+      onSnapshotUpdated(next);
+      setNewFolderName("");
+      setCreatingFolder(false);
+      showToast(`已创建分组「${trimmed}」`);
+    } catch (err) {
+      showToast(`创建分组失败：${typeof err === "string" ? err : String(err)}`);
+    } finally {
+      setFolderBusy(false);
+    }
+  };
+
+  const handleRenameFolder = async (folderId: string) => {
+    const trimmed = renameFolderDraft.trim();
+    if (!trimmed || folderBusy) return;
+    setFolderBusy(true);
+    try {
+      const next = await api.renameFolder(folderId, trimmed);
+      onSnapshotUpdated(next);
+      setRenamingFolderId(null);
+      setRenameFolderDraft("");
+      showToast(`分组已重命名为「${trimmed}」`);
+    } catch (err) {
+      showToast(`重命名失败：${typeof err === "string" ? err : String(err)}`);
+    } finally {
+      setFolderBusy(false);
+    }
+  };
+
+  const handleDeleteFolder = async (folderId: string, folderName: string) => {
+    if (folderBusy) return;
+    setFolderBusy(true);
+    try {
+      const next = await api.deleteFolder(folderId);
+      onSnapshotUpdated(next);
+      if (filter.kind === "folder" && filter.folderId === folderId) {
+        setFilter({ kind: "all" });
+      }
+      showToast(`已删除分组「${folderName}」（分组内条目已保留在全部条目中）`);
+    } catch (err) {
+      showToast(`删除分组失败：${typeof err === "string" ? err : String(err)}`);
+    } finally {
+      setFolderBusy(false);
+    }
+  };
+
+  const handleCopy = async (text: string, label: string, isSecret: boolean) => {
+    try {
+      const clearSecs = await api.copySecret(text, isSecret);
+      showToast(
+        isSecret
+          ? clearSecs > 0
+            ? `已安全复制${label}（排除剪贴板历史，${clearSecs} 秒后自动清空）`
+            : `已安全复制${label}（排除剪贴板历史）`
+          : `已复制${label}`,
+      );
+    } catch {
+      await navigator.clipboard.writeText(text);
+      showToast(`已复制${label}`);
+    }
+  };
+
+  const isFilterActive = (target: VaultFilter) => {
+    if (section !== "vault" || filter.kind !== target.kind) return false;
+    if (filter.kind === "folder" && target.kind === "folder") {
+      return filter.folderId === target.folderId;
+    }
+    return true;
+  };
+
+  return (
+    <div className="flex h-full flex-col bg-bg text-fg md:flex-row">
+      {/* 左侧导航栏（默认展开 w-40，可一键折叠为 56px 极窄图标轨 w-14） */}
+      <aside
+        className={`hidden shrink-0 flex-col border-r border-border bg-surface transition-[width] duration-150 md:flex ${
+          sidebarCollapsed ? "w-14" : "w-40"
+        }`}
+      >
+        {/* 上半区：分类筛选 + 分组 */}
+        <nav className="lw-scroll flex-1 space-y-3 overflow-y-auto px-1.5 py-2 text-xs">
+          <div className="space-y-0.5">
+            {(
+              [
+                { f: { kind: "all" } as VaultFilter, label: "全部条目", count: counts.all, icon: ShieldCheck },
+                { f: { kind: "favorites" } as VaultFilter, label: "已收藏", count: counts.favorites, icon: Star },
+                { f: { kind: "logins" } as VaultFilter, label: "登录账号", count: counts.logins, icon: KeyRound },
+                { f: { kind: "cards" } as VaultFilter, label: "卡片", count: counts.cards, icon: CreditCard },
+                { f: { kind: "identities" } as VaultFilter, label: "身份", count: counts.identities, icon: User },
+                { f: { kind: "passkeys" } as VaultFilter, label: "通行密钥", count: counts.passkeys, icon: Fingerprint },
+                { f: { kind: "notes" } as VaultFilter, label: "安全笔记", count: counts.notes, icon: FileText },
+                { f: { kind: "trash" } as VaultFilter, label: "回收站", count: counts.trash, icon: Trash2 },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = isFilterActive(item.f);
+              return (
+                <button
+                  key={item.label}
+                  type="button"
+                  title={`${item.label} (${item.count})`}
+                  onClick={() => {
+                    setSection("vault");
+                    setFilter(item.f);
+                  }}
+                  className={`flex w-full items-center rounded-lg py-1.5 font-medium transition-colors cursor-pointer ${
+                    sidebarCollapsed ? "justify-center px-0" : "justify-between px-2"
+                  } ${
+                    active
+                      ? "bg-primary-soft text-primary"
+                      : "text-fg-muted hover:bg-surface-muted hover:text-fg"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Icon className="h-4 w-4 shrink-0" />
+                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                  </span>
+                  {!sidebarCollapsed && (
+                    <span className="ml-1 shrink-0 font-mono text-[10px] opacity-70">
+                      {item.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {!sidebarCollapsed ? (
+            <div className="space-y-0.5 border-t border-border/60 pt-2">
+              <div className="flex items-center justify-between px-2 pb-0.5">
+                <span className="text-[11px] font-medium text-fg-subtle">分组</span>
+                <button
+                  type="button"
+                  title="新建分组"
+                  onClick={() => {
+                    setCreatingFolder((v) => !v);
+                    setNewFolderName("");
+                  }}
+                  className="rounded p-0.5 text-fg-subtle hover:bg-surface-muted hover:text-fg cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {creatingFolder && (
+                <div className="flex items-center gap-1 px-1 pb-1.5">
+                  <Input
+                    autoFocus
+                    placeholder="新分组名"
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleCreateFolder();
+                      if (e.key === "Escape") setCreatingFolder(false);
+                    }}
+                    className="h-7 px-2 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={folderBusy || !newFolderName.trim()}
+                    onClick={() => void handleCreateFolder()}
+                    className="rounded bg-primary p-1 text-primary-fg disabled:opacity-40 cursor-pointer"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {snapshot.folders.map((folder) => {
+                const target: VaultFilter = { kind: "folder", folderId: folder.id };
+                const active = isFilterActive(target);
+                if (renamingFolderId === folder.id) {
+                  return (
+                    <div key={folder.id} className="flex items-center gap-1 px-1 py-0.5">
+                      <Input
+                        autoFocus
+                        value={renameFolderDraft}
+                        onChange={(e) => setRenameFolderDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void handleRenameFolder(folder.id);
+                          if (e.key === "Escape") setRenamingFolderId(null);
+                        }}
+                        className="h-7 px-2 text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={folderBusy || !renameFolderDraft.trim()}
+                        onClick={() => void handleRenameFolder(folder.id)}
+                        className="rounded bg-primary p-1 text-primary-fg disabled:opacity-40 cursor-pointer"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                }
+                return (
+                  <div
+                    key={folder.id}
+                    className={`group flex w-full items-center justify-between gap-1 rounded-lg px-2 py-1.5 font-medium transition-colors ${
+                      active
+                        ? "bg-primary-soft text-primary"
+                        : "text-fg-muted hover:bg-surface-muted hover:text-fg"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSection("vault");
+                        setFilter(target);
+                        setEditorState(null);
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                    >
+                      <Folder className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{folder.name}</span>
+                    </button>
+                    <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                      <button
+                        type="button"
+                        title="重命名分组"
+                        onClick={() => {
+                          setRenamingFolderId(folder.id);
+                          setRenameFolderDraft(folder.name);
+                        }}
+                        className="rounded p-0.5 text-fg-subtle hover:text-fg cursor-pointer"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        title="删除分组（仅删除分组，不删除内部条目）"
+                        onClick={() => void handleDeleteFolder(folder.id, folder.name)}
+                        className="rounded p-0.5 text-fg-subtle hover:text-danger cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            snapshot.folders.length > 0 && (
+              <div className="space-y-0.5 border-t border-border/60 pt-2">
+                {snapshot.folders.map((folder) => {
+                  const target: VaultFilter = { kind: "folder", folderId: folder.id };
+                  const active = isFilterActive(target);
+                  return (
+                    <button
+                      key={folder.id}
+                      type="button"
+                      title={`分组：${folder.name}`}
+                      onClick={() => {
+                        setSection("vault");
+                        setFilter(target);
+                        setEditorState(null);
+                      }}
+                      className={`flex w-full items-center justify-center rounded-lg py-1.5 transition-colors cursor-pointer ${
+                        active
+                          ? "bg-primary-soft text-primary"
+                          : "text-fg-muted hover:bg-surface-muted hover:text-fg"
+                      }`}
+                    >
+                      <Folder className="h-4 w-4 shrink-0" />
+                    </button>
+                  );
+                })}
+              </div>
+            )
+          )}
+        </nav>
+
+        {/* 沉底区：工具入口 + 紧凑同步状态（消除中间大片空白，去掉冗余邮箱行） */}
+        <div className="border-t border-border/80 p-1.5 space-y-1 text-xs">
+          <button
+            type="button"
+            title="密码生成器"
+            onClick={() => setSection("generator")}
+            className={`flex w-full items-center rounded-lg py-1.5 font-medium transition-colors cursor-pointer ${
+              sidebarCollapsed ? "justify-center px-0" : "gap-2 px-2"
+            } ${
+              section === "generator"
+                ? "bg-primary-soft text-primary"
+                : "text-fg-muted hover:bg-surface-muted hover:text-fg"
+            }`}
+          >
+            <Wand2 className="h-4 w-4 shrink-0" />
+            {!sidebarCollapsed && <span className="truncate">密码生成器</span>}
+          </button>
+          <button
+            type="button"
+            title="设置与安全"
+            onClick={() => setSection("settings")}
+            className={`flex w-full items-center rounded-lg py-1.5 font-medium transition-colors cursor-pointer ${
+              sidebarCollapsed ? "justify-center px-0" : "gap-2 px-2"
+            } ${
+              section === "settings"
+                ? "bg-primary-soft text-primary"
+                : "text-fg-muted hover:bg-surface-muted hover:text-fg"
+            }`}
+          >
+            <Settings className="h-4 w-4 shrink-0" />
+            {!sidebarCollapsed && <span className="truncate">设置与安全</span>}
+          </button>
+
+          <div className="pt-1">
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void handleSync()}
+              title={
+                syncError
+                  ? `同步失败：${syncError}\n账号：${snapshot.profile.email}\n点击重试同步`
+                  : `${
+                      snapshot.syncedAt
+                        ? `已是最新（${formatRelativeSyncTime(snapshot.syncedAt, nowTick)}）\n上次同步：${new Date(snapshot.syncedAt).toLocaleString("zh-CN")}`
+                        : "尚未同步"
+                    }\n账号：${snapshot.profile.email}\n点击立即同步`
+              }
+              className={`flex w-full items-center rounded-lg border border-border/70 bg-surface-muted/50 transition-colors hover:bg-surface-muted disabled:opacity-75 cursor-pointer ${
+                sidebarCollapsed ? "justify-center py-2 px-0" : "gap-2 px-2.5 py-1.5 text-left"
+              }`}
+            >
+              {syncing ? (
+                <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-primary" />
+              ) : syncError ? (
+                <AlertCircle className="h-4 w-4 shrink-0 text-amber" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />
+              )}
+              {!sidebarCollapsed && (
+                <div className="min-w-0 flex-1 leading-tight">
+                  <div
+                    className={`truncate text-[11px] font-medium ${
+                      syncing ? "text-primary" : syncError ? "text-amber" : "text-success"
+                    }`}
+                  >
+                    {syncing ? "正在同步..." : syncError ? "同步失败" : "已是最新"}
+                  </div>
+                  <div className="truncate text-[10px] text-fg-subtle">
+                    {syncing
+                      ? "连接云端..."
+                      : syncError
+                        ? "点击重试"
+                        : formatRelativeSyncTime(snapshot.syncedAt, nowTick)}
+                  </div>
+                </div>
+              )}
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* 主内容区域 */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {section === "vault" ? (
+          <>
+            {/* 中间条目列表 */}
+            <div
+              className={`flex w-full flex-col border-r border-border bg-bg md:w-72 md:shrink-0 ${
+                mobileDetailOpen ? "hidden md:flex" : "flex"
+              }`}
+            >
+              <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-border bg-surface px-2.5">
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" />
+                  <Input
+                    ref={searchInputRef}
+                    type="search"
+                    enterKeyHint="search"
+                    placeholder="搜索名称、账号、网址... (Ctrl+K)"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    className="h-8 pl-8 pr-7 text-xs"
+                  />
+                  {query && (
+                    <button
+                      type="button"
+                      aria-label="清空搜索"
+                      onClick={() => setQuery("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-subtle hover:text-fg cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                <Button
+                  variant="default"
+                  size="icon"
+                  className="h-8 w-8 shrink-0"
+                  title="新建条目"
+                  onClick={() => {
+                    setEditorState({ mode: "create" });
+                    setMobileDetailOpen(true);
+                  }}
+                >
+                  <Plus className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="md:hidden"
+                  disabled={syncing}
+                  onClick={() => void handleSync()}
+                >
+                  <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
+                </Button>
+              </div>
+
+              <div className="lw-scroll flex-1 overflow-y-auto p-2 space-y-1">
+                {filteredCiphers.length === 0 ? (
+                  <div className="flex h-48 flex-col items-center justify-center text-center text-xs text-fg-subtle">
+                    <ShieldCheck className="mb-2 h-8 w-8 opacity-40" />
+                    <div>没有匹配的密码条目</div>
+                  </div>
+                ) : (
+                  filteredCiphers.map((item) => {
+                    const active = selectedCipher?.id === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedId(item.id);
+                          setEditorState(null);
+                          setMobileDetailOpen(true);
+                        }}
+                        className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                          active
+                            ? "bg-primary-soft ring-1 ring-primary/30"
+                            : "hover:bg-surface"
+                        }`}
+                      >
+                        <div
+                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-xs font-semibold ${
+                            active
+                              ? "bg-primary text-primary-fg"
+                              : "bg-surface-muted text-fg-muted"
+                          }`}
+                        >
+                          {item.cipherType === 3 ? (
+                            <CreditCard className="h-4 w-4" />
+                          ) : item.cipherType === 4 ? (
+                            <User className="h-4 w-4" />
+                          ) : item.cipherType === 2 ? (
+                            <FileText className="h-4 w-4" />
+                          ) : (
+                            item.name.slice(0, 1).toUpperCase() || "?"
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-sm font-medium text-fg">
+                              {item.name}
+                            </span>
+                            {item.favorite && (
+                              <Star className="h-3 w-3 shrink-0 fill-amber text-amber" />
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-1.5 text-xs text-fg-muted">
+                            <span className="truncate">
+                              {getCipherSubtitle(item)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 flex-col items-end gap-1">
+                          {item.passkeys.length > 0 && (
+                            <Badge variant="success" className="px-1.5 py-0 text-[10px]">
+                              PK
+                            </Badge>
+                          )}
+                          {item.hasTotp && (
+                            <Badge variant="primary" className="px-1.5 py-0 text-[10px]">
+                              2FA
+                            </Badge>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            {/* 右侧详情 / 编辑面板 */}
+            <main
+              className={`min-w-0 flex-1 bg-bg ${
+                mobileDetailOpen ? "flex flex-col" : "hidden md:flex md:flex-col"
+              }`}
+            >
+              {editorState ? (
+                <CipherEditor
+                  key={
+                    editorState.mode === "edit"
+                      ? editorState.cipher.id
+                      : `create-new-${filter.kind}-${editorState.initialPassword ?? ""}-${editorState.initialUsername ?? ""}`
+                  }
+                  mode={editorState.mode}
+                  initialCipher={editorState.mode === "edit" ? editorState.cipher : null}
+                  initialUsername={
+                    editorState.mode === "create" ? editorState.initialUsername : undefined
+                  }
+                  initialPassword={
+                    editorState.mode === "create" ? editorState.initialPassword : undefined
+                  }
+                  defaultCipherType={
+                    editorState.mode === "create" &&
+                    (editorState.initialPassword || editorState.initialUsername)
+                      ? 1
+                      : filter.kind === "cards"
+                        ? 3
+                        : filter.kind === "identities"
+                          ? 4
+                          : filter.kind === "notes"
+                            ? 2
+                            : 1
+                  }
+                  defaultFolderId={filter.kind === "folder" ? filter.folderId : null}
+                  folders={snapshot.folders}
+                  onSaved={(cipherId, nextSnap, msg) => {
+                    onSnapshotUpdated(nextSnap);
+                    setSelectedId(cipherId);
+                    setEditorState(null);
+                    showToast(msg);
+                  }}
+                  onCancel={() => setEditorState(null)}
+                />
+              ) : selectedCipher ? (
+                <CipherDetail
+                  cipher={selectedCipher}
+                  folderName={
+                    selectedCipher.folderId ? folderMap.get(selectedCipher.folderId) : null
+                  }
+                  accountEmail={snapshot.profile.email}
+                  serverUrl={snapshot.profile.serverUrl}
+                  onCopy={handleCopy}
+                  onEdit={(cipher) => setEditorState({ mode: "edit", cipher })}
+                  onToggleFavorite={handleToggleFavorite}
+                  onQuickUpdateUris={handleQuickUpdateUris}
+                  onSoftDelete={handleSoftDelete}
+                  onRestore={handleRestore}
+                  onPermanentDelete={handlePermanentDelete}
+                  onBackMobile={() => setMobileDetailOpen(false)}
+                />
+              ) : (
+                <div className="flex h-full flex-col items-center justify-center p-8 text-center text-sm text-fg-subtle">
+                  <ShieldCheck className="mb-3 h-10 w-10 opacity-35" />
+                  <p>在左侧选择一条密码查看详情，或点击「+」新建条目</p>
+                </div>
+              )}
+            </main>
+          </>
+        ) : section === "generator" ? (
+          <main className="min-w-0 flex-1 bg-bg">
+            <GeneratorView
+              onCopy={handleCopy}
+              history={genHistory}
+              onAddHistory={(item) =>
+                setGenHistory((prev) => {
+                  const deduped = prev.filter((x) => x.value !== item.value);
+                  return [item, ...deduped].slice(0, 20);
+                })
+              }
+              onClearHistory={() => setGenHistory([])}
+              onCreateCipher={({ username, password }) => {
+                setSection("vault");
+                setEditorState({ mode: "create", initialUsername: username, initialPassword: password });
+                setMobileDetailOpen(true);
+              }}
+            />
+          </main>
+        ) : (
+          <main className="min-w-0 flex-1 bg-bg">
+            <SettingsView snapshot={snapshot} onLock={handleLock} onLogout={handleLogout} />
+          </main>
+        )}
+      </div>
+
+      {/* 手机端底部导航栏（适配底部安全区） */}
+      <nav className="flex shrink-0 items-center justify-around border-t border-border bg-surface px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:hidden">
+        {(
+          [
+            { id: "vault" as const, label: "密码库", icon: ShieldCheck },
+            { id: "generator" as const, label: "生成器", icon: Wand2 },
+            { id: "settings" as const, label: "设置", icon: Settings },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = section === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setSection(tab.id);
+                setMobileDetailOpen(false);
+              }}
+              className={`flex flex-col items-center gap-0.5 rounded-lg px-4 py-1 text-[11px] font-medium cursor-pointer ${
+                active ? "text-primary" : "text-fg-muted"
+              }`}
+            >
+              <Icon className="h-5 w-5" />
+              {tab.label}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* 轻提示 Toast */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-16 left-1/2 z-50 -translate-x-1/2 rounded-full border border-border-strong bg-surface px-4 py-2 text-xs font-medium text-fg shadow-lg md:bottom-5"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
