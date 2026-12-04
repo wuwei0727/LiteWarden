@@ -25,6 +25,14 @@ fn escape_xml(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
 fn build_task_xml(exe_path: &str, args: &str, on_logon: bool) -> String {
     let triggers = if on_logon {
         "  <Triggers>\r\n    <LogonTrigger>\r\n      <Enabled>true</Enabled>\r\n    </LogonTrigger>\r\n  </Triggers>\r\n"
@@ -108,24 +116,65 @@ fn run_elevated_cmd(cmd_line: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 检查免 UAC 管理员启动计划任务是否已安装授权
-pub fn is_admin_task_installed() -> bool {
-    std::process::Command::new("schtasks.exe")
-        .args(["/Query", "/TN", TASK_LAUNCH_NAME])
+/// 读取计划任务当前配置的 <Command> 路径，校验是否指向当前可执行文件（避免 MSIX 升级后残留旧版失效路径）
+fn query_task_command_path(task_name: &str) -> Option<String> {
+    let out = std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", task_name, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let xml = String::from_utf8_lossy(&out.stdout);
+    let start = xml.find("<Command>")? + "<Command>".len();
+    let end = xml[start..].find("</Command>")?;
+    let raw = xml[start..start + end].trim().trim_matches('"');
+    Some(unescape_xml(raw))
 }
 
-/// 尝试通过已授权的高权限计划任务免 UAC 拉起管理员实例
+/// 检查免 UAC 管理员启动计划任务是否已安装且指向当前正在运行的可执行文件
+pub fn is_admin_task_installed() -> bool {
+    let Some(task_cmd) = query_task_command_path(TASK_LAUNCH_NAME) else {
+        return false;
+    };
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let cur_str = cur_exe.to_string_lossy();
+    task_cmd.eq_ignore_ascii_case(&cur_str) && std::path::Path::new(&task_cmd).exists()
+}
+
+/// 尝试通过已授权的高权限计划任务免 UAC 拉起管理员实例（先校验路径有效且启动后无立即失败）
 pub fn try_run_admin_launch_task() -> bool {
-    std::process::Command::new("schtasks.exe")
+    if !is_admin_task_installed() {
+        return false;
+    }
+    let ok = std::process::Command::new("schtasks.exe")
         .args(["/Run", "/TN", TASK_LAUNCH_NAME])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map(|out| out.status.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !ok {
+        return false;
+    }
+
+    // 短暂确认没有立刻因“找不到文件 (0x80070002 / -2147024894)”或“拒绝访问”失败
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    if let Ok(out) = std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TASK_LAUNCH_NAME, "/V", "/FO", "LIST"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.contains("-2147024894") || text.contains("-2147024891") {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// 注册高权限计划任务（授权一次后，以后开机自启和重启都免 UAC）
@@ -211,13 +260,13 @@ pub fn remove_admin_tasks(restore_normal_autostart: bool) -> Result<(), String> 
     if is_current_process_elevated() {
         let _ = run_schtasks(&["/Delete", "/TN", TASK_LAUNCH_NAME, "/F"]);
         let _ = run_schtasks(&["/Delete", "/TN", TASK_AUTOSTART_NAME, "/F"]);
-    } else if is_admin_task_installed() {
+    } else if query_task_command_path(TASK_LAUNCH_NAME).is_some() {
         let cmd = format!(
             "schtasks.exe /Delete /TN \"{TASK_LAUNCH_NAME}\" /F & schtasks.exe /Delete /TN \"{TASK_AUTOSTART_NAME}\" /F >nul 2>&1"
         );
         run_elevated_cmd(&cmd)?;
         for _ in 0..30 {
-            if !is_admin_task_installed() {
+            if query_task_command_path(TASK_LAUNCH_NAME).is_none() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(150));
@@ -236,9 +285,11 @@ pub fn sync_admin_task_exe_if_elevated(autostart_minimized: bool) {
         return;
     }
     std::thread::spawn(move || {
-        if !is_admin_task_installed() {
+        if query_task_command_path(TASK_LAUNCH_NAME).is_none() {
             return;
         }
-        let _ = install_admin_tasks(autostart_minimized);
+        if !is_admin_task_installed() {
+            let _ = install_admin_tasks(autostart_minimized);
+        }
     });
 }

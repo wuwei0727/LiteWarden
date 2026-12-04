@@ -115,6 +115,34 @@ internal sealed class SetupForm : Form
                     errLogPath
                 );
 
+                // 若此前已授权免 UAC 管理员启动计划任务，顺手把任务路径更新为新版安装位置
+                string syncTaskScript = "$ErrorActionPreference='SilentlyContinue'; " +
+                    "$p = Get-AppxPackage -Name 'com.litewarden.app' | Select-Object -First 1; " +
+                    "if ($p) { $newExe = Join-Path $p.InstallLocation 'litewarden.exe'; " +
+                    "foreach ($tn in @('LiteWardenAdminLaunch','LiteWardenAdminAutostart')) { " +
+                    "$xmlOut = schtasks.exe /Query /TN $tn /XML 2>$null; " +
+                    "if ($LASTEXITCODE -eq 0 -and $xmlOut) { " +
+                    "$xmlStr = ($xmlOut -join \"`r`n\") -replace '<Command>.*?</Command>', ('<Command>' + [Security.SecurityElement]::Escape($newExe) + '</Command>'); " +
+                    "$tmpXml = Join-Path $env:TEMP ($tn + '_upd.xml'); " +
+                    "[IO.File]::WriteAllText($tmpXml, $xmlStr, [Text.Encoding]::Unicode); " +
+                    "schtasks.exe /Create /TN $tn /XML $tmpXml /F | Out-Null; " +
+                    "Remove-Item $tmpXml -Force -ErrorAction SilentlyContinue } } }";
+                string syncEncoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(syncTaskScript));
+                try
+                {
+                    using (var syncProc = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "powershell.exe",
+                        Arguments = "-NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -EncodedCommand " + syncEncoded,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    }))
+                    {
+                        if (syncProc != null) syncProc.WaitForExit(8000);
+                    }
+                }
+                catch { }
+
                 SetStatus("安装完成！");
             });
 
