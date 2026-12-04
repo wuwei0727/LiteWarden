@@ -27,12 +27,10 @@ import {
   Pin,
   PinOff,
   Plus,
-  Save,
   Search,
   ShieldCheck,
   Star,
   User,
-  Wand2,
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -237,20 +235,12 @@ export function QuickAccessWindow() {
   const [showUnlockPwd, setShowUnlockPwd] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
 
-  // 快速保存模式（零扩展保存网页 / 桌面应用账号密码）
+  // 快速保存模式（复用主界面 CipherEditor 新增条目，自动关联当前目标窗口）
   const [quickSaveOpen, setQuickSaveOpen] = useState(false);
   const [editingCipher, setEditingCipher] = useState<VaultCipher | null>(null);
-  const [qsName, setQsName] = useState("");
-  const [qsUsername, setQsUsername] = useState("");
-  const [qsPassword, setQsPassword] = useState("");
-  const [qsUri, setQsUri] = useState("");
-  const [qsNotes, setQsNotes] = useState("");
-  const [qsShowPwd, setQsShowPwd] = useState(false);
-  const [qsBusy, setQsBusy] = useState(false);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const unlockRef = useRef<HTMLInputElement>(null);
-  const qsUserRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
 
   const loadContext = useCallback(async () => {
@@ -975,17 +965,10 @@ export function QuickAccessWindow() {
                   window.setTimeout(() => searchRef.current?.focus(), 20);
                   return;
                 }
-                const preset = buildQuickSavePreset(ctx?.target ?? null);
-                setQsName(preset.name);
-                setQsUri(preset.uri);
-                setQsUsername("");
-                setQsPassword("");
-                setQsNotes("");
-                setQsShowPwd(false);
+                setEditingCipher(null);
                 setError(null);
                 setNotice(null);
                 setQuickSaveOpen(true);
-                window.setTimeout(() => qsUserRef.current?.focus(), 20);
               }}
               className="h-7 shrink-0 gap-1 px-2.5 text-xs"
             >
@@ -997,7 +980,7 @@ export function QuickAccessWindow() {
               ) : (
                 <>
                   <Plus className="h-3.5 w-3.5 text-primary" />
-                  快速保存
+                  新增条目
                 </>
               )}
             </Button>
@@ -1018,216 +1001,39 @@ export function QuickAccessWindow() {
           )}
 
           {quickSaveOpen ? (
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!qsName.trim() || qsBusy) return;
-                setQsBusy(true);
-                setError(null);
-                setNotice(null);
-                try {
-                  const res = await api.createCipher({
-                    cipherType: 1,
-                    folderId: null,
-                    name: qsName.trim(),
-                    favorite: false,
-                    username: qsUsername.trim() || null,
-                    password: qsPassword || null,
-                    totpSecret: null,
-                    notes: qsNotes.trim() || null,
-                    uris: qsUri.trim() ? [qsUri.trim()] : [],
-                    fields: [],
-                  });
-                  const refreshed = await api.getQuickAccessContext();
-                  setCtx(refreshed);
-                  setQuickSaveOpen(false);
-                  setQuery("");
-                  const idx = refreshed.ranked.findIndex(
-                    (c) => c.cipherId === res.cipherId,
-                  );
-                  setSelectedIndex(idx >= 0 ? idx : 0);
-                  setNotice("已保存并同步到云端密码库");
-                  window.setTimeout(() => searchRef.current?.focus(), 20);
-                } catch (err) {
-                  setError(typeof err === "string" ? err : String(err));
-                } finally {
-                  setQsBusy(false);
-                }
-              }}
-              className="lw-scroll flex-1 overflow-y-auto p-4 space-y-3"
-            >
-              <div className="flex items-center justify-between">
-                <div className="text-xs font-semibold text-fg">
-                  快速保存新账号密码（自动关联当前窗口目标）
-                </div>
-                <span className="text-[11px] text-fg-muted">保存后立即加密同步</span>
-              </div>
-
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label className="text-[11px] text-fg-muted">条目名称 *</label>
-                  <Input
-                    value={qsName}
-                    onChange={(e) => setQsName(e.target.value)}
-                    placeholder="例如 GitHub、Steam、公司内网"
-                    className="h-8 text-xs"
-                    required
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] text-fg-muted">账号 / 邮箱 / 手机号</label>
-                  <Input
-                    ref={qsUserRef}
-                    value={qsUsername}
-                    onChange={(e) => setQsUsername(e.target.value)}
-                    placeholder="输入注册或登录账号"
-                    className="h-8 text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-[11px] text-fg-muted">密码</label>
-                <div className="flex gap-1.5">
-                  <div className="relative flex-1">
-                    <Input
-                      type={qsShowPwd ? "text" : "password"}
-                      value={qsPassword}
-                      onChange={(e) => setQsPassword(e.target.value)}
-                      placeholder="输入密码或点击右侧生成强密码"
-                      className="h-8 pr-8 font-mono text-xs"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setQsShowPwd((v) => !v)}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-subtle hover:text-fg cursor-pointer"
-                      title={qsShowPwd ? "隐藏密码" : "显示密码"}
-                    >
-                      {qsShowPwd ? (
-                        <EyeOff className="h-3.5 w-3.5" />
-                      ) : (
-                        <Eye className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-8 shrink-0 gap-1 px-2.5 text-xs"
-                    onClick={async () => {
+            (() => {
+              const preset = buildQuickSavePreset(ctx?.target ?? null);
+              return (
+                <div className="min-h-0 flex-1 overflow-hidden bg-surface-muted/15">
+                  <CipherEditor
+                    key={`quick-create-${preset.uri}-${preset.name}`}
+                    mode="create"
+                    initialName={preset.name}
+                    initialUris={preset.uri ? [preset.uri] : []}
+                    defaultCipherType={1}
+                    folders={[]}
+                    onSaved={async (savedId, _snap, msg) => {
+                      setQuickSaveOpen(false);
+                      setQuery("");
                       try {
-                        let pwdOpts = {
-                          length: 18,
-                          uppercase: true,
-                          lowercase: true,
-                          digits: true,
-                          symbols: true,
-                          avoidAmbiguous: true,
-                          excludeStrictSymbols: false,
-                        };
-                        try {
-                          const raw = window.localStorage.getItem("litewarden.generator.prefs.v1");
-                          if (raw) {
-                            const parsed = JSON.parse(raw) as { password?: Partial<typeof pwdOpts> };
-                            if (parsed.password) {
-                              pwdOpts = { ...pwdOpts, ...parsed.password };
-                            }
-                          }
-                        } catch {
-                          // 忽略本地配置读取异常
-                        }
-                        const pwd = await api.generatePassword(pwdOpts);
-                        setQsPassword(pwd);
-                        setQsShowPwd(true);
+                        const refreshed = await api.getQuickAccessContext();
+                        setCtx(refreshed);
+                        const idx = refreshed.ranked.findIndex((r) => r.cipherId === savedId);
+                        setSelectedIndex(idx >= 0 ? idx : 0);
+                        showTempNotice(msg);
                       } catch (err) {
                         setError(typeof err === "string" ? err : String(err));
                       }
+                      window.setTimeout(() => searchRef.current?.focus(), 20);
                     }}
-                  >
-                    <Wand2 className="h-3.5 w-3.5 text-primary" />
-                    随机生成
-                  </Button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label className="text-[11px] text-fg-muted">匹配网址或桌面规则 URI</label>
-                  <Input
-                    value={qsUri}
-                    onChange={(e) => setQsUri(e.target.value)}
-                    placeholder="https://... 或 litewarden://win/app.exe?field=exe"
-                    className="h-8 font-mono text-xs"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] text-fg-muted">备注（可选）</label>
-                  <Input
-                    value={qsNotes}
-                    onChange={(e) => setQsNotes(e.target.value)}
-                    placeholder="绑定邮箱、用途说明等"
-                    className="h-8 text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  disabled={qsBusy}
-                  onClick={() => {
-                    setQuickSaveOpen(false);
-                    window.setTimeout(() => searchRef.current?.focus(), 20);
-                  }}
-                >
-                  取消
-                </Button>
-                <Button type="submit" size="sm" variant="outline" disabled={qsBusy || !qsName.trim()}>
-                  {qsBusy ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Save className="h-3.5 w-3.5" />
-                  )}
-                  保存并同步
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={qsBusy || !qsName.trim() || (!qsUsername.trim() && !qsPassword)}
-                  onClick={async () => {
-                    if (!qsName.trim() || qsBusy) return;
-                    setQsBusy(true);
-                    setError(null);
-                    try {
-                      const res = await api.createCipher({
-                        cipherType: 1,
-                        folderId: null,
-                        name: qsName.trim(),
-                        favorite: false,
-                        username: qsUsername.trim() || null,
-                        password: qsPassword || null,
-                        totpSecret: null,
-                        notes: qsNotes.trim() || null,
-                        uris: qsUri.trim() ? [qsUri.trim()] : [],
-                        fields: [],
-                      });
+                    onCancel={() => {
                       setQuickSaveOpen(false);
-                      await api.executeQuickFill(res.cipherId, "smart", false);
-                    } catch (err) {
-                      setError(typeof err === "string" ? err : String(err));
-                    } finally {
-                      setQsBusy(false);
-                    }
-                  }}
-                >
-                  <CornerDownLeft className="h-3.5 w-3.5" />
-                  保存并立即填充
-                </Button>
-              </div>
-            </form>
+                      window.setTimeout(() => searchRef.current?.focus(), 20);
+                    }}
+                  />
+                </div>
+              );
+            })()
           ) : (
           <>
           {/* 中间左右双栏区域：左侧候选列表 + 右侧实时详情预览 */}

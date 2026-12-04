@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import {
   Check,
@@ -129,9 +130,11 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [exportBusy, setExportBusy] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
   const [exportErr, setExportErr] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState<string>("0.1.1");
   const [syncIntervalMins, setSyncIntervalMins] = useState<number>(15);
 
   useEffect(() => {
+    void getVersion().then(setAppVersion).catch(() => {});
     void api.getHotkeyStatus().then(setHotkey).catch(() => {});
     void api.isRunningElevated().then(setIsElevated).catch(() => {});
     void api.getPinStatus().then(setPinStatus).catch(() => {});
@@ -1646,6 +1649,10 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
           <p>• 本地 SQLite 仅保存服务端加密密文，锁定后自动通过 Zeroize 擦除内存对称密钥。</p>
           <p>• Windows 安全复制自动排除系统剪贴板历史（Win+V）与云同步，30 秒后核对哈希自动清空。</p>
           <p>• 自动填充遵循「抓取 → 确认 → 恢复焦点 → 复核目标 → 键入」闭环，防误填串窗。</p>
+          <div className="pt-1.5 text-[11px] text-fg-subtle flex items-center justify-between border-t border-border/60">
+            <span>当前版本</span>
+            <span className="font-mono text-fg-muted">LiteWarden v{appVersion}</span>
+          </div>
         </section>
       </div>
     </div>

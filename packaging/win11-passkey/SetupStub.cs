@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -90,12 +91,16 @@ internal sealed class SetupForm : Form
                 ExtractResource("LiteWarden.cer", cerPath);
                 ExtractResource("LiteWarden.msix", msixPath);
 
-                SetStatus("正在导入安装证书到受信任的根证书颁发机构...");
-                RunAndCheck(
-                    "certutil.exe",
-                    "-addstore Root \"" + cerPath + "\"",
-                    "导入安装证书失败"
-                );
+                SetStatus("正在检查并配置安装证书...");
+                if (!IsCertTrustedInLocalRoot(cerPath))
+                {
+                    SetStatus("正在导入安装证书到受信任的根证书颁发机构...");
+                    RunAndCheck(
+                        "certutil.exe",
+                        "-addstore Root \"" + cerPath + "\"",
+                        "导入安装证书失败"
+                    );
+                }
 
                 SetStatus("正在安装 LiteWarden 主程序（支持 Win11 通行密钥）...");
                 string errLogPath = Path.Combine(tempDir, "install-error.txt");
@@ -158,6 +163,24 @@ internal sealed class SetupForm : Form
             {
                 // 忽略临时文件清理异常
             }
+        }
+    }
+
+    private static bool IsCertTrustedInLocalRoot(string cerPath)
+    {
+        try
+        {
+            using (var cert = new X509Certificate2(cerPath))
+            using (var store = new X509Store(StoreName.Root, StoreLocation.LocalMachine))
+            {
+                store.Open(OpenFlags.ReadOnly);
+                var matches = store.Certificates.Find(X509FindType.FindByThumbprint, cert.Thumbprint, false);
+                return matches.Count > 0;
+            }
+        }
+        catch
+        {
+            return false;
         }
     }
 

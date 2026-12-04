@@ -89,8 +89,10 @@ function encodeRuleSegment(value: string): string {
 interface CipherEditorProps {
   mode: "create" | "edit";
   initialCipher?: VaultCipher | null;
+  initialName?: string;
   initialUsername?: string;
   initialPassword?: string;
+  initialUris?: string[];
   defaultCipherType?: number;
   defaultFolderId?: string | null;
   folders: VaultFolder[];
@@ -101,8 +103,10 @@ interface CipherEditorProps {
 export function CipherEditor({
   mode,
   initialCipher,
+  initialName,
   initialUsername,
   initialPassword,
+  initialUris,
   defaultCipherType = 1,
   defaultFolderId = null,
   folders,
@@ -114,7 +118,7 @@ export function CipherEditor({
   const [cipherType, setCipherType] = useState<number>(
     isEdit ? initialCipher.cipherType : defaultCipherType,
   );
-  const [name, setName] = useState(isEdit ? initialCipher.name : "");
+  const [name, setName] = useState(isEdit ? initialCipher.name : initialName ?? "");
   const [folderId, setFolderId] = useState<string>(
     isEdit ? initialCipher.folderId ?? "" : defaultFolderId ?? "",
   );
@@ -194,7 +198,7 @@ export function CipherEditor({
     ? initialCipher.uriEntries && initialCipher.uriEntries.length > 0
       ? initialCipher.uriEntries
       : initialCipher.uris.map((u) => ({ uri: u, matchType: null }))
-    : [];
+    : (initialUris ?? []).map((u) => ({ uri: u, matchType: null }));
 
   const initialWebUris: VaultUri[] = initialUriEntries
     .filter(
@@ -207,7 +211,9 @@ export function CipherEditor({
     ? initialCipher.uris.filter(
         (u) => u.startsWith("litewarden://") || u.startsWith("wardtype://"),
       )
-    : [];
+    : (initialUris ?? []).filter(
+        (u) => u.startsWith("litewarden://") || u.startsWith("wardtype://"),
+      );
 
   const [webUris, setWebUris] = useState<VaultUri[]>(
     initialWebUris.length > 0 ? initialWebUris : [{ uri: "", matchType: null }],

@@ -92,11 +92,24 @@ if (-not $LocalRootExists) {
 }
 
 # 3. Stage full MSIX payload (manifest without AllowExternalContent + litewarden.exe + Assets)
+$TauriConf = Get-Content (Join-Path $RepoRoot "src-tauri\tauri.conf.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+$AppBaseVersion = [string]$TauriConf.version
+$ManifestPath = Join-Path $ScriptDir "AppxManifest.xml"
+$ManifestRaw = [System.IO.File]::ReadAllText($ManifestPath, [System.Text.UTF8Encoding]::new($false))
+if ($ManifestRaw -match 'Version="(\d+\.\d+\.\d+)\.(\d+)"') {
+  $CurBase = $Matches[1]
+  $CurRev = [int]$Matches[2]
+  $NextRev = if ($Build) { if ($CurBase -eq $AppBaseVersion) { $CurRev + 1 } else { 0 } } else { if ($CurBase -eq $AppBaseVersion) { $CurRev } else { 0 } }
+  $NextMsixVer = "$AppBaseVersion.$NextRev"
+  $ManifestRaw = $ManifestRaw -replace 'Version="\d+\.\d+\.\d+\.\d+"', "Version=`"$NextMsixVer`""
+  [System.IO.File]::WriteAllText($ManifestPath, $ManifestRaw, [System.Text.UTF8Encoding]::new($false))
+  Write-Host "MSIX Version: $NextMsixVer" -ForegroundColor Cyan
+}
+
 $StageDir = Join-Path $BuildDir "msix-pkg"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-$ManifestRaw = [System.IO.File]::ReadAllText((Join-Path $ScriptDir "AppxManifest.xml"))
 $FullManifest = $ManifestRaw -replace '\s*<uap10:AllowExternalContent>true</uap10:AllowExternalContent>\s*', "`r`n  "
 [System.IO.File]::WriteAllText((Join-Path $StageDir "AppxManifest.xml"), $FullManifest, [System.Text.UTF8Encoding]::new($false))
 
@@ -104,7 +117,7 @@ Copy-Item $AssetsDir (Join-Path $StageDir "Assets") -Recurse
 Copy-Item $ReleaseExe (Join-Path $StageDir "litewarden.exe")
 
 # 4. Pack and sign full MSIX
-$MsixOut = Join-Path $BuildDir "LiteWarden_0.1.0_x64.msix"
+$MsixOut = Join-Path $BuildDir "LiteWarden_${AppBaseVersion}_x64.msix"
 if (Test-Path $MsixOut) { Remove-Item -Force $MsixOut }
 
 Write-Host "Packing full MSIX: $MsixOut" -ForegroundColor Cyan
