@@ -78,9 +78,12 @@ impl SymmetricKey {
     }
 }
 
-/// 按 Bitwarden 规范从邮箱与主密码派生 32 字节 MasterKey
-pub fn derive_master_key(email: &str, master_password: &str, kdf: KdfConfig) -> CoreResult<MasterKey> {
-    let salt_lower = email.trim().to_lowercase();
+/// 使用原始盐字节按 Bitwarden KDF 规范派生 32 字节密钥（不做小写转换，适用于导出备份等场景）
+pub fn derive_master_key_with_salt(
+    salt: &[u8],
+    master_password: &str,
+    kdf: KdfConfig,
+) -> CoreResult<MasterKey> {
     let mut key = [0u8; 32];
 
     match kdf {
@@ -90,7 +93,7 @@ pub fn derive_master_key(email: &str, master_password: &str, kdf: KdfConfig) -> 
             }
             pbkdf2_hmac::<Sha256>(
                 master_password.as_bytes(),
-                salt_lower.as_bytes(),
+                salt,
                 iterations,
                 &mut key,
             );
@@ -100,8 +103,8 @@ pub fn derive_master_key(email: &str, master_password: &str, kdf: KdfConfig) -> 
             memory_mib,
             parallelism,
         } => {
-            // Bitwarden Argon2id 规范：先对小写邮箱做 SHA-256 得到 32 字节盐
-            let salt_hash = Sha256::digest(salt_lower.as_bytes());
+            // Bitwarden Argon2id 规范：先对盐做 SHA-256 得到 32 字节盐
+            let salt_hash = Sha256::digest(salt);
             let memory_kib = memory_mib.saturating_mul(1024);
             let params = Params::new(memory_kib, iterations, parallelism, Some(32))
                 .map_err(|e| CoreError::DecryptionFailed(format!("Argon2id 参数无效: {e}")))?;
@@ -113,6 +116,12 @@ pub fn derive_master_key(email: &str, master_password: &str, kdf: KdfConfig) -> 
     }
 
     Ok(MasterKey(key))
+}
+
+/// 按 Bitwarden 规范从邮箱与主密码派生 32 字节 MasterKey
+pub fn derive_master_key(email: &str, master_password: &str, kdf: KdfConfig) -> CoreResult<MasterKey> {
+    let salt_lower = email.trim().to_lowercase();
+    derive_master_key_with_salt(salt_lower.as_bytes(), master_password, kdf)
 }
 
 /// 按 Bitwarden 规范计算登录提交用的 Master Password Hash（Base64）
