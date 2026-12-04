@@ -10,7 +10,7 @@
   <Identity
     Name="com.litewarden.app"
     Publisher="CN=LiteWarden SelfSigned"
-    Version="0.1.0.14"
+    Version="0.1.1.1"
     ProcessorArchitecture="x64" />
 
   <Properties>
@@ -21,7 +21,7 @@
   </Properties>
 
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22621.0" MaxVersionTested="10.0.26100.0" />
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="0.1.1.1" MaxVersionTested="10.0.26100.0" />
   </Dependencies>
 
   <Resources>
@@ -33,6 +33,7 @@
     <Application
       Id="LiteWardenApp"
       Executable="litewarden.exe"
+      EntryPoint="Windows.FullTrustApplication"
       uap10:TrustLevel="mediumIL"
       uap10:RuntimeBehavior="packagedClassicApp">
       <uap:VisualElements
