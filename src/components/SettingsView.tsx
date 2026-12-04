@@ -883,7 +883,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                     setAdminBusy(true);
                     setElevateError(null);
                     try {
-                      if (!adminStatus.taskAuthorized) {
+                      if (!(adminStatus.taskAuthorized && adminStatus.preferAdmin)) {
                         await api.setAdminPrivilegeMode(true, true);
                       } else {
                         await api.relaunchAsAdmin();
@@ -895,7 +895,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                   }}
                   className="h-6 px-2 text-[11px]"
                 >
-                  {adminStatus.taskAuthorized ? "免 UAC 重启为管理员" : "授权一次并重启"}
+                  {adminStatus.taskAuthorized && adminStatus.preferAdmin ? "免 UAC 重启为管理员" : "授权一次并重启"}
                 </Button>
               )}
             </div>
