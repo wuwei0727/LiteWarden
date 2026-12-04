@@ -316,6 +316,12 @@ export interface DdgConfigDto {
   username: string;
 }
 
+export interface AdminPrivilegeStatusDto {
+  isElevated: boolean;
+  taskAuthorized: boolean;
+  preferAdmin: boolean;
+}
+
 export interface TargetWindowInfo {
   hwnd: number;
   pid: number;
@@ -484,6 +490,10 @@ export const api = {
   }) => invoke<SecuritySettingsDto>("set_security_settings", opts),
   reportActivity: () => invoke<void>("report_activity"),
   isRunningElevated: () => invoke<boolean>("is_running_elevated"),
+  getAdminPrivilegeStatus: () =>
+    invoke<AdminPrivilegeStatusDto>("get_admin_privilege_status"),
+  setAdminPrivilegeMode: (enabled: boolean, relaunchNow?: boolean) =>
+    invoke<AdminPrivilegeStatusDto>("set_admin_privilege_mode", { enabled, relaunchNow }),
   relaunchAsAdmin: () => invoke<void>("relaunch_as_admin"),
   getHotkeyStatus: () => invoke<HotkeyStatusDto>("get_hotkey_status"),
   setGlobalHotkey: (shortcut: string) => invoke<HotkeyStatusDto>("set_global_hotkey", { shortcut }),

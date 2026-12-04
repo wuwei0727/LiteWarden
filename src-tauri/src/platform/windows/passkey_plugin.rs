@@ -972,6 +972,8 @@ Start-Sleep -Milliseconds 900
 Get-Process -Name 'litewarden' -ErrorAction SilentlyContinue | ForEach-Object {
   try { $_.Kill(); $_.WaitForExit(3000) | Out-Null } catch {}
 }
+schtasks.exe /Delete /TN 'LiteWardenAdminLaunch' /F 2>$null | Out-Null
+schtasks.exe /Delete /TN 'LiteWardenAdminAutostart' /F 2>$null | Out-Null
 
 $pkgs = Get-AppxPackage -Name 'com.litewarden.app' -ErrorAction SilentlyContinue
 if ($pkgs) {
