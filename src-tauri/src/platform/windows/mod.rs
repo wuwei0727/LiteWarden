@@ -1,3 +1,4 @@
+pub mod admin_task;
 pub mod autostart;
 pub mod autotype;
 pub mod browser_url;

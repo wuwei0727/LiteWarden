@@ -818,7 +818,12 @@ export function QuickAccessWindow() {
             className="h-6 shrink-0 border-amber/40 px-2 text-[11px] text-amber"
             onClick={async () => {
               try {
-                await api.relaunchAsAdmin();
+                const st = await api.getAdminPrivilegeStatus();
+                if (!st.taskAuthorized) {
+                  await api.setAdminPrivilegeMode(true, true);
+                } else {
+                  await api.relaunchAsAdmin();
+                }
               } catch (err) {
                 setError(typeof err === "string" ? err : String(err));
               }

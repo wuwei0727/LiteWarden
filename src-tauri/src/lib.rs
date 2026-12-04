@@ -333,7 +333,14 @@ fn set_sync_settings(
 #[tauri::command]
 fn get_desktop_behavior(state: State<'_, AppState>) -> DesktopBehaviorDto {
     #[cfg(windows)]
-    let autostart_enabled = platform::windows::autostart::is_autostart_enabled();
+    let autostart_enabled = platform::windows::autostart::is_autostart_enabled()
+        || state
+            .open_store()
+            .ok()
+            .and_then(|s| s.get_setting("desktop_autostart_admin").ok().flatten())
+            .map(|v| v == "true")
+            .unwrap_or(false)
+            && platform::windows::admin_task::is_admin_task_installed();
     #[cfg(not(windows))]
     let autostart_enabled = false;
     DesktopBehaviorDto {
@@ -353,7 +360,28 @@ fn set_desktop_behavior(
     }
     if let Some(v) = autostart_enabled {
         #[cfg(windows)]
-        platform::windows::autostart::set_autostart_enabled(v)?;
+        {
+            let prefer_admin = state
+                .open_store()
+                .ok()
+                .and_then(|s| s.get_setting("desktop_run_as_admin").ok().flatten())
+                .map(|s| s == "true")
+                .unwrap_or(false);
+            if prefer_admin && platform::windows::admin_task::is_admin_task_installed() {
+                platform::windows::admin_task::install_admin_tasks(v)?;
+                if let Ok(store) = state.open_store() {
+                    let _ = store.set_setting(
+                        "desktop_autostart_admin",
+                        if v { "true" } else { "false" },
+                    );
+                }
+            } else {
+                platform::windows::autostart::set_autostart_enabled(v)?;
+                if let Ok(store) = state.open_store() {
+                    let _ = store.set_setting("desktop_autostart_admin", "false");
+                }
+            }
+        }
         #[cfg(not(windows))]
         let _ = v;
     }
@@ -1183,6 +1211,99 @@ fn is_running_elevated() -> bool {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminPrivilegeStatusDto {
+    is_elevated: bool,
+    task_authorized: bool,
+    prefer_admin: bool,
+}
+
+#[tauri::command]
+fn get_admin_privilege_status(state: State<'_, AppState>) -> AdminPrivilegeStatusDto {
+    #[cfg(windows)]
+    {
+        let is_elevated = platform::windows::window_probe::is_current_process_elevated();
+        let task_authorized = platform::windows::admin_task::is_admin_task_installed();
+        let prefer_admin = state
+            .open_store()
+            .ok()
+            .and_then(|s| s.get_setting("desktop_run_as_admin").ok().flatten())
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        AdminPrivilegeStatusDto {
+            is_elevated,
+            task_authorized,
+            prefer_admin,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        AdminPrivilegeStatusDto {
+            is_elevated: false,
+            task_authorized: false,
+            prefer_admin: false,
+        }
+    }
+}
+
+#[tauri::command]
+fn set_admin_privilege_mode(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    relaunch_now: Option<bool>,
+) -> Result<AdminPrivilegeStatusDto, String> {
+    #[cfg(windows)]
+    {
+        let store = state.open_store()?;
+        let normal_autostart = platform::windows::autostart::is_autostart_enabled();
+        let admin_autostart = store
+            .get_setting("desktop_autostart_admin")
+            .ok()
+            .flatten()
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let want_autostart = normal_autostart || admin_autostart;
+
+        if enabled {
+            platform::windows::admin_task::install_admin_tasks(want_autostart)?;
+            store
+                .set_setting("desktop_run_as_admin", "true")
+                .map_err(|e| format!("保存管理员模式配置失败: {e}"))?;
+            if want_autostart {
+                let _ = store.set_setting("desktop_autostart_admin", "true");
+            }
+            if relaunch_now.unwrap_or(false)
+                && !platform::windows::window_probe::is_current_process_elevated()
+                && platform::windows::admin_task::try_run_admin_launch_task()
+            {
+                if let Some(qa) = app.get_webview_window("quick-access") {
+                    let _ = qa.hide();
+                }
+                if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.hide();
+                }
+                app.exit(0);
+            }
+        } else {
+            store
+                .set_setting("desktop_run_as_admin", "false")
+                .map_err(|e| format!("保存管理员模式配置失败: {e}"))?;
+            let _ = store.set_setting("desktop_autostart_admin", "false");
+            platform::windows::admin_task::remove_admin_tasks(want_autostart)?;
+        }
+
+        Ok(get_admin_privilege_status(state))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state, enabled, relaunch_now);
+        Err("仅 Windows 平台支持管理员权限配置".into())
+    }
+}
+
 #[tauri::command]
 fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(windows)]
@@ -1190,7 +1311,12 @@ fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
         if platform::windows::window_probe::is_current_process_elevated() {
             return Ok(());
         }
-        platform::windows::window_probe::relaunch_as_administrator()?;
+        // 若用户已完成一次管理员计划任务授权，则直接免 UAC 静默拉起高权限实例
+        if !platform::windows::admin_task::is_admin_task_installed()
+            || !platform::windows::admin_task::try_run_admin_launch_task()
+        {
+            platform::windows::window_probe::relaunch_as_administrator()?;
+        }
         // 立即关闭当前普通权限实例，释放 WebView2 数据目录与全局热键供管理员实例接管
         if let Some(qa) = app.get_webview_window("quick-access") {
             let _ = qa.hide();
@@ -1693,17 +1819,6 @@ fn show_main_window(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(windows)]
-    {
-        let wait_for_relaunch = std::env::args().any(|a| a == "--relaunch");
-        if !platform::windows::session_watch::acquire_single_instance_or_wake(wait_for_relaunch) {
-            return;
-        }
-    }
-
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
-
-    // 必须在 Builder 上提前注册 AppState，避免 release/MSIX 下前端 0ms 启动抢在 setup() 前调用 get_app_status
     let early_data_dir = std::env::var_os("APPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
@@ -1711,9 +1826,60 @@ pub fn run() {
     let _ = std::fs::create_dir_all(&early_data_dir);
     let early_db_path = early_data_dir.join("vault.db");
 
+    #[cfg(windows)]
+    {
+        let is_relaunch = std::env::args().any(|a| a == "--relaunch");
+        let is_passkey_plugin = std::env::args().any(|a| a.eq_ignore_ascii_case("--passkey-plugin"));
+        let no_elevate = std::env::args().any(|a| a == "--no-elevate");
+
+        if !is_relaunch
+            && !is_passkey_plugin
+            && !no_elevate
+            && !platform::windows::window_probe::is_current_process_elevated()
+        {
+            let prefer_admin = litewarden_core::store::VaultStore::open(&early_db_path)
+                .ok()
+                .and_then(|s| s.get_setting("desktop_run_as_admin").ok().flatten())
+                .map(|v| v == "true")
+                .unwrap_or(false);
+            if prefer_admin && platform::windows::admin_task::is_admin_task_installed() {
+                // 若无已运行实例，直接通过高权限计划任务免 UAC 启动并退出当前普通进程
+                let watcher_exists = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                        windows::core::w!("LiteWardenSessionWatcher"),
+                        None,
+                    )
+                    .map(|h| !h.0.is_null())
+                    .unwrap_or(false)
+                };
+                if !watcher_exists && platform::windows::admin_task::try_run_admin_launch_task() {
+                    return;
+                }
+            }
+        }
+
+        if !platform::windows::session_watch::acquire_single_instance_or_wake(is_relaunch) {
+            return;
+        }
+    }
+
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    // 必须在 Builder 上提前注册 AppState，避免 release/MSIX 下前端 0ms 启动抢在 setup() 前调用 get_app_status
     tauri::Builder::default()
         .manage(AppState::new(early_db_path))
         .setup(move |app| {
+            #[cfg(windows)]
+            {
+                let admin_autostart = app
+                    .state::<AppState>()
+                    .open_store()
+                    .ok()
+                    .and_then(|s| s.get_setting("desktop_autostart_admin").ok().flatten())
+                    .map(|v| v == "true")
+                    .unwrap_or(false);
+                platform::windows::admin_task::sync_admin_task_exe_if_elevated(admin_autostart);
+            }
 
             // 系统托盘图标与右键菜单（左键点击唤起主窗口）
             {
@@ -2099,6 +2265,8 @@ pub fn run() {
             set_security_settings,
             report_activity,
             is_running_elevated,
+            get_admin_privilege_status,
+            set_admin_privilege_mode,
             relaunch_as_admin,
             get_hotkey_status,
             set_global_hotkey,

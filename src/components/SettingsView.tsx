@@ -24,6 +24,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import {
   api,
+  type AdminPrivilegeStatusDto,
   type AutoTypeSettingsDto,
   type DesktopBehaviorDto,
   type HotkeyStatusDto,
@@ -70,6 +71,12 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [probedWindow, setProbedWindow] = useState<TargetWindowInfo | null>(null);
   const [copiedRule, setCopiedRule] = useState(false);
   const [isElevated, setIsElevated] = useState(false);
+  const [adminStatus, setAdminStatus] = useState<AdminPrivilegeStatusDto>({
+    isElevated: false,
+    taskAuthorized: false,
+    preferAdmin: false,
+  });
+  const [adminBusy, setAdminBusy] = useState(false);
   const [elevateError, setElevateError] = useState<string | null>(null);
 
   // 自动锁定与剪贴板策略
@@ -137,6 +144,13 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
     void getVersion().then(setAppVersion).catch(() => {});
     void api.getHotkeyStatus().then(setHotkey).catch(() => {});
     void api.isRunningElevated().then(setIsElevated).catch(() => {});
+    void api
+      .getAdminPrivilegeStatus()
+      .then((s) => {
+        setAdminStatus(s);
+        setIsElevated(s.isElevated);
+      })
+      .catch(() => {});
     void api.getPinStatus().then(setPinStatus).catch(() => {});
     void api.getWinHelloStatus().then(setWinHello).catch(() => {});
     void api.getDesktopBehavior().then(setDesktopBehavior).catch(() => {});
@@ -804,6 +818,88 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               </label>
             </div>
             {desktopTip && <Badge variant="success">{desktopTip}</Badge>}
+          </div>
+
+          {/* 管理员权限运行（授权一次，免重复 UAC 确认） */}
+          <div className="rounded-lg border border-border bg-bg/60 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Shield className="h-4 w-4 text-primary" />
+                <div>
+                  <div className="font-medium text-fg">管理员运行</div>
+                  <div className="text-[11px] text-fg-muted">
+                    授权一次后，开机自启与启动应用将自动以管理员身份运行（免每次确认 UAC，支持向管理员软件填充）。
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <Badge variant={adminStatus.taskAuthorized && adminStatus.preferAdmin ? "success" : "default"}>
+                  {adminStatus.taskAuthorized && adminStatus.preferAdmin ? "已授权" : "未授权"}
+                </Badge>
+                <label className="relative inline-flex items-center cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={adminStatus.preferAdmin && adminStatus.taskAuthorized}
+                    disabled={adminBusy}
+                    onChange={async (e) => {
+                      const next = e.target.checked;
+                      setAdminBusy(true);
+                      setElevateError(null);
+                      try {
+                        const updated = await api.setAdminPrivilegeMode(next, next);
+                        setAdminStatus(updated);
+                        setIsElevated(updated.isElevated);
+                        setDesktopTip(
+                          next
+                            ? updated.isElevated
+                              ? "已授权一次管理员启动：以后启动与自启均免 UAC 自动提权"
+                              : "已授权：正在以管理员身份重启接管..."
+                            : "已关闭默认管理员运行（下次启动恢复普通权限）",
+                        );
+                      } catch (err) {
+                        setElevateError(typeof err === "string" ? err : String(err));
+                      } finally {
+                        setAdminBusy(false);
+                      }
+                    }}
+                    className="h-4 w-4 accent-primary cursor-pointer"
+                  />
+                </label>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-fg-muted">
+              <span>
+                当前进程状态：
+                <strong className={isElevated ? "text-success" : "text-fg"}>
+                  {isElevated ? "管理员权限运行中" : "标准用户权限"}
+                </strong>
+              </span>
+              {!isElevated && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={adminBusy}
+                  onClick={async () => {
+                    setAdminBusy(true);
+                    setElevateError(null);
+                    try {
+                      if (!adminStatus.taskAuthorized) {
+                        await api.setAdminPrivilegeMode(true, true);
+                      } else {
+                        await api.relaunchAsAdmin();
+                      }
+                    } catch (err) {
+                      setElevateError(typeof err === "string" ? err : String(err));
+                      setAdminBusy(false);
+                    }
+                  }}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  {adminStatus.taskAuthorized ? "免 UAC 重启为管理员" : "授权一次并重启"}
+                </Button>
+              )}
+            </div>
+            {elevateError && <div className="text-[11px] text-danger">{elevateError}</div>}
           </div>
 
           {/* 自动锁定策略 & 剪贴板密码自动清空 */}
