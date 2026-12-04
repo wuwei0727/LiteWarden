@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::crypto::{KdfConfig, derive_master_key, encrypt_string, stretch_master_key};
+use crate::crypto::{KdfConfig, derive_master_key_with_salt, encrypt_string, stretch_master_key};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{VaultCipher, VaultSnapshot};
 
@@ -288,12 +288,12 @@ pub fn build_vault_export(
             let (doc, item_count) = build_plain_json_value(snapshot, include_deleted);
             let plain_json = serde_json::to_string(&doc)?;
 
-            let mut salt_bytes = [0u8; 32];
+            let mut salt_bytes = [0u8; 16];
             rand::thread_rng().fill_bytes(&mut salt_bytes);
             let salt = B64.encode(salt_bytes);
             let iterations = 600_000u32;
             let master_key =
-                derive_master_key(&salt, pwd, KdfConfig::Pbkdf2Sha256 { iterations })?;
+                derive_master_key_with_salt(salt.as_bytes(), pwd, KdfConfig::Pbkdf2Sha256 { iterations })?;
             let export_key = stretch_master_key(&master_key)?;
             let validation = encrypt_string(&Uuid::new_v4().to_string(), &export_key)?;
             let encrypted_data = encrypt_string(&plain_json, &export_key)?;
@@ -302,10 +302,8 @@ pub fn build_vault_export(
                 "encrypted": true,
                 "passwordProtected": true,
                 "salt": salt,
-                "kdfIterations": iterations,
-                "kdfMemory": Value::Null,
-                "kdfParallelism": Value::Null,
                 "kdfType": 0,
+                "kdfIterations": iterations,
                 "encKeyValidation_DO_NOT_EDIT": validation,
                 "data": encrypted_data,
             });
@@ -414,8 +412,17 @@ mod tests {
 
         let salt = parsed["salt"].as_str().unwrap();
         let iters = parsed["kdfIterations"].as_u64().unwrap() as u32;
-        let mk = derive_master_key(salt, "BackupPass#99", KdfConfig::Pbkdf2Sha256 { iterations: iters }).unwrap();
+        let mk = derive_master_key_with_salt(
+            salt.as_bytes(),
+            "BackupPass#99",
+            KdfConfig::Pbkdf2Sha256 { iterations: iters },
+        )
+        .unwrap();
         let key = stretch_master_key(&mk).unwrap();
+        let validation_str =
+            decrypt_string(parsed["encKeyValidation_DO_NOT_EDIT"].as_str().unwrap(), &key)
+                .unwrap();
+        assert!(Uuid::parse_str(&validation_str).is_ok());
         let plain_str = decrypt_string(parsed["data"].as_str().unwrap(), &key).unwrap();
         let plain: Value = serde_json::from_str(&plain_str).unwrap();
         assert_eq!(plain["items"][0]["name"], json!("GitHub"));
