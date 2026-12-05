@@ -66,9 +66,36 @@ function normalizeExeInput(raw: string): string {
   return trimmed;
 }
 
+function parseRuleUriForEdit(rawUri: string): {
+  field: "exe" | "title";
+  isRegex: boolean;
+  pattern: string;
+  seq: string;
+} {
+  try {
+    const u = new URL(rawUri);
+    const fieldParam = u.searchParams.get("field");
+    const field: "exe" | "title" = fieldParam === "title" ? "title" : "exe";
+    const isRegex = u.searchParams.get("match") === "regex";
+    const seq = u.searchParams.get("seq") ?? "";
+    const rawSeg = u.pathname.replace(/^\/win\//, "").replace(/^\/+/, "");
+    let pattern = rawSeg;
+    try {
+      pattern = decodeURIComponent(rawSeg);
+    } catch {
+      // 保留原始片段
+    }
+    return { field, isRegex, pattern, seq };
+  } catch {
+    return { field: "exe", isRegex: false, pattern: rawUri, seq: "" };
+  }
+}
+
 interface DesktopRuleModalProps {
   open: boolean;
   saving?: boolean;
+  initialTarget?: TargetWindowInfo | null;
+  initialRuleUri?: string | null;
   /** 详情页可直接保存网页地址；编辑页可不传（或同样传以追加网页 URI） */
   onSaveRuleUri: (ruleUri: string) => Promise<void> | void;
   onSaveWebUri?: (webUrl: string, useHostPortMatch: boolean) => Promise<void> | void;
@@ -78,10 +105,13 @@ interface DesktopRuleModalProps {
 export function DesktopRuleModal({
   open,
   saving = false,
+  initialTarget = null,
+  initialRuleUri = null,
   onSaveRuleUri,
   onSaveWebUri,
   onClose,
 }: DesktopRuleModalProps) {
+  const isEditMode = Boolean(initialRuleUri);
   const [draggingProbe, setDraggingProbe] = useState(false);
   const [capturedWindow, setCapturedWindow] = useState<TargetWindowInfo | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -96,11 +126,55 @@ export function DesktopRuleModal({
   const [customSequence, setCustomSequence] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const applyCapturedWindow = (info: TargetWindowInfo) => {
+    setCapturedWindow(info);
+    if (info.isBrowser) {
+      // 浏览器禁用进程级泛匹配，自动切到窗口标题并回填
+      setMatchField("title");
+      setPatternValue(info.title || "");
+      setSampleText(info.title || "");
+    } else if (info.exeName) {
+      setMatchField("exe");
+      setPatternValue(info.exeName);
+      setSampleText(info.exeName);
+    } else if (info.title) {
+      setMatchField("title");
+      setPatternValue(info.title);
+      setSampleText(info.title);
+    }
+  };
+
   useEffect(() => {
     if (!open) return;
     setDraggingProbe(false);
     setCapturedWindow(null);
     setProbeError(null);
+    setSubmitError(null);
+
+    if (initialRuleUri) {
+      const parsed = parseRuleUriForEdit(initialRuleUri);
+      setMatchField(parsed.field);
+      setIsRegex(parsed.isRegex);
+      setPatternValue(parsed.pattern);
+      setSampleText(parsed.isRegex ? "" : parsed.pattern);
+      if (parsed.seq) {
+        const matchedPreset = SEQUENCE_PRESETS.find((p) => p.value === parsed.seq);
+        if (matchedPreset) {
+          setSeqPreset(matchedPreset.id);
+          setCustomSequence("");
+        } else {
+          setSeqPreset("custom");
+          setCustomSequence(parsed.seq);
+        }
+        setAdvancedOpen(true);
+      } else {
+        setSeqPreset("default");
+        setCustomSequence("");
+        setAdvancedOpen(false);
+      }
+      return;
+    }
+
     setMatchField("exe");
     setIsRegex(false);
     setPatternValue("");
@@ -108,8 +182,10 @@ export function DesktopRuleModal({
     setAdvancedOpen(false);
     setSeqPreset("default");
     setCustomSequence("");
-    setSubmitError(null);
-  }, [open]);
+    if (initialTarget) {
+      applyCapturedWindow(initialTarget);
+    }
+  }, [open, initialTarget, initialRuleUri]);
 
   useEffect(() => {
     if (!open) return;
@@ -208,21 +284,7 @@ export function DesktopRuleModal({
         setProbeError("未探测到外部窗口，请按住拖到目标应用窗口上再松手");
         return;
       }
-      setCapturedWindow(info);
-      if (info.isBrowser) {
-        // 浏览器禁用进程级泛匹配，自动切到窗口标题并回填
-        setMatchField("title");
-        setPatternValue(info.title || "");
-        setSampleText(info.title || "");
-      } else if (info.exeName) {
-        setMatchField("exe");
-        setPatternValue(info.exeName);
-        setSampleText(info.exeName);
-      } else if (info.title) {
-        setMatchField("title");
-        setPatternValue(info.title);
-        setSampleText(info.title);
-      }
+      applyCapturedWindow(info);
     } catch (err) {
       setProbeError(typeof err === "string" ? err : String(err));
     } finally {
@@ -287,7 +349,7 @@ export function DesktopRuleModal({
         <div className="flex items-start justify-between gap-3 border-b border-border/70 px-5 py-4">
           <div className="min-w-0">
             <h3 id="desktop-rule-modal-title" className="text-sm font-semibold text-fg">
-              添加桌面自动填充规则
+              {isEditMode ? "编辑桌面自动填充规则" : "添加桌面自动填充规则"}
             </h3>
             <p className="mt-0.5 text-[11px] text-fg-muted">
               绑定桌面应用的 EXE 进程名或窗口标题，按快捷键时自动将该条目置顶推荐。
@@ -562,7 +624,7 @@ export function DesktopRuleModal({
             onClick={() => void handleSave()}
           >
             {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            {saving ? "保存同步中..." : "添加规则"}
+            {saving ? "保存同步中..." : isEditMode ? "保存规则" : "添加规则"}
           </Button>
         </div>
       </div>

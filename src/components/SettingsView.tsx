@@ -9,6 +9,8 @@ import {
   Eye,
   EyeOff,
   Fingerprint,
+  FolderOpen,
+  HardDrive,
   KeyRound,
   Keyboard,
   Lock,
@@ -26,10 +28,12 @@ import {
   api,
   type AdminPrivilegeStatusDto,
   type AutoTypeSettingsDto,
+  type DataStorageInfoDto,
   type DesktopBehaviorDto,
   type HotkeyStatusDto,
   type PinStatusDto,
   type SecuritySettingsDto,
+  type TargetDataDirInspectDto,
   type TargetWindowInfo,
   type VaultExportFormat,
   type VaultSnapshot,
@@ -139,6 +143,12 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [exportErr, setExportErr] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string>("0.1.1");
   const [syncIntervalMins, setSyncIntervalMins] = useState<number>(15);
+  const [storageInfo, setStorageInfo] = useState<DataStorageInfoDto | null>(null);
+  const [storageBusy, setStorageBusy] = useState(false);
+  const [storageMsg, setStorageMsg] = useState<string | null>(null);
+  const [storageErr, setStorageErr] = useState<string | null>(null);
+  const [pendingConflictTarget, setPendingConflictTarget] =
+    useState<TargetDataDirInspectDto | null>(null);
 
   useEffect(() => {
     void getVersion().then(setAppVersion).catch(() => {});
@@ -155,6 +165,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
     void api.getWinHelloStatus().then(setWinHello).catch(() => {});
     void api.getDesktopBehavior().then(setDesktopBehavior).catch(() => {});
     void api.getWin11PasskeyStatus().then(setPasskeyStatus).catch(() => {});
+    void api.getDataStorageInfo().then(setStorageInfo).catch(() => {});
     void api
       .getSyncSettings()
       .then((s) => setSyncIntervalMins(s.intervalMins))
@@ -1536,6 +1547,197 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             {passkeyErr && <div className="text-[11px] text-danger">{passkeyErr}</div>}
           </section>
         )}
+
+        {/* 数据存储位置与迁移 */}
+        <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5 font-medium text-fg">
+                <HardDrive className="h-4 w-4 text-primary" />
+                数据存储位置
+                {storageInfo && (
+                  <Badge variant={storageInfo.isCustomDir ? "primary" : "default"}>
+                    {storageInfo.isCustomDir ? "自定义路径" : "默认路径"}
+                  </Badge>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] text-fg-muted">
+                所有密码库缓存、快捷填充规则、安全与热键配置均保存在同一 <code className="font-mono">vault.db</code> 单文件中；可迁移至 D 盘或网盘同步目录，重装系统不丢失。
+              </p>
+            </div>
+            {storageInfo && (
+              <span className="text-[11px] text-fg-subtle">
+                {(storageInfo.dbSizeBytes / 1024).toFixed(1)} KB
+              </span>
+            )}
+          </div>
+
+          {storageInfo && (
+            <div className="rounded-lg border border-border bg-bg/60 px-3 py-2 font-mono text-[11px] text-fg break-all select-all">
+              {storageInfo.currentDir}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={storageBusy}
+              onClick={async () => {
+                setStorageErr(null);
+                try {
+                  await api.openDataDirectory();
+                } catch (err) {
+                  setStorageErr(typeof err === "string" ? err : String(err));
+                }
+              }}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              打开目录
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={storageBusy}
+              onClick={async () => {
+                setStorageErr(null);
+                setStorageMsg(null);
+                setPendingConflictTarget(null);
+                try {
+                  const picked = await api.pickDataDirectory(storageInfo?.currentDir);
+                  if (!picked) return;
+                  const inspect = await api.inspectTargetDataDir(picked);
+                  if (inspect.isSameAsCurrent) {
+                    setStorageMsg("当前已在使用该目录");
+                    return;
+                  }
+                  if (!inspect.writable || inspect.error) {
+                    setStorageErr(inspect.error || "目标目录不可写");
+                    return;
+                  }
+                  if (inspect.hasExistingVaultDb) {
+                    setPendingConflictTarget(inspect);
+                    return;
+                  }
+                  setStorageBusy(true);
+                  const next = await api.changeDataDirectory(inspect.normalizedDir, "migrate");
+                  setStorageInfo(next);
+                  setStorageMsg(`已迁移数据至 ${next.currentDir}`);
+                } catch (err) {
+                  setStorageErr(typeof err === "string" ? err : String(err));
+                } finally {
+                  setStorageBusy(false);
+                }
+              }}
+            >
+              更改存储路径并迁移
+            </Button>
+            {storageInfo?.isCustomDir && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={storageBusy}
+                onClick={async () => {
+                  if (!storageInfo) return;
+                  setStorageErr(null);
+                  setStorageMsg(null);
+                  setPendingConflictTarget(null);
+                  try {
+                    const inspect = await api.inspectTargetDataDir(storageInfo.defaultDir);
+                    if (inspect.hasExistingVaultDb) {
+                      setPendingConflictTarget(inspect);
+                      return;
+                    }
+                    setStorageBusy(true);
+                    const next = await api.changeDataDirectory(storageInfo.defaultDir, "migrate");
+                    setStorageInfo(next);
+                    setStorageMsg("已恢复为默认存储目录");
+                  } catch (err) {
+                    setStorageErr(typeof err === "string" ? err : String(err));
+                  } finally {
+                    setStorageBusy(false);
+                  }
+                }}
+              >
+                恢复默认路径
+              </Button>
+            )}
+          </div>
+
+          {pendingConflictTarget && (
+            <div className="rounded-lg border border-amber/40 bg-amber-soft p-3 space-y-2 text-[11px]">
+              <div className="font-medium text-fg">
+                目标目录中已存在旧的 <code className="font-mono">vault.db</code>（
+                {(pendingConflictTarget.existingSizeBytes / 1024).toFixed(1)} KB）：
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={storageBusy}
+                  onClick={async () => {
+                    setStorageBusy(true);
+                    setStorageErr(null);
+                    try {
+                      const next = await api.changeDataDirectory(
+                        pendingConflictTarget.normalizedDir,
+                        "migrate",
+                      );
+                      setStorageInfo(next);
+                      setPendingConflictTarget(null);
+                      setStorageMsg("已备份旧文件并将当前数据迁移到该目录");
+                    } catch (err) {
+                      setStorageErr(typeof err === "string" ? err : String(err));
+                    } finally {
+                      setStorageBusy(false);
+                    }
+                  }}
+                >
+                  备份目标旧库并迁移当前数据
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={storageBusy}
+                  onClick={async () => {
+                    setStorageBusy(true);
+                    setStorageErr(null);
+                    try {
+                      const next = await api.changeDataDirectory(
+                        pendingConflictTarget.normalizedDir,
+                        "use_existing",
+                      );
+                      setStorageInfo(next);
+                      setPendingConflictTarget(null);
+                      setStorageMsg("已切换使用目标目录已有数据库，请重新解锁");
+                    } catch (err) {
+                      setStorageErr(typeof err === "string" ? err : String(err));
+                    } finally {
+                      setStorageBusy(false);
+                    }
+                  }}
+                >
+                  直接使用目标目录已有数据
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={storageBusy}
+                  onClick={() => setPendingConflictTarget(null)}
+                >
+                  取消
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {storageMsg && <div className="text-[11px] text-success">{storageMsg}</div>}
+          {storageErr && <div className="text-[11px] text-danger">{storageErr}</div>}
+        </section>
 
         {/* 密码库本地导出备份 */}
         <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">

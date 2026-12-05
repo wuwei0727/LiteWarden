@@ -54,6 +54,351 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WindowEvent};
 
+fn default_app_data_dir() -> std::path::PathBuf {
+    let dir = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+        .join("com.litewarden.app");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapConfig {
+    #[serde(default)]
+    data_dir: Option<String>,
+}
+
+fn bootstrap_config_path() -> std::path::PathBuf {
+    default_app_data_dir().join("bootstrap.json")
+}
+
+fn resolve_active_data_dir() -> std::path::PathBuf {
+    let default_dir = default_app_data_dir();
+    let cfg_path = bootstrap_config_path();
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path)
+        && let Ok(cfg) = serde_json::from_str::<BootstrapConfig>(&raw)
+        && let Some(custom) = cfg.data_dir.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    {
+        let p = std::path::PathBuf::from(&custom);
+        if std::fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    default_dir
+}
+
+fn save_bootstrap_data_dir(custom_dir: Option<&std::path::Path>) -> Result<(), String> {
+    let default_dir = default_app_data_dir();
+    let cfg_path = bootstrap_config_path();
+    let normalized_custom = custom_dir.and_then(|p| {
+        if p == default_dir {
+            None
+        } else {
+            Some(p.to_string_lossy().to_string())
+        }
+    });
+    let cfg = BootstrapConfig {
+        data_dir: normalized_custom,
+    };
+    let content = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    std::fs::write(&cfg_path, content).map_err(|e| format!("保存路径引导配置失败: {e}"))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DataStorageInfoDto {
+    current_dir: String,
+    default_dir: String,
+    db_path: String,
+    is_custom_dir: bool,
+    db_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetDataDirInspectDto {
+    normalized_dir: String,
+    writable: bool,
+    is_same_as_current: bool,
+    has_existing_vault_db: bool,
+    existing_size_bytes: u64,
+    error: Option<String>,
+}
+
+fn build_data_storage_info(state: &AppState) -> DataStorageInfoDto {
+    let db_path = state.current_db_path();
+    let default_dir = default_app_data_dir();
+    let current_dir = db_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| default_dir.clone());
+    let db_size_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    let is_custom_dir = current_dir != default_dir;
+    DataStorageInfoDto {
+        current_dir: current_dir.to_string_lossy().to_string(),
+        default_dir: default_dir.to_string_lossy().to_string(),
+        db_path: db_path.to_string_lossy().to_string(),
+        is_custom_dir,
+        db_size_bytes,
+    }
+}
+
+#[tauri::command]
+fn get_data_storage_info(state: State<'_, AppState>) -> DataStorageInfoDto {
+    build_data_storage_info(&state)
+}
+
+#[tauri::command]
+fn inspect_target_data_dir(
+    state: State<'_, AppState>,
+    target_dir: String,
+) -> TargetDataDirInspectDto {
+    let trimmed = target_dir.trim();
+    if trimmed.is_empty() {
+        return TargetDataDirInspectDto {
+            normalized_dir: String::new(),
+            writable: false,
+            is_same_as_current: false,
+            has_existing_vault_db: false,
+            existing_size_bytes: 0,
+            error: Some("目标目录不能为空".into()),
+        };
+    }
+
+    let target_path = std::path::PathBuf::from(trimmed);
+    if let Err(e) = std::fs::create_dir_all(&target_path) {
+        return TargetDataDirInspectDto {
+            normalized_dir: trimmed.into(),
+            writable: false,
+            is_same_as_current: false,
+            has_existing_vault_db: false,
+            existing_size_bytes: 0,
+            error: Some(format!("无法创建目标目录: {e}")),
+        };
+    }
+
+    let canonical_target = std::fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
+    let current_dir = state
+        .current_db_path()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(default_app_data_dir);
+    let canonical_current = std::fs::canonicalize(&current_dir).unwrap_or(current_dir);
+    let is_same = canonical_target == canonical_current;
+
+    let probe_file = target_path.join(".litewarden_write_probe");
+    let writable = std::fs::write(&probe_file, b"ok").is_ok();
+    let _ = std::fs::remove_file(&probe_file);
+
+    let existing_db = target_path.join("vault.db");
+    let has_existing_vault_db = existing_db.is_file();
+    let existing_size_bytes = std::fs::metadata(&existing_db).map(|m| m.len()).unwrap_or(0);
+
+    TargetDataDirInspectDto {
+        normalized_dir: target_path.to_string_lossy().to_string(),
+        writable,
+        is_same_as_current: is_same,
+        has_existing_vault_db,
+        existing_size_bytes,
+        error: if writable {
+            None
+        } else {
+            Some("目标目录没有写入权限".into())
+        },
+    }
+}
+
+#[tauri::command]
+async fn pick_data_directory(
+    app: tauri::AppHandle,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let owner_hwnd = app
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize);
+        tokio::task::spawn_blocking(move || {
+            use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+            use windows::Win32::System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize,
+            };
+            use windows::Win32::UI::Shell::{
+                FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+                FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+                SIGDN_FILESYSPATH,
+            };
+            use windows::core::{HSTRING, PCWSTR};
+
+            unsafe {
+                let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let need_uninit = hr_init.is_ok();
+                struct ComGuard(bool);
+                impl Drop for ComGuard {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            unsafe { CoUninitialize() };
+                        }
+                    }
+                }
+                let _guard = ComGuard(need_uninit);
+
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|e| format!("初始化系统文件夹选择框失败: {e}"))?;
+
+                let opts = dialog
+                    .GetOptions()
+                    .map_err(|e| format!("读取对话框选项失败: {e}"))?;
+                dialog
+                    .SetOptions(
+                        opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR,
+                    )
+                    .map_err(|e| format!("设置文件夹选择选项失败: {e}"))?;
+
+                let title = HSTRING::from("选择 LiteWarden 数据存储文件夹");
+                let _ = dialog.SetTitle(&title);
+
+                if let Some(init) = initial_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && std::path::Path::new(init).exists()
+                {
+                    let init_h = HSTRING::from(init);
+                    if let Ok(folder_item) =
+                        SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(init_h.as_ptr()), None)
+                    {
+                        let _ = dialog.SetFolder(&folder_item);
+                    }
+                }
+
+                let hwnd = owner_hwnd
+                    .map(|h| HWND(h as *mut std::ffi::c_void))
+                    .unwrap_or_default();
+                match dialog.Show(hwnd) {
+                    Ok(()) => {}
+                    Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+                    Err(e) => return Err(format!("打开系统文件夹选择框失败: {e}")),
+                }
+
+                let item = dialog
+                    .GetResult()
+                    .map_err(|e| format!("获取所选文件夹失败: {e}"))?;
+                let pwstr = item
+                    .GetDisplayName(SIGDN_FILESYSPATH)
+                    .map_err(|e| format!("读取文件夹路径失败: {e}"))?;
+                let path = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                Ok(if path.is_empty() { None } else { Some(path) })
+            }
+        })
+        .await
+        .map_err(|e| format!("文件夹选择任务异常: {e}"))?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, initial_dir);
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn change_data_directory(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    target_dir: String,
+    mode: Option<String>,
+) -> Result<DataStorageInfoDto, String> {
+    let trimmed = target_dir.trim();
+    if trimmed.is_empty() {
+        return Err("目标目录不能为空".into());
+    }
+    let target_path = std::path::PathBuf::from(trimmed);
+    std::fs::create_dir_all(&target_path).map_err(|e| format!("创建目标目录失败: {e}"))?;
+
+    let probe_file = target_path.join(".litewarden_write_probe");
+    std::fs::write(&probe_file, b"ok").map_err(|e| format!("目标目录不可写: {e}"))?;
+    let _ = std::fs::remove_file(&probe_file);
+
+    let current_db = state.current_db_path();
+    let current_dir = current_db
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(default_app_data_dir);
+    let canonical_target = std::fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
+    let canonical_current = std::fs::canonicalize(&current_dir).unwrap_or(current_dir);
+    if canonical_target == canonical_current {
+        return Err("当前已在使用该数据目录，无需迁移".into());
+    }
+
+    let new_db = target_path.join("vault.db");
+    let switch_mode = mode.as_deref().unwrap_or("migrate");
+
+    if switch_mode == "use_existing" {
+        if !new_db.is_file() {
+            return Err("目标目录中未找到 vault.db 文件".into());
+        }
+        // 校验目标库文件完整可读
+        litewarden_core::store::VaultStore::open(&new_db)
+            .map_err(|e| format!("目标目录中的 vault.db 无法读取: {e}"))?;
+
+        // 切换为已有数据库时锁定内存会话，确保不与旧库凭证混淆
+        {
+            let mut session_guard = state.session.lock().await;
+            *session_guard = None;
+        }
+        if let Ok(mut pin_guard) = state.session_pin.lock() {
+            *pin_guard = None;
+        }
+    } else {
+        // 迁移当前库到新目录
+        if let Ok(store) = state.open_store() {
+            let _ = store.checkpoint_wal();
+        }
+        if new_db.exists() {
+            let backup = target_path.join(format!("vault.db.bak-{}", now_epoch_ms()));
+            std::fs::rename(&new_db, &backup)
+                .map_err(|e| format!("备份目标目录已有数据库失败: {e}"))?;
+        }
+        if current_db.exists() {
+            std::fs::copy(&current_db, &new_db)
+                .map_err(|e| format!("复制数据库到新目录失败: {e}"))?;
+        }
+        litewarden_core::store::VaultStore::open(&new_db)
+            .map_err(|e| format!("校验迁移后的数据库失败: {e}"))?;
+    }
+
+    save_bootstrap_data_dir(Some(&target_path))?;
+    state.set_db_path(new_db);
+
+    let info = build_data_storage_info(&state);
+    let _ = app.emit("data-storage-changed", &info);
+    if switch_mode == "use_existing" {
+        let _ = app.emit("vault-locked", ());
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+fn open_data_directory(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state
+        .current_db_path()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(default_app_data_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开数据目录失败: {e}"))?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HotkeyStatusDto {
@@ -693,7 +1038,7 @@ async fn provision_win11_passkey_identity(state: State<'_, AppState>) -> Result<
     #[cfg(windows)]
     {
         let data_dir = state
-            .db_path
+            .current_db_path()
             .parent()
             .ok_or_else(|| "无法解析应用数据目录".to_string())?
             .to_path_buf();
@@ -715,7 +1060,7 @@ async fn remove_win11_passkey_identity(state: State<'_, AppState>) -> Result<Str
     #[cfg(windows)]
     {
         let data_dir = state
-            .db_path
+            .current_db_path()
             .parent()
             .ok_or_else(|| "无法解析应用数据目录".to_string())?
             .to_path_buf();
@@ -1819,10 +2164,7 @@ fn show_main_window(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let early_data_dir = std::env::var_os("APPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-        .join("com.litewarden.app");
+    let early_data_dir = resolve_active_data_dir();
     let _ = std::fs::create_dir_all(&early_data_dir);
     let early_db_path = early_data_dir.join("vault.db");
 
@@ -1837,13 +2179,20 @@ pub fn run() {
             && !no_elevate
             && !platform::windows::window_probe::is_current_process_elevated()
         {
-            let prefer_admin = litewarden_core::store::VaultStore::open(&early_db_path)
-                .ok()
+            let early_store = litewarden_core::store::VaultStore::open(&early_db_path).ok();
+            let prefer_admin = early_store
+                .as_ref()
                 .and_then(|s| s.get_setting("desktop_run_as_admin").ok().flatten())
                 .map(|v| v == "true")
                 .unwrap_or(false);
-            if prefer_admin && platform::windows::admin_task::is_admin_task_installed() {
-                // 若无已运行实例，直接通过高权限计划任务免 UAC 启动并退出当前普通进程
+            let admin_autostart = early_store
+                .as_ref()
+                .and_then(|s| s.get_setting("desktop_autostart_admin").ok().flatten())
+                .map(|v| v == "true")
+                .unwrap_or(false);
+            if prefer_admin {
+                // 若无已运行实例，直接通过高权限计划任务免 UAC 启动并退出当前普通进程；
+                // 若刚升级 MSIX 版本导致旧任务路径过期，自动触发一次 UAC 刷新路径再拉起。
                 let watcher_exists = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::FindWindowW(
                         windows::core::w!("LiteWardenSessionWatcher"),
@@ -1852,8 +2201,15 @@ pub fn run() {
                     .map(|h| !h.0.is_null())
                     .unwrap_or(false)
                 };
-                if !watcher_exists && platform::windows::admin_task::try_run_admin_launch_task() {
-                    return;
+                if !watcher_exists {
+                    if platform::windows::admin_task::has_stale_admin_task() {
+                        let _ = platform::windows::admin_task::install_admin_tasks(admin_autostart);
+                    }
+                    if platform::windows::admin_task::is_admin_task_installed()
+                        && platform::windows::admin_task::try_run_admin_launch_task()
+                    {
+                        return;
+                    }
                 }
             }
         }
@@ -1871,6 +2227,7 @@ pub fn run() {
         .setup(move |app| {
             #[cfg(windows)]
             {
+                platform::windows::autostart::refresh_autostart_exe_if_enabled();
                 let admin_autostart = app
                     .state::<AppState>()
                     .open_store()
@@ -2280,6 +2637,11 @@ pub fn run() {
             probe_cursor_window,
             wait_for_drag_probe,
             execute_quick_fill,
+            get_data_storage_info,
+            inspect_target_data_dir,
+            pick_data_directory,
+            change_data_directory,
+            open_data_directory,
         ])
         .build(tauri::generate_context!())
         .expect("启动 LiteWarden 桌面端失败")

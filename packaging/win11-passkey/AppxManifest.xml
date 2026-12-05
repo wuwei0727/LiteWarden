@@ -10,7 +10,7 @@
   <Identity
     Name="com.litewarden.app"
     Publisher="CN=LiteWarden SelfSigned"
-    Version="0.1.1.5"
+    Version="0.1.1.15"
     ProcessorArchitecture="x64" />
 
   <Properties>
@@ -21,7 +21,7 @@
   </Properties>
 
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="0.1.1.5" MaxVersionTested="10.0.26100.0" />
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="0.1.1.15" MaxVersionTested="10.0.26100.0" />
   </Dependencies>
 
   <Resources>

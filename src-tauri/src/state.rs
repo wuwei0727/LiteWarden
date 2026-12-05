@@ -44,7 +44,7 @@ pub struct UnlockedSession {
 }
 
 pub struct AppState {
-    pub db_path: PathBuf,
+    pub db_path: std::sync::RwLock<PathBuf>,
     pub session: Mutex<Option<UnlockedSession>>,
     pub captured_target: std::sync::Mutex<Option<TargetWindowInfo>>,
     pub session_pin: std::sync::Mutex<Option<PinProtectedPayload>>,
@@ -71,6 +71,50 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(db_path: PathBuf) -> Self {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let state = Self {
+            db_path: std::sync::RwLock::new(db_path),
+            session: Mutex::new(None),
+            captured_target: std::sync::Mutex::new(None),
+            session_pin: std::sync::Mutex::new(None),
+            hide_on_blur: AtomicBool::new(true),
+            clear_before_type: AtomicBool::new(true),
+            use_hardware_scancode: AtomicBool::new(false),
+            tab_delay_ms: AtomicU64::new(90),
+            char_delay_ms: AtomicU64::new(11),
+            default_sequence: std::sync::Mutex::new("{USERNAME}{TAB}{PASSWORD}".into()),
+            auto_lock_mode: std::sync::Mutex::new("idle".into()),
+            auto_lock_minutes: AtomicU64::new(15),
+            clipboard_clear_secs: AtomicU64::new(30),
+            last_activity_unix: AtomicU64::new(now_unix),
+            close_to_tray: AtomicBool::new(true),
+            auto_sync_interval_mins: AtomicU64::new(15),
+            qa_positioned: AtomicBool::new(false),
+        };
+        state.reload_settings_from_store();
+        state
+    }
+
+    pub fn current_db_path(&self) -> PathBuf {
+        self.db_path
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn set_db_path(&self, next: PathBuf) {
+        if let Ok(mut g) = self.db_path.write() {
+            *g = next;
+        }
+        self.reload_settings_from_store();
+    }
+
+    pub fn reload_settings_from_store(&self) {
+        let db_path = self.current_db_path();
         let store = VaultStore::open(&db_path).ok();
         let hide_on_blur = store
             .as_ref()
@@ -133,30 +177,21 @@ impl AppState {
             .map(|v| if v == 0 { 0 } else { v.clamp(5, 120) })
             .unwrap_or(15);
 
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        Self {
-            db_path,
-            session: Mutex::new(None),
-            captured_target: std::sync::Mutex::new(None),
-            session_pin: std::sync::Mutex::new(None),
-            hide_on_blur: AtomicBool::new(hide_on_blur),
-            clear_before_type: AtomicBool::new(clear_before_type),
-            use_hardware_scancode: AtomicBool::new(use_hardware_scancode),
-            tab_delay_ms: AtomicU64::new(tab_delay_ms),
-            char_delay_ms: AtomicU64::new(char_delay_ms),
-            default_sequence: std::sync::Mutex::new(default_sequence),
-            auto_lock_mode: std::sync::Mutex::new(auto_lock_mode),
-            auto_lock_minutes: AtomicU64::new(auto_lock_minutes),
-            clipboard_clear_secs: AtomicU64::new(clipboard_clear_secs),
-            last_activity_unix: AtomicU64::new(now_unix),
-            close_to_tray: AtomicBool::new(close_to_tray),
-            auto_sync_interval_mins: AtomicU64::new(auto_sync_interval_mins),
-            qa_positioned: AtomicBool::new(false),
+        self.hide_on_blur.store(hide_on_blur, Ordering::Relaxed);
+        self.clear_before_type.store(clear_before_type, Ordering::Relaxed);
+        self.use_hardware_scancode.store(use_hardware_scancode, Ordering::Relaxed);
+        self.tab_delay_ms.store(tab_delay_ms, Ordering::Relaxed);
+        self.char_delay_ms.store(char_delay_ms, Ordering::Relaxed);
+        if let Ok(mut g) = self.default_sequence.lock() {
+            *g = default_sequence;
         }
+        if let Ok(mut g) = self.auto_lock_mode.lock() {
+            *g = auto_lock_mode;
+        }
+        self.auto_lock_minutes.store(auto_lock_minutes, Ordering::Relaxed);
+        self.clipboard_clear_secs.store(clipboard_clear_secs, Ordering::Relaxed);
+        self.close_to_tray.store(close_to_tray, Ordering::Relaxed);
+        self.auto_sync_interval_mins.store(auto_sync_interval_mins, Ordering::Relaxed);
     }
 
     pub fn touch_activity(&self) {
@@ -486,7 +521,8 @@ impl AppState {
     }
 
     pub fn open_store(&self) -> Result<VaultStore, String> {
-        VaultStore::open(&self.db_path).map_err(|e| e.to_string())
+        let p = self.current_db_path();
+        VaultStore::open(&p).map_err(|e| e.to_string())
     }
 }
 
@@ -1110,6 +1146,14 @@ pub async fn perform_unlock_with_winhello(
             access_token: None,
             snapshot: snapshot.clone(),
         });
+        drop(guard);
+
+        if let Some(mut pin_payload) = state.load_pin_payload() {
+            if pin_payload.failed_attempts > 0 {
+                pin_payload.failed_attempts = 0;
+                let _ = state.save_pin_payload(&pin_payload);
+            }
+        }
 
         Ok(snapshot)
     }
