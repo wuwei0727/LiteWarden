@@ -80,6 +80,17 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (status?.status !== "locked") return;
+    const onFocus = () => {
+      void loadStatus();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [status?.status]);
+
+  useEffect(() => {
     if (status?.status !== "unlocked") return;
     const ping = () => {
       const now = Date.now();

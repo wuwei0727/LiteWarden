@@ -57,3 +57,10 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         result
     }
 }
+
+/// 若已开启普通开机自启，启动时自动将注册表路径刷新为当前最新可执行文件（适配 MSIX 升级换目录）
+pub fn refresh_autostart_exe_if_enabled() {
+    if is_autostart_enabled() {
+        let _ = set_autostart_enabled(true);
+    }
+}

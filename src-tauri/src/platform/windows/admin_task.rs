@@ -145,6 +145,11 @@ pub fn is_admin_task_installed() -> bool {
     task_cmd.eq_ignore_ascii_case(&cur_str) && std::path::Path::new(&task_cmd).exists()
 }
 
+/// 检查高权限计划任务是否已存在但仍指向旧版本路径（例如刚升级 MSIX 版本后）
+pub fn has_stale_admin_task() -> bool {
+    query_task_command_path(TASK_LAUNCH_NAME).is_some() && !is_admin_task_installed()
+}
+
 /// 尝试通过已授权的高权限计划任务免 UAC 拉起管理员实例（先校验路径有效且启动后无立即失败）
 pub fn try_run_admin_launch_task() -> bool {
     if !is_admin_task_installed() {

@@ -311,6 +311,23 @@ export interface ExportBackupResultDto {
   folderCount: number;
 }
 
+export interface DataStorageInfoDto {
+  currentDir: string;
+  defaultDir: string;
+  dbPath: string;
+  isCustomDir: boolean;
+  dbSizeBytes: number;
+}
+
+export interface TargetDataDirInspectDto {
+  normalizedDir: string;
+  writable: boolean;
+  isSameAsCurrent: boolean;
+  hasExistingVaultDb: boolean;
+  existingSizeBytes: number;
+  error: string | null;
+}
+
 export interface DdgConfigDto {
   configured: boolean;
   username: string;
@@ -528,4 +545,12 @@ export const api = {
       copyTotpAfter,
       clearBeforeType,
     }),
+  getDataStorageInfo: () => invoke<DataStorageInfoDto>("get_data_storage_info"),
+  inspectTargetDataDir: (targetDir: string) =>
+    invoke<TargetDataDirInspectDto>("inspect_target_data_dir", { targetDir }),
+  pickDataDirectory: (initialDir?: string) =>
+    invoke<string | null>("pick_data_directory", { initialDir }),
+  changeDataDirectory: (targetDir: string, mode?: "migrate" | "use_existing") =>
+    invoke<DataStorageInfoDto>("change_data_directory", { targetDir, mode }),
+  openDataDirectory: () => invoke<void>("open_data_directory"),
 };

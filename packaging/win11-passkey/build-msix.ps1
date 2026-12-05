@@ -157,13 +157,17 @@ if (Test-Path $Csc) {
 }
 
 if ($Install) {
-  $ExistingPkg = Get-AppxPackage -Name "com.litewarden.app" -ErrorAction SilentlyContinue
-  if ($ExistingPkg) {
-    Write-Host "Removing previous package before installing full MSIX..." -ForegroundColor Yellow
-    Remove-AppxPackage -Package $ExistingPkg.PackageFullName
+  Write-Host "Installing / upgrading $MsixOut ..." -ForegroundColor Cyan
+  try {
+    Add-AppxPackage -Path $MsixOut -ForceApplicationShutdown -ErrorAction Stop
+  } catch {
+    $ExistingPkg = Get-AppxPackage -Name "com.litewarden.app" -ErrorAction SilentlyContinue
+    if ($ExistingPkg) {
+      Write-Host "In-place upgrade failed, removing previous package and reinstalling..." -ForegroundColor Yellow
+      Remove-AppxPackage -Package $ExistingPkg.PackageFullName
+    }
+    Add-AppxPackage -Path $MsixOut
   }
-  Write-Host "Installing $MsixOut ..." -ForegroundColor Cyan
-  Add-AppxPackage -Path $MsixOut
 }
 
 Write-Host ""

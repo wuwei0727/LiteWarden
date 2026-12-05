@@ -12,6 +12,8 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
   AlertTriangle,
   ArrowLeft,
+  ChevronDown,
+  ChevronRight,
   Clock,
   CornerDownLeft,
   CreditCard,
@@ -19,7 +21,6 @@ import {
   EyeOff,
   FileText,
   Fingerprint,
-  GripHorizontal,
   KeyRound,
   Loader2,
   Lock,
@@ -28,6 +29,7 @@ import {
   PinOff,
   Plus,
   Search,
+  Settings,
   ShieldCheck,
   Star,
   User,
@@ -215,7 +217,32 @@ function HighlightText({ text, query }: { text: string; query: string }): ReactN
   return parts;
 }
 
+const BADGE_TINTS = [
+  "bg-blue-500/18 text-blue-300 border-blue-400/25",
+  "bg-emerald-500/18 text-emerald-300 border-emerald-400/25",
+  "bg-amber-500/18 text-amber-300 border-amber-400/25",
+  "bg-cyan-500/18 text-cyan-300 border-cyan-400/25",
+  "bg-rose-500/18 text-rose-300 border-rose-400/25",
+  "bg-indigo-500/18 text-indigo-300 border-indigo-400/25",
+];
+
+function getBadgeTint(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+  }
+  return BADGE_TINTS[Math.abs(hash) % BADGE_TINTS.length];
+}
+
 type FillMode = "smart" | "submit" | "username" | "password" | "totp";
+
+const FILL_MODE_LABELS: Record<FillMode, string> = {
+  smart: "标准填充",
+  submit: "填充并提交",
+  username: "仅填账号",
+  password: "仅填密码",
+  totp: "仅填 2FA",
+};
 
 export function QuickAccessWindow() {
   const [ctx, setCtx] = useState<QuickAccessContextDto | null>(null);
@@ -239,6 +266,21 @@ export function QuickAccessWindow() {
   const [quickSaveOpen, setQuickSaveOpen] = useState(false);
   const [editingCipher, setEditingCipher] = useState<VaultCipher | null>(null);
 
+  // 响应式宽度、极小窗钻取、填充模式菜单与偏好气泡
+  const [winWidth, setWinWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 780,
+  );
+  const [narrowDetailOpen, setNarrowDetailOpen] = useState(false);
+  const [defaultFillMode, setDefaultFillMode] = useState<FillMode>("smart");
+  const [fillMenuOpen, setFillMenuOpen] = useState(false);
+  const [prefsOpen, setPrefsOpen] = useState(false);
+
+  useEffect(() => {
+    const onResize = () => setWinWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   const searchRef = useRef<HTMLInputElement>(null);
   const unlockRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -254,6 +296,9 @@ export function QuickAccessWindow() {
       setSelectedIndex(0);
       setQuickSaveOpen(false);
       setEditingCipher(null);
+      setNarrowDetailOpen(false);
+      setFillMenuOpen(false);
+      setPrefsOpen(false);
       window.setTimeout(() => {
         if (next.status === "unlocked") {
           searchRef.current?.focus();
@@ -722,86 +767,100 @@ export function QuickAccessWindow() {
     return extractPrimaryHost([target.browserUrl]);
   }, [target?.browserUrl]);
 
-  return (
-    <div className="flex h-full flex-col overflow-hidden rounded-xl border border-border-strong bg-surface text-fg shadow-2xl">
-      {/* 顶部目标窗口上下文栏（支持按住任意拖动面板位置） */}
+  const isSmall = winWidth < 560;
+  const leftPaneWidthClass =
+    winWidth >= 860 ? "w-[275px]" : winWidth < 680 ? "w-[215px]" : "w-[245px]";
+
+  const renderTargetPill = (compact: boolean) => {
+    if (!target) {
+      return (
+        <span className="truncate text-[11px] text-fg-subtle">
+          按 {ctx?.hotkeyLabel || "Ctrl + Alt + Space"} 捕获窗口
+        </span>
+      );
+    }
+    return (
       <div
-        data-tauri-drag-region
-        onMouseDown={(e) => {
-          if (e.button === 0 && !(e.target as HTMLElement).closest("button")) {
-            void getCurrentWebviewWindow().startDragging();
-          }
-        }}
-        title="按住顶栏可自由拖动浮窗位置"
-        className="flex cursor-grab active:cursor-grabbing select-none items-center justify-between gap-2 border-b border-border bg-surface-muted/60 px-3.5 py-2 text-xs"
+        className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border/70 bg-surface-muted/80 px-2.5 py-1 text-xs leading-none"
+        title={`${target.exeName || "未知应用"}${targetHost ? ` · ${targetHost}` : target.title ? ` · ${target.title}` : ""}`}
       >
-        <div className="flex min-w-0 items-center gap-2 pointer-events-none">
-          <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
-          {target?.appIconDataUrl ? (
-            <img
-              src={target.appIconDataUrl}
-              alt=""
-              className="h-6 w-6 shrink-0 rounded-md object-contain"
-            />
-          ) : (
-            <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-fg">
-              <ShieldCheck className="h-3.5 w-3.5" />
-            </div>
-          )}
-          {target ? (
-            <div className="flex min-w-0 items-center gap-1.5">
-              {!target.appIconDataUrl && (
-                <Monitor className="h-3.5 w-3.5 shrink-0 text-primary" />
-              )}
-              <span className="shrink-0 font-mono font-medium text-fg">
-                {target.exeName || "未知应用"}
-              </span>
-              {targetHost ? (
-                <Badge variant="success" className="max-w-52 truncate font-mono">
-                  {targetHost}
-                </Badge>
-              ) : target.title ? (
-                <span className="truncate text-fg-muted">· {target.title}</span>
-              ) : null}
-              {target.isBrowser && !targetHost && <Badge>浏览器</Badge>}
-            </div>
-          ) : (
-            <span className="text-fg-muted">
-              未捕获外部窗口（在目标软件内按 {ctx?.hotkeyLabel || "Ctrl + Alt + Space"}）
-            </span>
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            title={
-              ctx?.hideOnBlur
-                ? "当前：失焦自动关闭（点击切换为钉住不关闭）"
-                : "当前：已钉住，失焦不关闭（点击恢复失焦自动关闭）"
-            }
-            onClick={() => void toggleHideOnBlur()}
-            className={`rounded-md p-1 transition-colors cursor-pointer ${
-              ctx && !ctx.hideOnBlur
-                ? "bg-primary-soft text-primary"
-                : "text-fg-subtle hover:bg-surface-hover hover:text-fg"
-            }`}
-          >
-            {ctx && !ctx.hideOnBlur ? (
-              <Pin className="h-3.5 w-3.5" />
-            ) : (
-              <PinOff className="h-3.5 w-3.5" />
-            )}
-          </button>
-          <button
-            type="button"
-            aria-label="关闭快捷浮窗"
-            onClick={() => void api.hideQuickAccess(true)}
-            className="rounded-md p-1 text-fg-subtle hover:bg-surface-hover hover:text-fg cursor-pointer"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
+        {target.appIconDataUrl ? (
+          <img
+            src={target.appIconDataUrl}
+            alt=""
+            className="h-4 w-4 shrink-0 rounded-sm object-contain"
+          />
+        ) : (
+          <Monitor className="h-4 w-4 shrink-0 text-primary" />
+        )}
+        {(!compact || !targetHost) && (
+          <span className="max-w-[140px] truncate font-mono text-[11px] leading-normal text-fg-muted">
+            {target.exeName || "应用"}
+          </span>
+        )}
+        {targetHost ? (
+          <span className="max-w-[150px] truncate font-medium text-[11px] leading-normal text-success">
+            {targetHost}
+          </span>
+        ) : target.isBrowser ? (
+          <span className="text-[11px] leading-normal text-fg-subtle">浏览器</span>
+        ) : null}
       </div>
+    );
+  };
+
+  const renderWindowControls = () => (
+    <div className="flex shrink-0 items-center gap-1">
+      <button
+        type="button"
+        title={
+          ctx?.hideOnBlur
+            ? "当前：失焦自动关闭（点击切换为钉住不关闭）"
+            : "当前：已钉住，失焦不关闭（点击恢复失焦自动关闭）"
+        }
+        onClick={() => void toggleHideOnBlur()}
+        className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
+          ctx && !ctx.hideOnBlur
+            ? "bg-primary-soft text-primary"
+            : "text-fg-subtle hover:bg-surface-hover hover:text-fg"
+        }`}
+      >
+        {ctx && !ctx.hideOnBlur ? (
+          <Pin className="h-3.5 w-3.5" />
+        ) : (
+          <PinOff className="h-3.5 w-3.5" />
+        )}
+      </button>
+      <button
+        type="button"
+        aria-label="关闭快捷浮窗"
+        onClick={() => void api.hideQuickAccess(true)}
+        className="rounded-lg p-1.5 text-fg-subtle hover:bg-surface-hover hover:text-fg cursor-pointer"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-border-strong bg-surface/95 text-fg shadow-2xl backdrop-blur-xl">
+      {/* 锁定或未登录态保留轻便拖动条；已解锁态直接融合进搜索顶栏 */}
+      {ctx?.status !== "unlocked" && (
+        <div
+          data-tauri-drag-region
+          onMouseDown={(e) => {
+            if (e.button === 0 && !(e.target as HTMLElement).closest("button")) {
+              void getCurrentWebviewWindow().startDragging();
+            }
+          }}
+          className="flex cursor-grab active:cursor-grabbing select-none items-center justify-between gap-2 border-b border-border/70 px-3.5 py-2 text-xs"
+        >
+          <div className="pointer-events-none flex min-w-0 items-center gap-2">
+            {renderTargetPill(isSmall)}
+          </div>
+          {renderWindowControls()}
+        </div>
+      )}
 
       {/* UIPI 管理员提权窗口提醒 */}
       {target?.isElevated && (
@@ -809,7 +868,7 @@ export function QuickAccessWindow() {
           <div className="flex min-w-0 items-center gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">
-              目标软件为管理员权限（UIPI 拦截键入），可直接右侧复制或管理员提权重启
+              目标软件为管理员权限（UIPI 拦截键入），可直接复制或提权重启
             </span>
           </div>
           <Button
@@ -834,7 +893,7 @@ export function QuickAccessWindow() {
         </div>
       )}
 
-      {/* 主体：锁定态 / 未登录态 / 已解锁双栏快捷浮窗 */}
+      {/* 主体：锁定态 / 未登录态 / 已解锁 */}
       {ctx?.status === "locked" ? (
         <div className="flex flex-1 flex-col items-center justify-center p-6">
           <form onSubmit={handleQuickUnlock} className="w-full max-w-sm space-y-3">
@@ -933,63 +992,81 @@ export function QuickAccessWindow() {
         </div>
       ) : (
         <>
-          {/* 搜索输入框 */}
-          <div className="flex items-center gap-2 border-b border-border px-3.5 py-2">
-            <Search className="h-4 w-4 shrink-0 text-fg-subtle" />
-            <input
-              ref={searchRef}
-              type="text"
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
-                if (quickSaveOpen) setQuickSaveOpen(false);
-              }}
-              placeholder="输入名称、账号或网址快速筛选（支持缩写如 gh、qqm），回车立即填充..."
-              className="w-full bg-transparent text-sm text-fg placeholder:text-fg-subtle focus:outline-none"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => {
-                  setQuery("");
-                  searchRef.current?.focus();
+          {/* 融合式搜索顶栏（按住空白区可拖动窗口，窄窗下自动把目标胶囊折到第二行） */}
+          <div
+            data-tauri-drag-region
+            onMouseDown={(e) => {
+              if (e.button === 0 && !(e.target as HTMLElement).closest("button, input")) {
+                void getCurrentWebviewWindow().startDragging();
+              }
+            }}
+            className="shrink-0 space-y-2 border-b border-border/70 px-3.5 py-2.5 select-none"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <Search className="h-4 w-4 shrink-0 text-fg-subtle" />
+              <input
+                ref={searchRef}
+                type="text"
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  if (quickSaveOpen) setQuickSaveOpen(false);
                 }}
-                aria-label="清空搜索词"
-                className="rounded p-0.5 text-fg-subtle hover:bg-surface-hover hover:text-fg cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              variant={quickSaveOpen ? "secondary" : "outline"}
-              onClick={() => {
-                if (quickSaveOpen) {
-                  setQuickSaveOpen(false);
-                  window.setTimeout(() => searchRef.current?.focus(), 20);
-                  return;
-                }
-                setEditingCipher(null);
-                setError(null);
-                setNotice(null);
-                setQuickSaveOpen(true);
-              }}
-              className="h-7 shrink-0 gap-1 px-2.5 text-xs"
-            >
-              {quickSaveOpen ? (
-                <>
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  返回列表
-                </>
-              ) : (
-                <>
-                  <Plus className="h-3.5 w-3.5 text-primary" />
-                  新增条目
-                </>
+                placeholder={isSmall ? "搜索条目或缩写..." : "搜索条目、账号或缩写（如 gh、qqm）..."}
+                className="min-w-0 flex-1 bg-transparent text-sm text-fg placeholder:text-fg-subtle focus:outline-none"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    searchRef.current?.focus();
+                  }}
+                  aria-label="清空搜索词"
+                  className="rounded p-0.5 text-fg-subtle hover:bg-surface-hover hover:text-fg cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               )}
-            </Button>
-            {busy && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />}
+              {!isSmall && renderTargetPill(winWidth < 700)}
+              <Button
+                type="button"
+                size="sm"
+                variant={quickSaveOpen ? "secondary" : "ghost"}
+                onClick={() => {
+                  if (quickSaveOpen) {
+                    setQuickSaveOpen(false);
+                    window.setTimeout(() => searchRef.current?.focus(), 20);
+                    return;
+                  }
+                  setEditingCipher(null);
+                  setError(null);
+                  setNotice(null);
+                  setQuickSaveOpen(true);
+                }}
+                className="h-7 shrink-0 gap-1 rounded-lg bg-surface-muted/60 px-2.5 text-xs hover:bg-surface-muted"
+              >
+                {quickSaveOpen ? (
+                  <>
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    返回
+                  </>
+                ) : (
+                  <>
+                    <Plus className="h-3.5 w-3.5 text-primary" />
+                    新增
+                  </>
+                )}
+              </Button>
+              {busy && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />}
+              {renderWindowControls()}
+            </div>
+            {isSmall && (
+              <div className="flex items-center justify-between gap-2">
+                {renderTargetPill(true)}
+                <span className="shrink-0 text-[11px] text-fg-subtle">点条目右侧 › 看详情</span>
+              </div>
+            )}
           </div>
 
           {/* 提示或错误条 */}
@@ -1041,333 +1118,397 @@ export function QuickAccessWindow() {
             })()
           ) : (
           <>
-          {/* 中间左右双栏区域：左侧候选列表 + 右侧实时详情预览 */}
+          {/* 主体：极小窗 (<560px) 为纯净列表（点 › 钻入详情）；双栏 (>=560px) 左列表 + 右去框详情 */}
           <div className="flex min-h-0 flex-1">
-            {/* 左侧列表 */}
-            <div className="lw-scroll w-[46%] shrink-0 overflow-y-auto border-r border-border p-1.5 space-y-0.5">
-              {orderedItems.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center text-xs text-fg-subtle">
-                  没有匹配的登录条目
-                </div>
-              ) : (
-                orderedItems.slice(0, 60).map((entry, idx) => {
-                  const selected = idx === selectedIndex;
-                  const badge = entry.reason ? REASON_LABELS[entry.reason] : null;
-                  const showSubHost =
-                    entry.primaryHost &&
-                    entry.primaryHost.toLowerCase() !== entry.cipher.name.trim().toLowerCase();
-                  return (
-                    <div
-                      key={entry.cipher.id}
-                      ref={(el) => {
-                        itemRefs.current[idx] = el;
-                      }}
-                      role="button"
-                      tabIndex={-1}
-                      onClick={() => {
-                        setEditingCipher(null);
-                        setSelectedIndex(idx);
-                      }}
-                      onDoubleClick={() => {
-                        setSelectedIndex(idx);
-                        void runFill("smart");
-                      }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer select-none ${
-                        selected
-                          ? "bg-primary-soft ring-1 ring-primary/40"
-                          : "hover:bg-surface-muted/70"
-                      }`}
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <div
-                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-xs font-semibold ${
-                            selected
-                              ? "bg-primary text-primary-fg"
-                              : "bg-surface-muted text-fg-muted"
-                          }`}
-                        >
-                          {entry.cipher.cipherType === 3 ? (
-                            <CreditCard className="h-3.5 w-3.5" />
-                          ) : entry.cipher.cipherType === 4 ? (
-                            <User className="h-3.5 w-3.5" />
-                          ) : entry.cipher.cipherType === 2 ? (
-                            <FileText className="h-3.5 w-3.5" />
-                          ) : (
-                            entry.cipher.name.slice(0, 1).toUpperCase() || "?"
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1">
-                            <span className="truncate text-[13px] font-medium text-fg">
-                              <HighlightText text={entry.cipher.name} query={query} />
-                            </span>
-                            {entry.cipher.favorite && (
-                              <Star className="h-3 w-3 shrink-0 fill-amber text-amber" />
+            {(!isSmall || !narrowDetailOpen) && (
+              <div
+                className={`lw-scroll shrink-0 overflow-y-auto p-2 space-y-1 ${
+                  isSmall ? "w-full" : `${leftPaneWidthClass} border-r border-border/70`
+                }`}
+              >
+                {orderedItems.length === 0 ? (
+                  <div className="flex h-full flex-col items-center justify-center text-xs text-fg-subtle">
+                    没有匹配的登录条目
+                  </div>
+                ) : (
+                  orderedItems.slice(0, 60).map((entry, idx) => {
+                    const selected = idx === selectedIndex;
+                    const badge = entry.reason ? REASON_LABELS[entry.reason] : null;
+                    const tint = getBadgeTint(entry.primaryHost || entry.cipher.name);
+                    return (
+                      <div
+                        key={entry.cipher.id}
+                        ref={(el) => {
+                          itemRefs.current[idx] = el;
+                        }}
+                        role="button"
+                        tabIndex={-1}
+                        onClick={() => {
+                          setEditingCipher(null);
+                          setSelectedIndex(idx);
+                        }}
+                        onDoubleClick={() => {
+                          setSelectedIndex(idx);
+                          void runFill(defaultFillMode);
+                        }}
+                        className={`relative flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer select-none ${
+                          selected
+                            ? "bg-surface-muted/85 shadow-xs"
+                            : "hover:bg-surface-muted/45"
+                        }`}
+                      >
+                        {selected && (
+                          <span className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-primary" />
+                        )}
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <div
+                            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border text-xs font-bold ${tint}`}
+                          >
+                            {entry.cipher.cipherType === 3 ? (
+                              <CreditCard className="h-3.5 w-3.5" />
+                            ) : entry.cipher.cipherType === 4 ? (
+                              <User className="h-3.5 w-3.5" />
+                            ) : entry.cipher.cipherType === 2 ? (
+                              <FileText className="h-3.5 w-3.5" />
+                            ) : (
+                              entry.cipher.name.slice(0, 1).toUpperCase() || "?"
                             )}
-                            {badge &&
-                              (entry.reason === "recentUsed" || entry.reason === "remembered" ? (
-                                <button
-                                  type="button"
-                                  title="点击忘掉该条目的当前窗口推荐记录"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void runForgetRecommendation(entry.cipher.id);
-                                  }}
-                                  className="inline-flex shrink-0 items-center cursor-pointer group"
-                                >
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1">
+                              <span className="truncate text-[13px] font-medium text-fg">
+                                <HighlightText text={entry.cipher.name} query={query} />
+                              </span>
+                              {entry.cipher.favorite && (
+                                <Star className="h-3 w-3 shrink-0 fill-amber text-amber" />
+                              )}
+                              {badge &&
+                                (entry.reason === "recentUsed" || entry.reason === "remembered" ? (
+                                  <button
+                                    type="button"
+                                    title="点击忘掉该条目的当前窗口推荐记录"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void runForgetRecommendation(entry.cipher.id);
+                                    }}
+                                    className="group inline-flex shrink-0 items-center cursor-pointer"
+                                  >
+                                    <Badge
+                                      variant={badge.variant}
+                                      className="gap-0.5 px-1.5 py-0 text-[10px] group-hover:opacity-80"
+                                    >
+                                      {badge.text}
+                                      <X className="h-2.5 w-2.5 opacity-75 group-hover:opacity-100" />
+                                    </Badge>
+                                  </button>
+                                ) : (
                                   <Badge
                                     variant={badge.variant}
-                                    className="gap-0.5 px-1.5 py-0 text-[10px] group-hover:opacity-80"
+                                    className="shrink-0 px-1.5 py-0 text-[10px]"
                                   >
                                     {badge.text}
-                                    <X className="h-2.5 w-2.5 opacity-75 group-hover:opacity-100" />
                                   </Badge>
-                                </button>
-                              ) : (
-                                <Badge
-                                  variant={badge.variant}
-                                  className="shrink-0 px-1.5 py-0 text-[10px]"
-                                >
-                                  {badge.text}
-                                </Badge>
-                              ))}
-                          </div>
-                          <div className="truncate text-[11px] text-fg-muted">
-                            <HighlightText
-                              text={getQuickEntrySubtitle(entry.cipher)}
-                              query={query}
-                            />
-                            {entry.cipher.cipherType === 1 && showSubHost ? (
-                              <span className="text-fg-subtle">
-                                {" · "}
-                                <HighlightText text={entry.primaryHost!} query={query} />
-                              </span>
-                            ) : null}
+                                ))}
+                            </div>
+                            <div className="truncate text-[11px] text-fg-muted">
+                              <HighlightText
+                                text={getQuickEntrySubtitle(entry.cipher)}
+                                query={query}
+                              />
+                            </div>
                           </div>
                         </div>
-                      </div>
 
-                      <div className="flex shrink-0 items-center gap-1">
-                        {entry.cipher.hasTotp && !selected && (
-                          <span className="rounded bg-primary-soft px-1 py-0.5 text-[9px] font-medium text-primary">
-                            2FA
-                          </span>
-                        )}
-                        {selected && entry.cipher.cipherType === 1 && (
-                          <button
-                            type="button"
-                            disabled={busy || target?.isElevated}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void runFill("smart");
-                            }}
-                            title="立即自动填充 (Enter)"
-                            className="flex items-center gap-0.5 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary hover:bg-primary/25 cursor-pointer disabled:opacity-40"
-                          >
-                            <CornerDownLeft className="h-2.5 w-2.5" />
-                            填充
-                          </button>
-                        )}
+                        <div className="flex shrink-0 items-center gap-1">
+                          {entry.cipher.hasTotp && !selected && (
+                            <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                              2FA
+                            </span>
+                          )}
+                          {selected && !isSmall && entry.cipher.cipherType === 1 && (
+                            <button
+                              type="button"
+                              disabled={busy || target?.isElevated}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void runFill(defaultFillMode);
+                              }}
+                              title="立即自动填充 (Enter)"
+                              className="flex items-center gap-0.5 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary hover:bg-primary/25 cursor-pointer disabled:opacity-40"
+                            >
+                              <CornerDownLeft className="h-2.5 w-2.5" />
+                              填充
+                            </button>
+                          )}
+                          {isSmall && (
+                            <button
+                              type="button"
+                              aria-label="查看详细信息"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingCipher(null);
+                                setSelectedIndex(idx);
+                                setNarrowDetailOpen(true);
+                              }}
+                              className="rounded-lg p-1 text-fg-subtle hover:bg-surface-hover hover:text-fg cursor-pointer"
+                            >
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {/* 右侧实时详情 / 极小窗钻入详情 */}
+            {(!isSmall || narrowDetailOpen) && (
+              <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+                {isSmall && narrowDetailOpen && (
+                  <div className="flex shrink-0 items-center justify-between border-b border-border/70 px-3.5 py-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCipher(null);
+                        setNarrowDetailOpen(false);
+                      }}
+                      className="inline-flex items-center gap-1 text-primary hover:underline cursor-pointer"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      返回列表
+                    </button>
+                    <span className="text-fg-subtle">条目详情</span>
+                  </div>
+                )}
+                <div className="min-h-0 flex-1 overflow-hidden">
+                  {editingCipher ? (
+                    <CipherEditor
+                      key={editingCipher.id}
+                      mode="edit"
+                      initialCipher={editingCipher}
+                      folders={[]}
+                      onSaved={async (savedId, _snap, msg) => {
+                        setEditingCipher(null);
+                        try {
+                          const refreshed = await api.getQuickAccessContext();
+                          setCtx(refreshed);
+                          const nextIdx = refreshed.ranked.findIndex((r) => r.cipherId === savedId);
+                          if (nextIdx >= 0) setSelectedIndex(nextIdx);
+                          showTempNotice(msg);
+                        } catch (err) {
+                          setError(typeof err === "string" ? err : String(err));
+                        }
+                      }}
+                      onCancel={() => setEditingCipher(null)}
+                    />
+                  ) : activeCipher ? (
+                    <CipherDetail
+                      compactQuick
+                      cipher={activeCipher}
+                      accountEmail={ctx?.email}
+                      serverUrl={ctx?.serverUrl}
+                      onCopy={(text, label, isSecret) =>
+                        copyField(`detail-${label}`, text, isSecret, label)
+                      }
+                      onEdit={(cipher) => setEditingCipher(cipher)}
+                      onToggleFavorite={async (cipher) => {
+                        try {
+                          await api.toggleCipherFavorite(cipher.id, !cipher.favorite);
+                          const refreshed = await api.getQuickAccessContext();
+                          setCtx(refreshed);
+                          showTempNotice(!cipher.favorite ? "已设为收藏" : "已取消收藏");
+                        } catch (err) {
+                          setError(typeof err === "string" ? err : String(err));
+                        }
+                      }}
+                      onQuickUpdateUris={async (cipher, nextUris, successMsg, nextUriEntries) => {
+                        try {
+                          await api.updateCipher(cipher.id, {
+                            cipherType: cipher.cipherType,
+                            folderId: cipher.folderId ?? null,
+                            name: cipher.name,
+                            favorite: cipher.favorite,
+                            username: cipher.username ?? null,
+                            password: cipher.password ?? null,
+                            totpSecret: cipher.totpSecret ?? null,
+                            notes: cipher.notes ?? null,
+                            uris: nextUris,
+                            uriEntries: nextUriEntries ?? null,
+                            fields: cipher.fields,
+                            card: cipher.card ?? null,
+                            identity: cipher.identity ?? null,
+                          });
+                          const refreshed = await api.getQuickAccessContext();
+                          setCtx(refreshed);
+                          showTempNotice(successMsg);
+                        } catch (err) {
+                          setError(typeof err === "string" ? err : String(err));
+                        }
+                      }}
+                      onSoftDelete={async (cipher) => {
+                        try {
+                          await api.softDeleteCipher(cipher.id);
+                          const refreshed = await api.getQuickAccessContext();
+                          setCtx(refreshed);
+                          setSelectedIndex(0);
+                          setNarrowDetailOpen(false);
+                          showTempNotice("已移入回收站");
+                        } catch (err) {
+                          setError(typeof err === "string" ? err : String(err));
+                        }
+                      }}
+                    />
+                  ) : (
+                    <div className="flex h-full flex-col items-center justify-center gap-1.5 text-xs text-fg-subtle">
+                      <ShieldCheck className="h-6 w-6 opacity-35" />
+                      <span>选择左侧条目以实时预览</span>
                     </div>
-                  );
-                })
-              )}
-            </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
 
-            {/* 右侧实时详情预览 / 就地编辑（与主界面右侧详情面板一致） */}
-            <div className="min-w-0 flex-1 overflow-hidden bg-surface-muted/15">
-              {editingCipher ? (
-                <CipherEditor
-                  key={editingCipher.id}
-                  mode="edit"
-                  initialCipher={editingCipher}
-                  folders={[]}
-                  onSaved={async (savedId, _snap, msg) => {
-                    setEditingCipher(null);
-                    try {
-                      const refreshed = await api.getQuickAccessContext();
-                      setCtx(refreshed);
-                      const nextIdx = refreshed.ranked.findIndex((r) => r.cipherId === savedId);
-                      if (nextIdx >= 0) setSelectedIndex(nextIdx);
-                      showTempNotice(msg);
-                    } catch (err) {
-                      setError(typeof err === "string" ? err : String(err));
-                    }
-                  }}
-                  onCancel={() => setEditingCipher(null)}
-                />
-              ) : activeCipher ? (
-                <CipherDetail
-                  cipher={activeCipher}
-                  accountEmail={ctx?.email}
-                  serverUrl={ctx?.serverUrl}
-                  onCopy={(text, label, isSecret) =>
-                    copyField(`detail-${label}`, text, isSecret, label)
+          {/* 精简底栏：主拆分按钮 + 偏好齿轮气泡 + 极简快捷键提示 */}
+          <div className="relative flex min-h-11 shrink-0 items-center justify-between gap-2 border-t border-border/70 bg-surface-muted/30 px-3.5 py-2">
+            <div className="relative flex items-center gap-2">
+              <div className="inline-flex overflow-hidden rounded-xl shadow-sm">
+                <Button
+                  size="sm"
+                  variant={
+                    target?.isElevated || activeCipher?.cipherType !== 1 ? "secondary" : "default"
                   }
-                  onEdit={(cipher) => setEditingCipher(cipher)}
-                  onToggleFavorite={async (cipher) => {
-                    try {
-                      await api.toggleCipherFavorite(cipher.id, !cipher.favorite);
-                      const refreshed = await api.getQuickAccessContext();
-                      setCtx(refreshed);
-                      showTempNotice(!cipher.favorite ? "已设为收藏" : "已取消收藏");
-                    } catch (err) {
-                      setError(typeof err === "string" ? err : String(err));
-                    }
+                  disabled={
+                    !activeItem ||
+                    busy ||
+                    target?.isElevated ||
+                    (defaultFillMode !== "totp" && activeCipher?.cipherType !== 1) ||
+                    (defaultFillMode === "totp" && !activeCipher?.hasTotp)
+                  }
+                  onClick={() => void runFill(defaultFillMode)}
+                  className="h-7 rounded-none rounded-l-xl px-3 text-xs"
+                >
+                  <span>{FILL_MODE_LABELS[defaultFillMode]}</span>
+                  <kbd className="ml-1 rounded bg-black/20 px-1 py-0.2 font-mono text-[10px]">
+                    ↵
+                  </kbd>
+                </Button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrefsOpen(false);
+                    setFillMenuOpen((v) => !v);
                   }}
-                  onQuickUpdateUris={async (cipher, nextUris, successMsg, nextUriEntries) => {
-                    try {
-                      await api.updateCipher(cipher.id, {
-                        cipherType: cipher.cipherType,
-                        folderId: cipher.folderId ?? null,
-                        name: cipher.name,
-                        favorite: cipher.favorite,
-                        username: cipher.username ?? null,
-                        password: cipher.password ?? null,
-                        totpSecret: cipher.totpSecret ?? null,
-                        notes: cipher.notes ?? null,
-                        uris: nextUris,
-                        uriEntries: nextUriEntries ?? null,
-                        fields: cipher.fields,
-                        card: cipher.card ?? null,
-                        identity: cipher.identity ?? null,
-                      });
-                      const refreshed = await api.getQuickAccessContext();
-                      setCtx(refreshed);
-                      showTempNotice(successMsg);
-                    } catch (err) {
-                      setError(typeof err === "string" ? err : String(err));
-                    }
-                  }}
-                  onSoftDelete={async (cipher) => {
-                    try {
-                      await api.softDeleteCipher(cipher.id);
-                      const refreshed = await api.getQuickAccessContext();
-                      setCtx(refreshed);
-                      setSelectedIndex(0);
-                      showTempNotice("已移入回收站");
-                    } catch (err) {
-                      setError(typeof err === "string" ? err : String(err));
-                    }
-                  }}
-                />
-              ) : (
-                <div className="flex h-full flex-col items-center justify-center gap-1.5 text-xs text-fg-subtle">
-                  <ShieldCheck className="h-6 w-6 opacity-35" />
-                  <span>选择左侧条目以实时预览</span>
+                  aria-label="切换填充模式"
+                  className="flex h-7 items-center border-l border-white/15 bg-primary/90 px-1.5 text-primary-fg hover:bg-primary cursor-pointer"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {fillMenuOpen && (
+                <div className="absolute bottom-10 left-0 z-30 w-44 rounded-xl border border-border-strong bg-surface p-1 text-xs shadow-2xl">
+                  {(["smart", "submit", "password", "totp"] as FillMode[]).map((mode) => {
+                    if (mode === "totp" && !activeCipher?.hasTotp) return null;
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => {
+                          setDefaultFillMode(mode);
+                          setFillMenuOpen(false);
+                          void runFill(mode);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-surface-muted cursor-pointer ${
+                          defaultFillMode === mode ? "font-medium text-primary" : "text-fg"
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          {mode === "password" && <KeyRound className="h-3 w-3" />}
+                          {mode === "totp" && <Clock className="h-3 w-3" />}
+                          {mode === "smart" && <CornerDownLeft className="h-3 w-3" />}
+                          {FILL_MODE_LABELS[mode]}
+                        </span>
+                        {defaultFillMode === mode && <span>✓</span>}
+                      </button>
+                    );
+                  })}
+                  {target && !target.isBrowser && activeItem?.reason !== "remembered" && (
+                    <button
+                      type="button"
+                      disabled={!activeItem}
+                      onClick={() => {
+                        setFillMenuOpen(false);
+                        void runBindTarget();
+                      }}
+                      className="mt-0.5 flex w-full items-center gap-1.5 border-t border-border/70 px-2.5 py-1.5 text-left text-fg-muted hover:bg-surface-muted hover:text-fg cursor-pointer"
+                    >
+                      <Pin className="h-3 w-3" />
+                      记住当前软件推荐
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <button
+                type="button"
+                title="填充偏好设置"
+                onClick={() => {
+                  setFillMenuOpen(false);
+                  setPrefsOpen((v) => !v);
+                }}
+                className="flex h-7 w-7 items-center justify-center rounded-xl bg-surface-muted/70 text-fg-muted hover:bg-surface-muted hover:text-fg cursor-pointer"
+              >
+                <Settings className="h-3.5 w-3.5" />
+              </button>
+
+              {prefsOpen && (
+                <div className="absolute bottom-10 left-24 z-30 w-48 space-y-2 rounded-xl border border-border-strong bg-surface p-2.5 text-xs shadow-2xl">
+                  <label className="flex items-center justify-between cursor-pointer select-none">
+                    <span className="text-fg-muted">填充前清空原文本</span>
+                    <input
+                      type="checkbox"
+                      checked={ctx?.clearBeforeType ?? true}
+                      onChange={() => void toggleClearBeforeType()}
+                      className="h-3.5 w-3.5 accent-primary"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between cursor-pointer select-none">
+                    <span className="text-fg-muted">自动复制 2FA</span>
+                    <input
+                      type="checkbox"
+                      checked={copyTotpAfter}
+                      onChange={(e) => setCopyTotpAfter(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-primary"
+                    />
+                  </label>
                 </div>
               )}
             </div>
-          </div>
 
-          {/* 底部极简单行动作栏 */}
-          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface-muted/40 px-3">
-            {/* 左侧：核心填充动作 */}
-            <div className="flex min-w-0 items-center gap-1.5">
-              <Button
-                size="sm"
-                variant={
-                  target?.isElevated || activeCipher?.cipherType !== 1 ? "secondary" : "default"
-                }
-                disabled={
-                  !activeItem || busy || target?.isElevated || activeCipher?.cipherType !== 1
-                }
-                onClick={() => void runFill("smart")}
-                title="标准填充 (Enter)"
-                className="h-7 px-2.5 text-xs"
-              >
-                <span>标准填充</span>
-                <kbd className="ml-1 rounded bg-black/20 px-1 py-0.2 font-mono text-[10px] leading-tight">
-                  ↵
-                </kbd>
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={
-                  !activeItem || busy || target?.isElevated || activeCipher?.cipherType !== 1
-                }
-                onClick={() => void runFill("submit")}
-                title="填充并提交 (Ctrl+Enter)"
-                className="h-7 px-2.5 text-xs text-fg"
-              >
-                填充并提交
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={
-                  !activeItem || busy || target?.isElevated || activeCipher?.cipherType !== 1
-                }
-                onClick={() => void runFill("password")}
-                title="仅填充密码 (Ctrl+P)"
-                className="h-7 px-2 text-xs text-fg-muted hover:text-fg"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                仅密码
-              </Button>
-              {activeCipher?.hasTotp && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={!activeItem || busy || target?.isElevated}
-                  onClick={() => void runFill("totp")}
-                  title="仅填充动态验证码 (Ctrl+T)"
-                  className="h-7 px-2 text-xs text-fg-muted hover:text-fg"
-                >
-                  <Clock className="h-3.5 w-3.5" />
-                  2FA
-                </Button>
+            <div className="flex shrink-0 items-center gap-2.5 text-[11px] text-fg-subtle">
+              {!isSmall && (
+                <>
+                  <span>
+                    <kbd className="rounded bg-surface-muted/80 px-1 py-0.5 font-mono text-fg-muted">
+                      ↑↓
+                    </kbd>{" "}
+                    选择
+                  </span>
+                  <span>
+                    <kbd className="rounded bg-surface-muted/80 px-1 py-0.5 font-mono text-fg-muted">
+                      Ctrl+C
+                    </kbd>{" "}
+                    复制
+                  </span>
+                </>
               )}
-              {target && !target.isBrowser && activeItem?.reason !== "remembered" && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={!activeItem}
-                  onClick={() => void runBindTarget()}
-                  title="记住此应用优先推荐当前条目 (Ctrl+B)"
-                  className="h-7 px-2 text-xs text-fg-muted hover:text-fg"
-                >
-                  <Pin className="h-3.5 w-3.5" />
-                  记住
-                </Button>
-              )}
-            </div>
-
-            {/* 右侧：紧凑开关 + 快捷键提示 */}
-            <div className="flex shrink-0 items-center gap-2.5 text-[11px] text-fg-muted">
-              <label
-                title="填充前自动清空当前输入框内原有文本"
-                className="flex items-center gap-1 cursor-pointer select-none hover:text-fg"
-              >
-                <input
-                  type="checkbox"
-                  checked={ctx?.clearBeforeType ?? true}
-                  onChange={() => void toggleClearBeforeType()}
-                  className="h-3 w-3 accent-primary"
-                />
-                <span>清空</span>
-              </label>
-              <label
-                title="填充完成后若条目包含 2FA，自动将当前动态码复制到剪贴板"
-                className="flex items-center gap-1 cursor-pointer select-none hover:text-fg"
-              >
-                <input
-                  type="checkbox"
-                  checked={copyTotpAfter}
-                  onChange={(e) => setCopyTotpAfter(e.target.checked)}
-                  className="h-3 w-3 accent-primary"
-                />
-                <span>复制 2FA</span>
-              </label>
-              <span
-                title="Ctrl+C 复制账号 · Ctrl+Shift+C 复制密码 · Ctrl+Alt+C 复制 2FA · Esc 关闭"
-                className="hidden sm:inline-flex items-center gap-1 border-l border-border/80 pl-2.5 text-[10px] text-fg-subtle cursor-help"
-              >
-                <kbd className="rounded border border-border/80 bg-surface px-1 py-0.5 font-mono">
+              <span>
+                <kbd className="rounded bg-surface-muted/80 px-1 py-0.5 font-mono text-fg-muted">
                   Esc
-                </kbd>
+                </kbd>{" "}
                 关闭
               </span>
             </div>

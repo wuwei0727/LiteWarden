@@ -47,6 +47,12 @@ impl VaultStore {
         Ok(store)
     }
 
+    /// 将 WAL 日志刷回主库文件并截断，便于迁移或备份时得到完整单文件
+    pub fn checkpoint_wal(&self) -> CoreResult<()> {
+        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
     fn init_schema(&self) -> CoreResult<()> {
         self.conn.execute_batch(
             "

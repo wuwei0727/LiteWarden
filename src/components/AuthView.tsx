@@ -67,6 +67,7 @@ export function AuthView({
     pinEnabled ? "pin" : "master",
   );
   const [pinAvailable, setPinAvailable] = useState(pinEnabled);
+  const [remainingPinAttempts, setRemainingPinAttempts] = useState(pinRemainingAttempts);
   const [pinCode, setPinCode] = useState("");
   const [showPin, setShowPin] = useState(false);
 
@@ -74,6 +75,10 @@ export function AuthView({
     setPinAvailable(pinEnabled);
     setUnlockMethod(pinEnabled ? "pin" : "master");
   }, [pinEnabled]);
+
+  useEffect(() => {
+    setRemainingPinAttempts(pinRemainingAttempts);
+  }, [pinRemainingAttempts]);
 
   // 邮箱 + 主密码模式字段
   const [email, setEmail] = useState(savedEmail || "");
@@ -161,8 +166,16 @@ export function AuthView({
       if (unlockMethod === "pin") {
         setPinCode("");
         if (msg.includes("已自动销毁") || msg.includes("已自动清除") || msg.includes("未启用快速 PIN")) {
+          setRemainingPinAttempts(0);
           setPinAvailable(false);
           setUnlockMethod("master");
+        } else {
+          const match = msg.match(/还可尝试\s*(\d+)\s*次/);
+          if (match) {
+            setRemainingPinAttempts(Number(match[1]));
+          } else {
+            setRemainingPinAttempts((prev) => Math.max(0, prev - 1));
+          }
         }
       }
     } finally {
@@ -277,9 +290,9 @@ export function AuthView({
                   <label htmlFor="unlock-pin" className="font-medium text-fg-muted">
                     快速 PIN
                   </label>
-                  {pinRemainingAttempts > 0 && (
+                  {remainingPinAttempts > 0 && (
                     <span className="text-[11px] text-fg-subtle">
-                      可用尝试次数：{pinRemainingAttempts}
+                      可用尝试次数：{remainingPinAttempts}
                     </span>
                   )}
                 </div>
