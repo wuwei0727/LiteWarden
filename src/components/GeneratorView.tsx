@@ -43,7 +43,7 @@ interface GeneratorViewProps {
 
 const PREFS_STORAGE_KEY = "litewarden.generator.prefs.v1";
 
-interface SavedGeneratorPrefs {
+export interface SavedGeneratorPrefs {
   mode: GeneratorMode;
   password: PasswordOptions;
   passphrase: PassphraseOptions;
@@ -73,7 +73,7 @@ const DEFAULT_PREFS: SavedGeneratorPrefs = {
   },
 };
 
-function loadSavedPrefs(): SavedGeneratorPrefs {
+export function loadSavedPrefs(): SavedGeneratorPrefs {
   try {
     const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
     if (!raw) return DEFAULT_PREFS;
@@ -89,7 +89,15 @@ function loadSavedPrefs(): SavedGeneratorPrefs {
   }
 }
 
-function renderHighlightedValue(value: string, mode: GeneratorMode) {
+export function saveGeneratorPrefs(payload: SavedGeneratorPrefs) {
+  try {
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // 忽略本地存储异常
+  }
+}
+
+export function renderHighlightedValue(value: string, mode: GeneratorMode) {
   if (!value) return null;
   if (mode === "duckduckgo") {
     const at = value.indexOf("@");
@@ -213,17 +221,12 @@ export function GeneratorView({
 
   // 持久化配置
   useEffect(() => {
-    try {
-      const payload: SavedGeneratorPrefs = {
-        mode,
-        password: passwordOpts,
-        passphrase: passphraseOpts,
-        pin: pinOpts,
-      };
-      window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // 忽略本地存储异常
-    }
+    saveGeneratorPrefs({
+      mode,
+      password: passwordOpts,
+      passphrase: passphraseOpts,
+      pin: pinOpts,
+    });
   }, [mode, passwordOpts, passphraseOpts, pinOpts]);
 
   // 加载 DuckDuckGo 配置

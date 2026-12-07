@@ -35,7 +35,7 @@ use litewarden_core::models::{CipherWriteInput, VaultCipher};
 use litewarden_core::passkey::PasskeySelfTestResult;
 use litewarden_core::password_gen::{
     PassphraseOptions, PasswordOptions, PinOptions, duckduckgo_generate_alias,
-    generate_passphrase, generate_password, generate_pin,
+    generate_passphrase, generate_password, generate_pin, normalize_ddg_token,
 };
 use litewarden_core::pin::PinPolicy;
 use litewarden_core::totp::{TotpCode, generate_totp_now};
@@ -1432,10 +1432,13 @@ fn duckduckgo_save_token(
     username: Option<String>,
     token: String,
 ) -> Result<DdgConfigDto, String> {
-    let clean_token = token.trim().strip_prefix("Bearer ").unwrap_or(token.trim()).trim();
-    if clean_token.is_empty() {
-        return Err("Token 不能为空".into());
-    }
+    let clean_token = normalize_ddg_token(&token).map_err(|e| {
+        if e.contains("请先配置") {
+            "Token 不能为空".to_string()
+        } else {
+            e
+        }
+    })?;
     let clean_user = username
         .unwrap_or_default()
         .trim()
@@ -1444,7 +1447,7 @@ fn duckduckgo_save_token(
         .to_string();
     let store = state.open_store()?;
     store
-        .set_setting("ddg_email_token", clean_token)
+        .set_setting("ddg_email_token", &clean_token)
         .map_err(|e| format!("保存 DuckDuckGo Token 失败: {e}"))?;
     if !clean_user.is_empty() {
         store

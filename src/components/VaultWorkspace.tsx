@@ -647,7 +647,7 @@ export function VaultWorkspace({
         <div className="border-t border-border/80 p-1.5 space-y-1 text-xs">
           <button
             type="button"
-            title="密码生成器"
+            title="生成器"
             onClick={() => setSection("generator")}
             className={`flex w-full items-center rounded-lg py-1.5 font-medium transition-colors cursor-pointer ${
               sidebarCollapsed ? "justify-center px-0" : "gap-2 px-2"
@@ -658,7 +658,7 @@ export function VaultWorkspace({
             }`}
           >
             <Wand2 className="h-4 w-4 shrink-0" />
-            {!sidebarCollapsed && <span className="truncate">密码生成器</span>}
+            {!sidebarCollapsed && <span className="truncate">生成器</span>}
           </button>
           <button
             type="button"

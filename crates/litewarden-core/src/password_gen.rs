@@ -259,20 +259,53 @@ fn ddg_http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("初始化网络客户端失败: {e}"))
 }
 
-/// 调用 DuckDuckGo Email Protection API 生成一条随机私有 @duck.com 转发别名
-pub async fn duckduckgo_generate_alias(token: &str) -> Result<String, String> {
-    let clean_token = token.trim().strip_prefix("Bearer ").unwrap_or(token.trim()).trim();
-    if clean_token.is_empty() {
+/// 清洗并校验 DuckDuckGo Bearer Token（剥离大小写前缀、首尾空白，拦截换行或非法字符）
+pub fn normalize_ddg_token(raw: &str) -> Result<String, String> {
+    let mut s = raw.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("bearer ") {
+            s = s[7..].trim();
+        } else if lower.starts_with("bearer:") {
+            s = s[7..].trim();
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() {
         return Err("请先配置 DuckDuckGo API Token 或完成邮箱验证登录".into());
     }
+    if !s.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("DuckDuckGo Token 包含空格、换行或非法字符，请重新复制纯 Token".into());
+    }
+    Ok(s.to_string())
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error;
+    let mut parts = vec![err.to_string()];
+    let mut source = err.source();
+    while let Some(s) = source {
+        let text = s.to_string();
+        if !parts.iter().any(|p| p == &text) {
+            parts.push(text);
+        }
+        source = s.source();
+    }
+    parts.join(" -> ")
+}
+
+/// 调用 DuckDuckGo Email Protection API 生成一条随机私有 @duck.com 转发别名
+pub async fn duckduckgo_generate_alias(token: &str) -> Result<String, String> {
+    let clean_token = normalize_ddg_token(token)?;
 
     let client = ddg_http_client()?;
     let resp = client
         .post("https://quack.duckduckgo.com/api/email/addresses")
-        .bearer_auth(clean_token)
+        .bearer_auth(&clean_token)
         .send()
         .await
-        .map_err(|e| format!("生成 DuckDuckGo 转发邮箱失败（请检查网络/代理）: {e}"))?;
+        .map_err(|e| format!("生成 DuckDuckGo 转发邮箱失败（请检查网络/代理）: {}", format_reqwest_error(&e)))?;
 
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -345,5 +378,14 @@ mod tests {
         });
         assert_eq!(pin.len(), 6);
         assert!(pin.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn normalizes_ddg_token_and_rejects_invalid_chars() {
+        assert_eq!(normalize_ddg_token("  bearer abc123  ").unwrap(), "abc123");
+        assert_eq!(normalize_ddg_token("Bearer: xyz_99").unwrap(), "xyz_99");
+        assert!(normalize_ddg_token("   ").is_err());
+        assert!(normalize_ddg_token("abc\ndef").is_err());
+        assert!(normalize_ddg_token("abc def").is_err());
     }
 }

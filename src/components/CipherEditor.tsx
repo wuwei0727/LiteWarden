@@ -13,10 +13,12 @@ import {
   ImagePlus,
   KeyRound,
   Loader2,
+  Mail,
   Monitor,
   Plus,
   Save,
   ScanLine,
+  SlidersHorizontal,
   Star,
   Trash2,
   User,
@@ -27,6 +29,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { DesktopRuleModal } from "@/components/DesktopRuleModal";
+import { loadSavedPrefs } from "@/components/GeneratorView";
+import { InlineGeneratorModal } from "@/components/InlineGeneratorModal";
 import {
   api,
   hasExplicitPort,
@@ -130,6 +134,9 @@ export function CipherEditor({
     isEdit ? initialCipher.password ?? "" : initialPassword ?? "",
   );
   const [showPassword, setShowPassword] = useState(false);
+  const [generatorTarget, setGeneratorTarget] = useState<"username" | "password" | null>(null);
+  const [usernameGenBusy, setUsernameGenBusy] = useState(false);
+  const [usernameGenError, setUsernameGenError] = useState<string | null>(null);
   const [totpSecret, setTotpSecret] = useState(isEdit ? initialCipher.totpSecret ?? "" : "");
   const [qrBusy, setQrBusy] = useState(false);
   const [qrStatus, setQrStatus] = useState<string | null>(null);
@@ -293,18 +300,30 @@ export function CipherEditor({
 
   const handleGenerateStrongPassword = async () => {
     try {
-      const pwd = await api.generatePassword({
-        length: 20,
-        uppercase: true,
-        lowercase: true,
-        digits: true,
-        symbols: true,
-        avoidAmbiguous: true,
-      });
+      const prefs = loadSavedPrefs();
+      const pwd = await api.generatePassword(prefs.password);
       setPassword(pwd);
       setShowPassword(true);
     } catch {
       // 忽略异常
+    }
+  };
+
+  const handleQuickDdgEmail = async () => {
+    setUsernameGenError(null);
+    setUsernameGenBusy(true);
+    try {
+      const cfg = await api.duckduckgoGetConfig();
+      if (!cfg.configured) {
+        setGeneratorTarget("username");
+        return;
+      }
+      const alias = await api.duckduckgoGenerateAlias();
+      setUsername(alias);
+    } catch (err) {
+      setUsernameGenError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUsernameGenBusy(false);
     }
   };
 
@@ -984,7 +1003,32 @@ export function CipherEditor({
           <>
             <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
               <div className="space-y-1">
-                <label className="block font-medium text-fg-muted">用户名 / 邮箱 / 手机号</label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block font-medium text-fg-muted">用户名 / 邮箱 / 手机号</label>
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      disabled={usernameGenBusy}
+                      onClick={() => void handleQuickDdgEmail()}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline cursor-pointer disabled:opacity-60"
+                    >
+                      {usernameGenBusy ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Mail className="h-3 w-3" />
+                      )}
+                      生成 DDG 邮箱
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGeneratorTarget("username")}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-primary hover:underline cursor-pointer"
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      打开生成器
+                    </button>
+                  </div>
+                </div>
                 <Input
                   autoComplete="off"
                   placeholder="输入登录账号"
@@ -992,19 +1036,32 @@ export function CipherEditor({
                   onChange={(e) => setUsername(e.target.value)}
                   className="font-mono"
                 />
+                {usernameGenError && (
+                  <p className="text-[11px] text-red-500">{usernameGenError}</p>
+                )}
               </div>
 
               <div className="space-y-1">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="font-medium text-fg-muted">密码</label>
-                  <button
-                    type="button"
-                    onClick={() => void handleGenerateStrongPassword()}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline cursor-pointer"
-                  >
-                    <Wand2 className="h-3 w-3" />
-                    随机生成 20 位强密码
-                  </button>
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerateStrongPassword()}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline cursor-pointer"
+                    >
+                      <Wand2 className="h-3 w-3" />
+                      一键生成密码
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGeneratorTarget("password")}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-primary hover:underline cursor-pointer"
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      打开生成器
+                    </button>
+                  </div>
                 </div>
                 <div className="relative">
                   <Input
@@ -1443,6 +1500,20 @@ export function CipherEditor({
           />
         </section>
       </div>
+
+      <InlineGeneratorModal
+        open={generatorTarget !== null}
+        targetField={generatorTarget ?? "password"}
+        onClose={() => setGeneratorTarget(null)}
+        onApplyUsername={(val) => {
+          setUsername(val);
+          setUsernameGenError(null);
+        }}
+        onApplyPassword={(val) => {
+          setPassword(val);
+          setShowPassword(true);
+        }}
+      />
     </form>
   );
 }

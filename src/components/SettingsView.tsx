@@ -54,6 +54,9 @@ interface SettingsViewProps {
 }
 
 export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) {
+  const [activeTab, setActiveTab] = useState<
+    "general" | "security" | "autofill" | "passkey" | "storage" | "about"
+  >("general");
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
   const [systemScheme, setSystemScheme] = useState<"light" | "dark">(() =>
     getSystemResolvedScheme(),
@@ -436,15 +439,56 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
     applyThemePreference(next);
   };
 
-  return (
-    <div className="lw-scroll h-full overflow-y-auto p-4 sm:p-6">
-      <div className="mx-auto max-w-xl space-y-5">
-        <div>
-          <h2 className="text-base font-semibold text-fg">设置与安全状态</h2>
-          <p className="text-xs text-fg-muted">统一外观配置与当前账号连接信息</p>
-        </div>
+  const settingsNav = [
+    { id: "general" as const, label: "常规与账号", desc: "主题外观与当前密码库连接", icon: Monitor },
+    { id: "security" as const, label: "安全与解锁", desc: "PIN、Windows Hello 与锁定策略", icon: Shield },
+    { id: "autofill" as const, label: "自动填充", desc: "全局热键、输入节奏与窗口规则", icon: Keyboard },
+    { id: "passkey" as const, label: "通行密钥", desc: "Win11 系统 Passkey 提供程序", icon: Fingerprint },
+    { id: "storage" as const, label: "存储与备份", desc: "数据目录迁移与加密备份导出", icon: HardDrive },
+    { id: "about" as const, label: "关于与卸载", desc: "安全架构、版本与一键卸载", icon: Trash2 },
+  ] as const;
 
-        {/* 外观设置：三态主题控制 */}
+  const currentNav = settingsNav.find((n) => n.id === activeTab) ?? settingsNav[0];
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden md:flex-row">
+      {/* 左侧二级分类导航（窄屏转为顶部紧凑横向栏） */}
+      <aside className="shrink-0 border-b border-border/70 bg-surface/40 p-3 md:w-48 md:border-b-0 md:border-r md:p-4">
+        <div className="mb-2 hidden px-2 text-xs font-semibold text-fg-muted md:block">设置</div>
+        <nav className="flex gap-1 overflow-x-auto md:flex-col md:overflow-visible">
+          {settingsNav.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                  active
+                    ? "bg-primary-soft text-primary"
+                    : "text-fg-muted hover:bg-surface-muted hover:text-fg"
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span className="truncate">{tab.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </aside>
+
+      {/* 右侧聚焦内容区 */}
+      <div className="lw-scroll flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
+        <div className="mx-auto max-w-2xl space-y-5">
+          <div className="border-b border-border/60 pb-3">
+            <h2 className="text-base font-semibold text-fg">{currentNav.label}</h2>
+            <p className="mt-0.5 text-xs text-fg-muted">{currentNav.desc}</p>
+          </div>
+
+          {activeTab === "general" && (
+            <div className="space-y-4">
+              {/* 外观设置：三态主题控制 */}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3">
           <div className="text-xs font-medium text-fg">外观配色</div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -548,8 +592,12 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             </Button>
           </div>
         </section>
+          </div>
+        )}
 
-        {/* 安全与解锁（精简合一：快捷 PIN + 自动锁定策略 + 剪贴板自动清空） */}
+        {activeTab === "security" && (
+          <div className="space-y-4">
+            {/* 安全与解锁（精简合一：快捷 PIN + 自动锁定策略 + 剪贴板自动清空） */}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3.5 text-xs">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-fg">安全与解锁</h3>
@@ -1005,8 +1053,12 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             </div>
           </div>
         </section>
+          </div>
+        )}
 
-        {/* Windows 全局自动填充（Auto-Type）与拖拽识窗 */}
+        {activeTab === "autofill" && (
+          <div className="space-y-4">
+            {/* Windows 全局自动填充（Auto-Type）与拖拽识窗 */}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-medium text-fg">
@@ -1304,8 +1356,17 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             </div>
           )}
         </section>
+          </div>
+        )}
 
-        {/* 通行密钥（Passkey / FIDO2）与 Win11 系统插件状态 */}
+        {activeTab === "passkey" && (
+          <div className="space-y-4">
+            {/* 通行密钥（Passkey / FIDO2）与 Win11 系统插件状态 */}
+            {!passkeyStatus && (
+              <section className="rounded-xl border border-border bg-surface p-4 text-xs text-fg-muted">
+                正在读取 Windows 通行密钥（Passkey）插件状态，或当前系统环境暂不支持。
+              </section>
+            )}
         {passkeyStatus && (
           <section className="rounded-xl border border-border bg-surface p-4 space-y-2.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1547,8 +1608,12 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             {passkeyErr && <div className="text-[11px] text-danger">{passkeyErr}</div>}
           </section>
         )}
+          </div>
+        )}
 
-        {/* 数据存储位置与迁移 */}
+        {activeTab === "storage" && (
+          <div className="space-y-4">
+            {/* 数据存储位置与迁移 */}
         <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
@@ -1872,6 +1937,25 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
           {exportMsg && <div className="text-[11px] text-success break-all">{exportMsg}</div>}
           {exportErr && <div className="text-[11px] text-danger">{exportErr}</div>}
         </section>
+          </div>
+        )}
+
+        {activeTab === "about" && (
+          <div className="space-y-4">
+            {/* 安全提示与版本 */}
+            <section className="rounded-xl border border-border bg-surface p-4 text-xs text-fg-muted space-y-1.5">
+              <div className="flex items-center gap-1.5 font-medium text-fg">
+                <Shield className="h-4 w-4 text-primary" />
+                安全架构说明
+              </div>
+              <p>• 本地 SQLite 仅保存服务端加密密文，锁定后自动通过 Zeroize 擦除内存对称密钥。</p>
+              <p>• Windows 安全复制自动排除系统剪贴板历史（Win+V）与云同步，30 秒后核对哈希自动清空。</p>
+              <p>• 自动填充遵循「抓取 → 确认 → 恢复焦点 → 复核目标 → 键入」闭环，防误填串窗。</p>
+              <div className="pt-1.5 text-[11px] text-fg-subtle flex items-center justify-between border-t border-border/60">
+                <span>当前版本</span>
+                <span className="font-mono text-fg-muted">LiteWarden v{appVersion}</span>
+              </div>
+            </section>
 
         {/* 卸载程序与清理证书 */}
         <section className="rounded-xl border border-danger/30 bg-surface p-4 text-xs space-y-2.5">
@@ -1937,21 +2021,9 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
 
           {uninstallErr && <div className="text-[11px] text-danger">{uninstallErr}</div>}
         </section>
-
-        {/* 安全提示 */}
-        <section className="rounded-xl border border-border bg-surface p-4 text-xs text-fg-muted space-y-1.5">
-          <div className="flex items-center gap-1.5 font-medium text-fg">
-            <Shield className="h-4 w-4 text-primary" />
-            安全架构说明
           </div>
-          <p>• 本地 SQLite 仅保存服务端加密密文，锁定后自动通过 Zeroize 擦除内存对称密钥。</p>
-          <p>• Windows 安全复制自动排除系统剪贴板历史（Win+V）与云同步，30 秒后核对哈希自动清空。</p>
-          <p>• 自动填充遵循「抓取 → 确认 → 恢复焦点 → 复核目标 → 键入」闭环，防误填串窗。</p>
-          <div className="pt-1.5 text-[11px] text-fg-subtle flex items-center justify-between border-t border-border/60">
-            <span>当前版本</span>
-            <span className="font-mono text-fg-muted">LiteWarden v{appVersion}</span>
-          </div>
-        </section>
+        )}
+        </div>
       </div>
     </div>
   );
