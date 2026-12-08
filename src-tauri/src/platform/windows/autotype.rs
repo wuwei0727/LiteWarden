@@ -8,11 +8,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW,
-    SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_END, VK_HOME, VK_LBUTTON, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VkKeyScanW,
+    SendInput, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_END, VK_HOME, VK_LBUTTON,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GUITHREADINFO, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HHOOK,
@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
 
-use super::window_probe::{restore_foreground_window, verify_foreground_matches};
+use super::window_probe::{restore_focus_control, restore_foreground_window, verify_foreground_matches};
 
 const LLMHF_INJECTED: u32 = 0x0000_0001;
 const IMC_GETOPENSTATUS: usize = 0x0005;
@@ -93,12 +93,38 @@ impl Drop for ImeEnglishGuard {
     }
 }
 
+/// 作用域守卫：硬件扫描码输入期间若 CapsLock 处于开启状态，则临时关闭并在退出时恢复
+struct CapsLockOffGuard {
+    was_on: bool,
+}
+
+impl CapsLockOffGuard {
+    fn enter(enable: bool) -> Self {
+        if !enable {
+            return Self { was_on: false };
+        }
+        let was_on = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
+        if was_on {
+            tap_vk(VK_CAPITAL, false, 12);
+            thread::sleep(Duration::from_millis(20));
+        }
+        Self { was_on }
+    }
+}
+
+impl Drop for CapsLockOffGuard {
+    fn drop(&mut self) {
+        if self.was_on {
+            tap_vk(VK_CAPITAL, false, 12);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AutoTypeTiming {
     pub char_delay_ms: u64,
     pub tab_delay_ms: u64,
-    /// true = ASCII 字符通过 VkKeyScanW + 硬件扫描码模拟物理按键（兼容 QQ/游戏/特殊密码框）；false = 纯 Unicode 注入
-    pub use_hardware_scancode: bool,
+    pub focus_hwnd: isize,
 }
 
 impl Default for AutoTypeTiming {
@@ -106,7 +132,7 @@ impl Default for AutoTypeTiming {
         Self {
             char_delay_ms: 11,
             tab_delay_ms: 90,
-            use_hardware_scancode: false,
+            focus_hwnd: 0,
         }
     }
 }
@@ -235,7 +261,7 @@ fn wait_trigger_keys_released(timeout: Duration) {
     }
 }
 
-fn send_vk(vk: VIRTUAL_KEY, key_up: bool, extended: bool) {
+fn send_vk(vk: VIRTUAL_KEY, key_up: bool, extended: bool) -> bool {
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if extended {
@@ -256,18 +282,17 @@ fn send_vk(vk: VIRTUAL_KEY, key_up: bool, extended: bool) {
             },
         },
     };
-    unsafe {
-        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
 }
 
-fn tap_vk(vk: VIRTUAL_KEY, extended: bool, hold_ms: u64) {
-    send_vk(vk, false, extended);
+fn tap_vk(vk: VIRTUAL_KEY, extended: bool, hold_ms: u64) -> bool {
+    let d = send_vk(vk, false, extended);
     thread::sleep(Duration::from_millis(hold_ms));
-    send_vk(vk, true, extended);
+    let u = send_vk(vk, true, extended);
+    d && u
 }
 
-fn send_unicode_unit(unit: u16) {
+fn send_unicode_unit(unit: u16) -> bool {
     let down = INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -293,9 +318,10 @@ fn send_unicode_unit(unit: u16) {
         },
     };
     unsafe {
-        SendInput(&[down], std::mem::size_of::<INPUT>() as i32);
+        let ok1 = SendInput(&[down], std::mem::size_of::<INPUT>() as i32) == 1;
         thread::sleep(Duration::from_millis(3));
-        SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+        let ok2 = SendInput(&[up], std::mem::size_of::<INPUT>() as i32) == 1;
+        ok1 && ok2
     }
 }
 
@@ -374,15 +400,20 @@ pub fn execute_autotype(
         return Err("未能将焦点安全切回目标窗口，已中止填充以防误填".into());
     }
 
-    // 给目标窗口（尤其是 Chrome/Edge iframe 与 Electron）足够时间恢复输入框焦点
+    // 给目标窗口（尤其是 Chrome/Edge iframe 与 Electron）足够时间恢复输入框焦点，并精确恢复子控件焦点
     thread::sleep(Duration::from_millis(180));
+    restore_focus_control(target.hwnd, timing.focus_hwnd);
 
     if !verify_foreground_matches(target) {
         return Err("目标前台窗口已切换，已中止填充".into());
     }
 
-    // 3. 临时关闭目标窗口中文输入法状态，并启动实时物理键鼠中断保护
+    // 3. 智能自动注入：浏览器走纯 Unicode，桌面软件/游戏走硬件扫描码（非 ASCII 自动回退 Unicode）
+    let use_scancode = !target.is_browser;
+
+    // 临时关闭目标窗口中文输入法状态，扫描码模式下额外临时关闭 CapsLock，并启动实时物理键鼠中断保护
     let _ime_guard = ImeEnglishGuard::enter(target.hwnd);
+    let _caps_guard = CapsLockOffGuard::enter(use_scancode);
     let _guard = InterruptGuard::start();
 
     for step in steps {
@@ -408,7 +439,7 @@ pub fn execute_autotype(
                 clear_current_input_safely();
             }
             AutoTypeStep::Text(text) => {
-                if timing.use_hardware_scancode {
+                if use_scancode {
                     for (idx, ch) in text.chars().enumerate() {
                         if ABORT_TYPING.load(Ordering::SeqCst) {
                             return Ok(AutoTypeResult {
@@ -426,11 +457,23 @@ pub fn execute_autotype(
                                 message: "前台窗口发生变化，已安全中止自动填充".into(),
                             });
                         }
-                        if !send_ascii_via_scancode(ch) {
+                        let ok = if !send_ascii_via_scancode(ch) {
                             let mut buf = [0u16; 2];
+                            let mut all_ok = true;
                             for unit in ch.encode_utf16(&mut buf) {
-                                send_unicode_unit(*unit);
+                                if !send_unicode_unit(*unit) {
+                                    all_ok = false;
+                                }
                             }
+                            all_ok
+                        } else {
+                            true
+                        };
+                        if !ok {
+                            return Err(
+                                "目标软件拦截了模拟按键输入，请改用「安全复制」后手动粘贴"
+                                    .into(),
+                            );
                         }
                         if timing.char_delay_ms > 0 {
                             thread::sleep(Duration::from_millis(timing.char_delay_ms));
@@ -454,7 +497,12 @@ pub fn execute_autotype(
                                 message: "前台窗口发生变化，已安全中止自动填充".into(),
                             });
                         }
-                        send_unicode_unit(unit);
+                        if !send_unicode_unit(unit) {
+                            return Err(
+                                "目标软件拦截了模拟按键输入，请改用「安全复制」后手动粘贴"
+                                    .into(),
+                            );
+                        }
                         if timing.char_delay_ms > 0 {
                             thread::sleep(Duration::from_millis(timing.char_delay_ms));
                         }

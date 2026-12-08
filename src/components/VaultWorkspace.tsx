@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Copy,
   CreditCard,
   FileText,
   Fingerprint,
@@ -25,9 +26,25 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { CipherDetail } from "@/components/CipherDetail";
-import { CipherEditor } from "@/components/CipherEditor";
-import { GeneratorView, type GeneratorHistoryItem } from "@/components/GeneratorView";
-import { SettingsView } from "@/components/SettingsView";
+import type { GeneratorHistoryItem } from "@/components/GeneratorView";
+
+const CipherEditor = lazy(() =>
+  import("@/components/CipherEditor").then((m) => ({ default: m.CipherEditor })),
+);
+const GeneratorView = lazy(() =>
+  import("@/components/GeneratorView").then((m) => ({ default: m.GeneratorView })),
+);
+const SettingsView = lazy(() =>
+  import("@/components/SettingsView").then((m) => ({ default: m.SettingsView })),
+);
+
+function SectionLoadingFallback() {
+  return (
+    <div className="flex h-full items-center justify-center text-xs text-fg-muted">
+      正在加载界面...
+    </div>
+  );
+}
 import {
   api,
   type QuickFillResultDto,
@@ -61,6 +78,23 @@ function formatIdentityName(id: VaultCipher["identity"]): string {
     return `${id.lastName}${id.firstName}`;
   }
   return joined;
+}
+
+const LIST_AVATAR_TINTS = [
+  "bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/25",
+  "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/25",
+  "bg-violet-500/15 text-violet-600 dark:text-violet-400 border-violet-500/25",
+  "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/25",
+  "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/25",
+  "bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/25",
+] as const;
+
+export function getAvatarTint(name: string): string {
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) {
+    hash = (hash * 31 + name.charCodeAt(i)) | 0;
+  }
+  return LIST_AVATAR_TINTS[Math.abs(hash) % LIST_AVATAR_TINTS.length];
 }
 
 function getCipherSubtitle(item: VaultCipher): string {
@@ -130,7 +164,41 @@ export function VaultWorkspace({
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
   const [renameFolderDraft, setRenameFolderDraft] = useState("");
   const [folderBusy, setFolderBusy] = useState(false);
+  const [listWidth, setListWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem("lw_list_pane_width"));
+      if (Number.isFinite(saved) && saved >= 230 && saved <= 420) return saved;
+    } catch {
+      // 忽略异常
+    }
+    return 288;
+  });
+  const listWidthRef = useRef(listWidth);
+  listWidthRef.current = listWidth;
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const startResizeList = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = listWidthRef.current;
+    document.body.style.cursor = "col-resize";
+    const onMove = (mv: MouseEvent) => {
+      const next = Math.max(230, Math.min(420, Math.round(startW + (mv.clientX - startX))));
+      setListWidth(next);
+    };
+    const onUp = () => {
+      document.body.style.cursor = "";
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      try {
+        window.localStorage.setItem("lw_list_pane_width", String(listWidthRef.current));
+      } catch {
+        // 忽略异常
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -730,23 +798,24 @@ export function VaultWorkspace({
           <>
             {/* 中间条目列表 */}
             <div
-              className={`flex w-full flex-col border-r border-border bg-bg md:w-72 md:shrink-0 ${
+              style={{ "--lw-list-w": `${listWidth}px` } as React.CSSProperties}
+              className={`flex w-full flex-col border-r border-border md:border-r-0 bg-bg md:w-[var(--lw-list-w)] md:shrink-0 ${
                 mobileDetailOpen ? "hidden md:flex" : "flex"
               }`}
             >
               <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-border bg-surface px-2.5">
-                <div className="relative flex-1">
+                <div className="relative flex-1 min-w-0">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" />
                   <Input
                     ref={searchInputRef}
                     type="search"
                     enterKeyHint="search"
-                    placeholder="搜索名称、账号、网址... (Ctrl+K)"
+                    placeholder="搜索条目..."
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    className="h-8 pl-8 pr-7 text-xs"
+                    className="h-8 pl-8 pr-14 text-xs"
                   />
-                  {query && (
+                  {query ? (
                     <button
                       type="button"
                       aria-label="清空搜索"
@@ -755,6 +824,10 @@ export function VaultWorkspace({
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
+                  ) : (
+                    <kbd className="pointer-events-none hidden sm:inline-flex items-center rounded border border-border bg-surface-muted px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle absolute right-2 top-1/2 -translate-y-1/2">
+                      Ctrl+K
+                    </kbd>
                   )}
                 </div>
                 <Button
@@ -789,27 +862,35 @@ export function VaultWorkspace({
                 ) : (
                   filteredCiphers.map((item) => {
                     const active = selectedCipher?.id === item.id;
+                    const tintClass = active
+                      ? "bg-primary text-primary-fg border-transparent"
+                      : getAvatarTint(item.name);
                     return (
-                      <button
+                      <div
                         key={item.id}
-                        type="button"
+                        role="button"
+                        tabIndex={0}
                         onClick={() => {
                           setSelectedId(item.id);
                           setEditorState(null);
                           setMobileDetailOpen(true);
                         }}
-                        className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setSelectedId(item.id);
+                            setEditorState(null);
+                            setMobileDetailOpen(true);
+                          }
+                        }}
+                        className={`group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer ${
                           active
                             ? "bg-primary-soft ring-1 ring-primary/30"
                             : "hover:bg-surface"
                         }`}
                       >
                         <div
-                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-xs font-semibold ${
-                            active
-                              ? "bg-primary text-primary-fg"
-                              : "bg-surface-muted text-fg-muted"
-                          }`}
+                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border text-xs font-semibold ${tintClass}`}
                         >
                           {item.cipherType === 3 ? (
                             <CreditCard className="h-4 w-4" />
@@ -836,7 +917,7 @@ export function VaultWorkspace({
                             </span>
                           </div>
                         </div>
-                        <div className="flex shrink-0 flex-col items-end gap-1">
+                        <div className="flex shrink-0 items-center gap-1 group-hover:hidden">
                           {item.passkeys.length > 0 && (
                             <Badge variant="success" className="px-1.5 py-0 text-[10px]">
                               PK
@@ -848,11 +929,49 @@ export function VaultWorkspace({
                             </Badge>
                           )}
                         </div>
-                      </button>
+                        {(item.username || item.password) && (
+                          <div
+                            className="hidden shrink-0 items-center gap-1 group-hover:flex"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {item.username && (
+                              <button
+                                type="button"
+                                title="快速复制账号"
+                                onClick={() => void handleCopy(item.username!, "用户名", false)}
+                                className="rounded-md border border-border bg-bg p-1 text-fg-muted hover:text-fg cursor-pointer"
+                              >
+                                <User className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            {item.password && (
+                              <button
+                                type="button"
+                                title="快速安全复制密码"
+                                onClick={() => void handleCopy(item.password!, "密码", true)}
+                                className="rounded-md border border-border bg-bg p-1 text-primary hover:bg-primary/15 cursor-pointer"
+                              >
+                                <Copy className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     );
                   })
                 )}
               </div>
+            </div>
+
+            {/* 可拖拽列表宽度分割线（仅桌面端显示） */}
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              title="左右拖拽调节列表宽度"
+              onMouseDown={startResizeList}
+              className="hidden md:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-r border-border bg-transparent hover:bg-primary/25 transition-colors"
+            >
+              <div className="h-8 w-0.5 rounded-full bg-border" />
             </div>
 
             {/* 右侧详情 / 编辑面板 */}
@@ -862,42 +981,44 @@ export function VaultWorkspace({
               }`}
             >
               {editorState ? (
-                <CipherEditor
-                  key={
-                    editorState.mode === "edit"
-                      ? editorState.cipher.id
-                      : `create-new-${filter.kind}-${editorState.initialPassword ?? ""}-${editorState.initialUsername ?? ""}`
-                  }
-                  mode={editorState.mode}
-                  initialCipher={editorState.mode === "edit" ? editorState.cipher : null}
-                  initialUsername={
-                    editorState.mode === "create" ? editorState.initialUsername : undefined
-                  }
-                  initialPassword={
-                    editorState.mode === "create" ? editorState.initialPassword : undefined
-                  }
-                  defaultCipherType={
-                    editorState.mode === "create" &&
-                    (editorState.initialPassword || editorState.initialUsername)
-                      ? 1
-                      : filter.kind === "cards"
-                        ? 3
-                        : filter.kind === "identities"
-                          ? 4
-                          : filter.kind === "notes"
-                            ? 2
-                            : 1
-                  }
-                  defaultFolderId={filter.kind === "folder" ? filter.folderId : null}
-                  folders={snapshot.folders}
-                  onSaved={(cipherId, nextSnap, msg) => {
-                    onSnapshotUpdated(nextSnap);
-                    setSelectedId(cipherId);
-                    setEditorState(null);
-                    showToast(msg);
-                  }}
-                  onCancel={() => setEditorState(null)}
-                />
+                <Suspense fallback={<SectionLoadingFallback />}>
+                  <CipherEditor
+                    key={
+                      editorState.mode === "edit"
+                        ? editorState.cipher.id
+                        : `create-new-${filter.kind}-${editorState.initialPassword ?? ""}-${editorState.initialUsername ?? ""}`
+                    }
+                    mode={editorState.mode}
+                    initialCipher={editorState.mode === "edit" ? editorState.cipher : null}
+                    initialUsername={
+                      editorState.mode === "create" ? editorState.initialUsername : undefined
+                    }
+                    initialPassword={
+                      editorState.mode === "create" ? editorState.initialPassword : undefined
+                    }
+                    defaultCipherType={
+                      editorState.mode === "create" &&
+                      (editorState.initialPassword || editorState.initialUsername)
+                        ? 1
+                        : filter.kind === "cards"
+                          ? 3
+                          : filter.kind === "identities"
+                            ? 4
+                            : filter.kind === "notes"
+                              ? 2
+                              : 1
+                    }
+                    defaultFolderId={filter.kind === "folder" ? filter.folderId : null}
+                    folders={snapshot.folders}
+                    onSaved={(cipherId, nextSnap, msg) => {
+                      onSnapshotUpdated(nextSnap);
+                      setSelectedId(cipherId);
+                      setEditorState(null);
+                      showToast(msg);
+                    }}
+                    onCancel={() => setEditorState(null)}
+                  />
+                </Suspense>
               ) : selectedCipher ? (
                 <CipherDetail
                   cipher={selectedCipher}
@@ -925,26 +1046,30 @@ export function VaultWorkspace({
           </>
         ) : section === "generator" ? (
           <main className="min-w-0 flex-1 bg-bg">
-            <GeneratorView
-              onCopy={handleCopy}
-              history={genHistory}
-              onAddHistory={(item) =>
-                setGenHistory((prev) => {
-                  const deduped = prev.filter((x) => x.value !== item.value);
-                  return [item, ...deduped].slice(0, 20);
-                })
-              }
-              onClearHistory={() => setGenHistory([])}
-              onCreateCipher={({ username, password }) => {
-                setSection("vault");
-                setEditorState({ mode: "create", initialUsername: username, initialPassword: password });
-                setMobileDetailOpen(true);
-              }}
-            />
+            <Suspense fallback={<SectionLoadingFallback />}>
+              <GeneratorView
+                onCopy={handleCopy}
+                history={genHistory}
+                onAddHistory={(item) =>
+                  setGenHistory((prev) => {
+                    const deduped = prev.filter((x) => x.value !== item.value);
+                    return [item, ...deduped].slice(0, 20);
+                  })
+                }
+                onClearHistory={() => setGenHistory([])}
+                onCreateCipher={({ username, password }) => {
+                  setSection("vault");
+                  setEditorState({ mode: "create", initialUsername: username, initialPassword: password });
+                  setMobileDetailOpen(true);
+                }}
+              />
+            </Suspense>
           </main>
         ) : (
           <main className="min-w-0 flex-1 bg-bg">
-            <SettingsView snapshot={snapshot} onLock={handleLock} onLogout={handleLogout} />
+            <Suspense fallback={<SectionLoadingFallback />}>
+              <SettingsView snapshot={snapshot} onLock={handleLock} onLogout={handleLogout} />
+            </Suspense>
           </main>
         )}
       </div>

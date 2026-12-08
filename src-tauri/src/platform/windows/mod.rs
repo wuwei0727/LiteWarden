@@ -4,6 +4,7 @@ pub mod autotype;
 pub mod browser_url;
 pub mod dpapi;
 pub mod hotkey;
+pub mod passkey_bridge;
 pub mod passkey_plugin;
 pub mod pe_meta;
 pub mod qr_scan;

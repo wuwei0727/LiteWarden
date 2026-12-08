@@ -377,7 +377,6 @@ export interface HotkeyStatusDto {
 export interface AutoTypeSettingsDto {
   hideOnBlur: boolean;
   clearBeforeType: boolean;
-  useHardwareScancode: boolean;
   tabDelayMs: number;
   charDelayMs: number;
   defaultSequence: string;
@@ -518,7 +517,6 @@ export const api = {
   setAutoTypeSettings: (opts: {
     hideOnBlur?: boolean;
     clearBeforeType?: boolean;
-    useHardwareScancode?: boolean;
     tabDelayMs?: number;
     charDelayMs?: number;
     defaultSequence?: string;

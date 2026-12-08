@@ -24,6 +24,9 @@ use crate::state::{
     AppState, PluginCredentialMeta, collect_plugin_passkey_metadata, create_passkey_for_plugin,
     is_vault_unlocked, sign_passkey_for_plugin,
 };
+use super::passkey_bridge::{
+    BridgeRequest, BridgeResponse, call_bridge, is_bridge_alive, start_bridge_server,
+};
 
 /// LiteWarden Windows 11 Passkey 插件 COM CLSID（须与 AppxManifest.xml 中 ComServer Class Id 一致）
 pub const CLSID_LITEWARDEN_PASSKEY_PLUGIN: GUID =
@@ -41,6 +44,8 @@ const HRESULT_NOT_READY: HRESULT = HRESULT(0x80070015u32 as i32);
 
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 static COM_SERVER_STARTED: AtomicBool = AtomicBool::new(false);
+static BRIDGE_SERVER_STARTED: AtomicBool = AtomicBool::new(false);
+static PROXY_MODE: AtomicBool = AtomicBool::new(false);
 static SKIP_UV_WHEN_UNLOCKED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_CANCEL_TX: OnceLock<Mutex<Option<GUID>>> = OnceLock::new();
 
@@ -1316,10 +1321,17 @@ unsafe extern "system" fn com_get_lock_status(
     if lock_status.is_null() {
         return E_POINTER;
     }
-    let unlocked = APP_HANDLE
-        .get()
-        .map(|app| tauri::async_runtime::block_on(is_vault_unlocked(app.state::<AppState>().inner())))
-        .unwrap_or(false);
+    let unlocked = if PROXY_MODE.load(Ordering::SeqCst) {
+        matches!(
+            call_bridge(&BridgeRequest::GetStatus),
+            Ok(BridgeResponse::Status { unlocked: true, .. })
+        )
+    } else {
+        APP_HANDLE
+            .get()
+            .map(|app| tauri::async_runtime::block_on(is_vault_unlocked(app.state::<AppState>().inner())))
+            .unwrap_or(false)
+    };
     unsafe {
         // PluginLocked = 0, PluginUnlocked = 1
         *lock_status = if unlocked { 1 } else { 0 };
@@ -1353,9 +1365,9 @@ unsafe extern "system" fn com_get_assertion(
         (*response).pbEncodedResponse = ptr::null_mut();
     }
 
-    let Some(app) = APP_HANDLE.get() else {
+    if !PROXY_MODE.load(Ordering::SeqCst) && APP_HANDLE.get().is_none() {
         return HRESULT_NOT_READY;
-    };
+    }
     let req = unsafe { &*request };
     if req.pbEncodedRequest.is_null() || req.cbEncodedRequest == 0 {
         return E_INVALIDARG;
@@ -1432,50 +1444,19 @@ unsafe extern "system" fn com_get_assertion(
         free_dec_fn(decoded);
 
         // 若密码库未解锁，先自动拉起主窗口等待用户解锁，再继续签名
-        let just_unlocked = match ensure_vault_unlocked_for_plugin(
-            app,
-            std::time::Duration::from_secs(90),
-        ) {
+        let (just_unlocked, skip_uv) = match resolve_unlock_and_skip_uv(std::time::Duration::from_secs(90)) {
             Ok(v) => v,
             Err(unlock_hr) => return unlock_hr,
         };
 
         // 先尝试从内存库签名（检验解锁状态与匹配凭据）
-        let state = app.state::<AppState>();
-        let assertion = match tauri::async_runtime::block_on(sign_passkey_for_plugin(
-            state.inner(),
-            &rp_id,
-            &client_data_hash,
-            &allowed_ids,
-        )) {
+        let assertion = match resolve_sign_passkey(&rp_id, &client_data_hash, &allowed_ids) {
             Ok(a) => a,
-            Err(err) => {
-                let allowed_hex: Vec<String> = allowed_ids
-                    .iter()
-                    .map(|id| id.iter().map(|b| format!("{b:02x}")).collect::<String>())
-                    .collect();
-                let local_hex: Vec<String> = tauri::async_runtime::block_on(
-                    collect_plugin_passkey_metadata(state.inner()),
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|m| m.rp_id.eq_ignore_ascii_case(&rp_id))
-                .map(|m| {
-                    m.credential_id_bytes
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                })
-                .collect();
-                log_plugin_event(&format!(
-                    "GetAssertion sign_passkey_for_plugin failed rp={rp_id}: {err} | allowed={allowed_hex:?} | local={local_hex:?}"
-                ));
-                return HRESULT_NOT_FOUND;
-            }
+            Err(hr) => return hr,
         };
 
         // 若用户刚刚通过主窗口输入密码/PIN 完成解锁，或开启了「已解锁跳过二次确认」，则不再重复弹出 Windows Hello PIN
-        if !just_unlocked && !get_skip_uv_when_unlocked() {
+        if !just_unlocked && !skip_uv {
             let hint = format!("使用 LiteWarden 通行密钥登录 {rp_id}");
             if let Err(uv_hr) =
                 perform_windows_hello_uv(req.hWnd, &req.transactionId, &assertion.user_name, &hint)
@@ -1596,9 +1577,9 @@ unsafe extern "system" fn com_make_credential(
         (*response).pbEncodedResponse = ptr::null_mut();
     }
 
-    let Some(app) = APP_HANDLE.get() else {
+    if !PROXY_MODE.load(Ordering::SeqCst) && APP_HANDLE.get().is_none() {
         return HRESULT_NOT_READY;
-    };
+    }
     let req = unsafe { &*request };
     if req.pbEncodedRequest.is_null() || req.cbEncodedRequest == 0 {
         return E_INVALIDARG;
@@ -1684,17 +1665,14 @@ unsafe extern "system" fn com_make_credential(
         };
         free_dec_fn(decoded);
 
-        let just_unlocked = match ensure_vault_unlocked_for_plugin(
-            app,
-            std::time::Duration::from_secs(90),
-        ) {
-            Ok(v) => v,
-            Err(unlock_hr) => return unlock_hr,
-        };
-        let state = app.state::<AppState>();
+        let (just_unlocked, skip_uv) =
+            match resolve_unlock_and_skip_uv(std::time::Duration::from_secs(90)) {
+                Ok(v) => v,
+                Err(unlock_hr) => return unlock_hr,
+            };
 
         // 若用户刚刚通过主窗口输入密码/PIN 完成解锁，或开启了「已解锁跳过二次确认」，则不再重复弹出 Windows Hello PIN
-        if !just_unlocked && !get_skip_uv_when_unlocked() {
+        if !just_unlocked && !skip_uv {
             let hint = format!("在 LiteWarden 中为 {rp_id} 创建通行密钥");
             if let Err(uv_hr) =
                 perform_windows_hello_uv(req.hWnd, &req.transactionId, &user_name, &hint)
@@ -1707,36 +1685,17 @@ unsafe extern "system" fn com_make_credential(
             }
         }
 
-        let (created_resp, cred_bytes) = match tauri::async_runtime::block_on(
-            create_passkey_for_plugin(
-                state.inner(),
-                rp_id.clone(),
-                rp_name,
-                &user_handle,
-                user_name,
-                user_display_name,
-                &client_data_hash,
-            ),
+        let (mut auth_data, mut att_obj, mut cred_id) = match resolve_create_passkey(
+            rp_id.clone(),
+            rp_name,
+            &user_handle,
+            user_name,
+            user_display_name,
+            &client_data_hash,
         ) {
             Ok(v) => v,
-            Err(err) => {
-                log_plugin_event(&format!("MakeCredential create_passkey_for_plugin failed rp={rp_id}: {err}"));
-                return HRESULT_CANCELLED;
-            }
+            Err(hr) => return hr,
         };
-
-        // 创建完成后立即同步到 Windows 11 系统通行密钥列表，确保随后 Authenticate 能立刻发现
-        if let Ok(creds) = tauri::async_runtime::block_on(collect_plugin_passkey_metadata(state.inner())) {
-            match sync_win11_passkey_credentials(&creds) {
-                Ok(n) => log_plugin_event(&format!("MakeCredential auto-synced {n} credentials to Windows")),
-                Err(e) => log_plugin_event(&format!("MakeCredential auto-sync warning: {e}")),
-            }
-        }
-        let _ = app.emit("vault-snapshot-updated", ());
-
-        let mut auth_data = created_resp.authenticator_data;
-        let mut att_obj = created_resp.attestation_object;
-        let mut cred_id = cred_bytes;
         let fmt_w = to_wide_null("none");
 
         let mut att: WEBAUTHN_CREDENTIAL_ATTESTATION = std::mem::zeroed();
@@ -1920,4 +1879,346 @@ pub fn start_passkey_com_server(app: tauri::AppHandle) {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
     });
+}
+
+struct ResolvedAssertionData {
+    authenticator_data: Vec<u8>,
+    signature_der: Vec<u8>,
+    credential_id_bytes: Vec<u8>,
+    user_handle_bytes: Vec<u8>,
+    user_name: String,
+    user_display_name: String,
+}
+
+fn resolve_unlock_and_skip_uv(timeout: std::time::Duration) -> Result<(bool, bool), HRESULT> {
+    if PROXY_MODE.load(Ordering::SeqCst) {
+        return match call_bridge(&BridgeRequest::EnsureUnlocked {
+            timeout_secs: timeout.as_secs(),
+        }) {
+            Ok(BridgeResponse::Unlocked {
+                ok: true,
+                just_unlocked,
+                skip_uv,
+                ..
+            }) => Ok((just_unlocked, skip_uv)),
+            Ok(BridgeResponse::Unlocked { hr, .. }) => Err(HRESULT(hr)),
+            Ok(_) | Err(_) => Err(HRESULT_CANCELLED),
+        };
+    }
+
+    let Some(app) = APP_HANDLE.get() else {
+        return Err(HRESULT_NOT_READY);
+    };
+    let just_unlocked = ensure_vault_unlocked_for_plugin(app, timeout)?;
+    Ok((just_unlocked, get_skip_uv_when_unlocked()))
+}
+
+fn resolve_sign_passkey(
+    rp_id: &str,
+    client_data_hash: &[u8],
+    allowed_ids: &[Vec<u8>],
+) -> Result<ResolvedAssertionData, HRESULT> {
+    if PROXY_MODE.load(Ordering::SeqCst) {
+        return match call_bridge(&BridgeRequest::GetAssertion {
+            rp_id: rp_id.to_string(),
+            client_data_hash: client_data_hash.to_vec(),
+            allowed_ids: allowed_ids.to_vec(),
+        }) {
+            Ok(BridgeResponse::GetAssertionResult {
+                ok: true,
+                credential_id,
+                authenticator_data,
+                signature_der,
+                user_handle,
+                user_name,
+                user_display_name,
+                ..
+            }) => Ok(ResolvedAssertionData {
+                authenticator_data,
+                signature_der,
+                credential_id_bytes: credential_id,
+                user_handle_bytes: user_handle,
+                user_name,
+                user_display_name,
+            }),
+            Ok(BridgeResponse::GetAssertionResult { hr, error, .. }) => {
+                if let Some(e) = error {
+                    log_plugin_event(&format!("Proxy GetAssertion failed rp={rp_id}: {e}"));
+                }
+                Err(HRESULT(hr))
+            }
+            Ok(_) => {
+                log_plugin_event(&format!("Proxy GetAssertion unexpected response rp={rp_id}"));
+                Err(HRESULT_NOT_FOUND)
+            }
+            Err(e) => {
+                log_plugin_event(&format!("Proxy GetAssertion bridge error rp={rp_id}: {e:?}"));
+                Err(HRESULT_NOT_FOUND)
+            }
+        };
+    }
+
+    let Some(app) = APP_HANDLE.get() else {
+        return Err(HRESULT_NOT_READY);
+    };
+    let state = app.state::<AppState>();
+    let assertion = match tauri::async_runtime::block_on(sign_passkey_for_plugin(
+        state.inner(),
+        rp_id,
+        client_data_hash,
+        allowed_ids,
+    )) {
+        Ok(a) => a,
+        Err(err) => {
+            log_plugin_event(&format!("GetAssertion sign_passkey_for_plugin failed rp={rp_id}: {err}"));
+            return Err(HRESULT_NOT_FOUND);
+        }
+    };
+    Ok(ResolvedAssertionData {
+        authenticator_data: assertion.authenticator_data,
+        signature_der: assertion.signature_der,
+        credential_id_bytes: assertion.credential_id_bytes,
+        user_handle_bytes: assertion.user_handle_bytes,
+        user_name: assertion.user_name,
+        user_display_name: assertion.user_display_name,
+    })
+}
+
+fn resolve_create_passkey(
+    rp_id: String,
+    rp_name: Option<String>,
+    user_handle: &[u8],
+    user_name: String,
+    user_display_name: Option<String>,
+    client_data_hash: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), HRESULT> {
+    if PROXY_MODE.load(Ordering::SeqCst) {
+        return match call_bridge(&BridgeRequest::MakeCredential {
+            rp_id: rp_id.clone(),
+            rp_name,
+            user_handle: user_handle.to_vec(),
+            user_name,
+            user_display_name,
+            client_data_hash: client_data_hash.to_vec(),
+        }) {
+            Ok(BridgeResponse::MakeCredentialResult {
+                ok: true,
+                authenticator_data,
+                attestation_object,
+                credential_id,
+                ..
+            }) => Ok((authenticator_data, attestation_object, credential_id)),
+            Ok(BridgeResponse::MakeCredentialResult { hr, error, .. }) => {
+                if let Some(e) = error {
+                    log_plugin_event(&format!("Proxy MakeCredential failed rp={rp_id}: {e}"));
+                }
+                Err(HRESULT(hr))
+            }
+            Ok(_) => {
+                log_plugin_event(&format!("Proxy MakeCredential unexpected response rp={rp_id}"));
+                Err(HRESULT_CANCELLED)
+            }
+            Err(e) => {
+                log_plugin_event(&format!("Proxy MakeCredential bridge error rp={rp_id}: {e:?}"));
+                Err(HRESULT_CANCELLED)
+            }
+        };
+    }
+
+    let Some(app) = APP_HANDLE.get() else {
+        return Err(HRESULT_NOT_READY);
+    };
+    let state = app.state::<AppState>();
+    let (created_resp, cred_bytes) = match tauri::async_runtime::block_on(
+        create_passkey_for_plugin(
+            state.inner(),
+            rp_id.clone(),
+            rp_name,
+            user_handle,
+            user_name,
+            user_display_name,
+            client_data_hash,
+        ),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            log_plugin_event(&format!("MakeCredential create_passkey_for_plugin failed rp={rp_id}: {err}"));
+            return Err(HRESULT_CANCELLED);
+        }
+    };
+
+    if let Ok(creds) = tauri::async_runtime::block_on(collect_plugin_passkey_metadata(state.inner())) {
+        match sync_win11_passkey_credentials(&creds) {
+            Ok(n) => log_plugin_event(&format!("MakeCredential auto-synced {n} credentials to Windows")),
+            Err(e) => log_plugin_event(&format!("MakeCredential auto-sync warning: {e}")),
+        }
+    }
+    let _ = app.emit("vault-snapshot-updated", ());
+    Ok((
+        created_resp.authenticator_data,
+        created_resp.attestation_object,
+        cred_bytes,
+    ))
+}
+
+/// 管理员主进程调用：启动仅限当前用户访问的安全命名管道服务，处理来自普通权限代理的 Passkey 请求
+pub fn start_passkey_bridge_server(app: tauri::AppHandle) {
+    let _ = APP_HANDLE.set(app.clone());
+    if !detect_msix_package_identity() {
+        return;
+    }
+    if BRIDGE_SERVER_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    start_bridge_server(move |req| match req {
+        BridgeRequest::Ping => BridgeResponse::Pong,
+        BridgeRequest::GetStatus => {
+            let state = app.state::<AppState>();
+            let unlocked = tauri::async_runtime::block_on(is_vault_unlocked(state.inner()));
+            BridgeResponse::Status {
+                unlocked,
+                skip_uv: get_skip_uv_when_unlocked(),
+            }
+        }
+        BridgeRequest::EnsureUnlocked { timeout_secs } => {
+            match ensure_vault_unlocked_for_plugin(&app, std::time::Duration::from_secs(timeout_secs)) {
+                Ok(just_unlocked) => BridgeResponse::Unlocked {
+                    ok: true,
+                    just_unlocked,
+                    skip_uv: get_skip_uv_when_unlocked(),
+                    hr: S_OK.0,
+                },
+                Err(hr) => BridgeResponse::Unlocked {
+                    ok: false,
+                    just_unlocked: false,
+                    skip_uv: false,
+                    hr: hr.0,
+                },
+            }
+        }
+        BridgeRequest::MakeCredential {
+            rp_id,
+            rp_name,
+            user_handle,
+            user_name,
+            user_display_name,
+            client_data_hash,
+        } => {
+            let state = app.state::<AppState>();
+            match tauri::async_runtime::block_on(create_passkey_for_plugin(
+                state.inner(),
+                rp_id,
+                rp_name,
+                &user_handle,
+                user_name,
+                user_display_name,
+                &client_data_hash,
+            )) {
+                Ok((created_resp, cred_bytes)) => {
+                    if let Ok(creds) =
+                        tauri::async_runtime::block_on(collect_plugin_passkey_metadata(state.inner()))
+                    {
+                        let _ = sync_win11_passkey_credentials(&creds);
+                    }
+                    let _ = app.emit("vault-snapshot-updated", ());
+                    BridgeResponse::MakeCredentialResult {
+                        ok: true,
+                        hr: S_OK.0,
+                        authenticator_data: created_resp.authenticator_data,
+                        attestation_object: created_resp.attestation_object,
+                        credential_id: cred_bytes,
+                        error: None,
+                    }
+                }
+                Err(err) => BridgeResponse::MakeCredentialResult {
+                    ok: false,
+                    hr: HRESULT_CANCELLED.0,
+                    authenticator_data: Vec::new(),
+                    attestation_object: Vec::new(),
+                    credential_id: Vec::new(),
+                    error: Some(err),
+                },
+            }
+        }
+        BridgeRequest::GetAssertion {
+            rp_id,
+            client_data_hash,
+            allowed_ids,
+        } => {
+            let state = app.state::<AppState>();
+            match tauri::async_runtime::block_on(sign_passkey_for_plugin(
+                state.inner(),
+                &rp_id,
+                &client_data_hash,
+                &allowed_ids,
+            )) {
+                Ok(a) => BridgeResponse::GetAssertionResult {
+                    ok: true,
+                    hr: S_OK.0,
+                    credential_id: a.credential_id_bytes,
+                    authenticator_data: a.authenticator_data,
+                    signature_der: a.signature_der,
+                    user_handle: a.user_handle_bytes,
+                    user_name: a.user_name,
+                    user_display_name: a.user_display_name,
+                    error: None,
+                },
+                Err(err) => BridgeResponse::GetAssertionResult {
+                    ok: false,
+                    hr: HRESULT_NOT_FOUND.0,
+                    credential_id: Vec::new(),
+                    authenticator_data: Vec::new(),
+                    signature_der: Vec::new(),
+                    user_handle: Vec::new(),
+                    user_name: String::new(),
+                    user_display_name: String::new(),
+                    error: Some(err),
+                },
+            }
+        }
+    });
+}
+
+/// 普通权限 `--passkey-plugin` 进程调用：若检测到管理员主进程管道在线，则运行纯 Rust 无 WebView2 轻量 COM 代理
+pub fn try_run_headless_passkey_proxy() -> bool {
+    if super::window_probe::is_current_process_elevated()
+        || !detect_msix_package_identity()
+        || !is_bridge_alive()
+    {
+        return false;
+    }
+
+    PROXY_MODE.store(true, Ordering::SeqCst);
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if hr_init != S_OK && hr_init != S_FALSE {
+            return true;
+        }
+        let raw_factory = PluginClassFactoryCom::new_raw();
+        let factory = IClassFactory::from_raw(raw_factory as *mut c_void);
+        let Ok(_cookie) = CoRegisterClassObject(
+            &CLSID_LITEWARDEN_PASSKEY_PLUGIN,
+            &factory,
+            CLSCTX_LOCAL_SERVER,
+            REGCLS_MULTIPLEUSE,
+        ) else {
+            return true;
+        };
+
+        // 后台看门狗：若管理员主进程退出或空闲超时且无活跃 COM 对象，自动退出释放
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                if !is_bridge_alive() {
+                    std::process::exit(0);
+                }
+            }
+        });
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+    }
+    true
 }

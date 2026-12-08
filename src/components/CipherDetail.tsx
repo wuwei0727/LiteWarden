@@ -31,6 +31,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { DesktopRuleModal } from "@/components/DesktopRuleModal";
+import { getAvatarTint } from "@/components/VaultWorkspace";
 import {
   api,
   getUriMatchLabel,
@@ -158,34 +159,6 @@ function formatFullIdentityAddress(identity: NonNullable<VaultCipher["identity"]
   return lines.length > 0 ? lines.join(" ") : null;
 }
 
-function formatShortHost(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  if (isMobileAppUri(trimmed)) {
-    const idx = trimmed.indexOf("://");
-    return idx >= 0 ? trimmed.slice(idx + 3) : trimmed;
-  }
-  try {
-    const u = new URL(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
-    return u.hostname ? u.hostname.replace(/^www\./, "") : trimmed;
-  } catch {
-    return trimmed;
-  }
-}
-
-function formatDesktopRuleTag(raw: string): string {
-  try {
-    const u = new URL(raw);
-    const seg = decodeURIComponent(u.pathname.replace(/^\/win\//, "").replace(/^\/+/, ""));
-    if (seg) return seg;
-    const qp = u.searchParams.get("exe") || u.searchParams.get("title") || u.searchParams.get("value");
-    if (qp) return qp;
-    return raw;
-  } catch {
-    return raw;
-  }
-}
-
 interface CipherDetailProps {
   cipher: VaultCipher;
   folderName?: string | null;
@@ -248,6 +221,7 @@ export function CipherDetail({
   const [pkTestResults, setPkTestResults] = useState<
     Record<string, { ok: boolean; text: string }>
   >({});
+  const [expandUris, setExpandUris] = useState(false);
 
   const isOrgReadOnly = Boolean(cipher.organizationId);
   const canQuickEditRules =
@@ -270,6 +244,7 @@ export function CipherDetail({
     setPkDeletingId(null);
     setPkConfirmDeleteId(null);
     setPkTestResults({});
+    setExpandUris(false);
   }, [cipher.id]);
 
   const handleDeletePasskey = async (credentialId: string) => {
@@ -502,416 +477,23 @@ export function CipherDetail({
     (u) => u.startsWith("litewarden://") || u.startsWith("wardtype://"),
   );
 
-  if (compactQuick) {
-    const primaryHost = webUris[0] ? formatShortHost(webUris[0].uri) : null;
-    const totpPct = totp && totp.period > 0 ? Math.min(100, Math.max(0, (totp.remainingSecs / totp.period) * 100)) : 0;
-    return (
-      <div className="lw-scroll h-full overflow-y-auto px-4 py-4 space-y-4">
-        {/* 去框化 Hero 头部 */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-primary/18 text-sm font-bold text-primary">
-              {cipher.cipherType === 3 ? (
-                <CreditCard className="h-4 w-4" />
-              ) : cipher.cipherType === 4 ? (
-                <User className="h-4 w-4" />
-              ) : cipher.cipherType === 2 ? (
-                <FileText className="h-4 w-4" />
-              ) : (
-                cipher.name.slice(0, 1).toUpperCase() || "?"
-              )}
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <h2 className="truncate text-[15px] font-semibold text-fg">{cipher.name}</h2>
-                {onToggleFavorite && (
-                  <button
-                    type="button"
-                    onClick={() => void onToggleFavorite(cipher)}
-                    title={cipher.favorite ? "取消收藏" : "设为收藏"}
-                    className="shrink-0 rounded p-0.5 text-fg-subtle hover:text-amber cursor-pointer"
-                  >
-                    <Star
-                      className={`h-3.5 w-3.5 ${
-                        cipher.favorite ? "fill-amber text-amber" : "text-fg-subtle"
-                      }`}
-                    />
-                  </button>
-                )}
-              </div>
-              {primaryHost && (
-                <div className="truncate text-xs text-fg-muted">{primaryHost}</div>
-              )}
-            </div>
-          </div>
-          {onEdit && !isOrgReadOnly && !cipher.deleted && (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              onClick={() => onEdit(cipher)}
-              className="h-7 shrink-0 rounded-xl bg-surface-muted/60 px-2.5 text-xs text-fg hover:bg-surface-muted"
-            >
-              <Pencil className="h-3 w-3" />
-              编辑
-            </Button>
-          )}
-        </div>
-
-        {/* 去框化凭据行（整块悬停微亮 + 点击即复制） */}
-        {cipher.cipherType === 1 && (
-          <div className="space-y-1">
-            {cipher.username && (
-              <div
-                role="button"
-                tabIndex={0}
-                onClick={() => void triggerCopy("qk-user", cipher.username!, "用户名", false)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    void triggerCopy("qk-user", cipher.username!, "用户名", false);
-                  }
-                }}
-                className="group flex items-center justify-between gap-3 rounded-xl px-3 py-2 transition-colors hover:bg-surface-muted/60 cursor-pointer"
-              >
-                <div className="min-w-0">
-                  <div className="text-[11px] text-fg-subtle">账号</div>
-                  <div className="truncate text-sm font-medium text-fg">{cipher.username}</div>
-                </div>
-                <span className="shrink-0 text-xs text-primary opacity-0 transition-opacity group-hover:opacity-100">
-                  {copiedKey === "qk-user" ? "已复制" : "点击复制"}
-                </span>
-              </div>
-            )}
-
-            {cipher.password && (
-              <div className="group flex items-center justify-between gap-3 rounded-xl px-3 py-2 transition-colors hover:bg-surface-muted/60">
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => void triggerCopy("qk-pwd", cipher.password!, "密码", true)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      void triggerCopy("qk-pwd", cipher.password!, "密码", true);
-                    }
-                  }}
-                  className="min-w-0 flex-1 cursor-pointer"
-                >
-                  <div className="text-[11px] text-fg-subtle">密码</div>
-                  <div className="truncate font-mono text-sm tracking-wider text-fg">
-                    {showPassword ? cipher.password : "••••••••••••"}
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((v) => !v)}
-                    className="rounded-lg bg-surface-muted/60 px-2 py-1 text-xs text-fg-muted hover:bg-surface-muted hover:text-fg cursor-pointer"
-                  >
-                    {showPassword ? "隐藏" : "显示"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void triggerCopy("qk-pwd", cipher.password!, "密码", true)}
-                    className="rounded-lg bg-surface-muted/60 px-2 py-1 text-xs text-fg hover:bg-surface-muted cursor-pointer"
-                  >
-                    {copiedKey === "qk-pwd" ? "已复制" : "复制"}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {totp && (
-              <div
-                role="button"
-                tabIndex={0}
-                onClick={() => void triggerCopy("qk-totp", totp.code, "验证码", true)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    void triggerCopy("qk-totp", totp.code, "验证码", true);
-                  }
-                }}
-                className="group flex items-center justify-between gap-3 rounded-xl bg-primary/10 px-3 py-2.5 transition-colors hover:bg-primary/15 cursor-pointer"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-[11px] text-primary/80">
-                    <span>动态验证码</span>
-                    <span className="font-mono">{totp.remainingSecs}s</span>
-                  </div>
-                  <div className="mt-0.5 flex items-center gap-3">
-                    <span className="font-mono text-lg font-bold tracking-widest text-primary">
-                      {totp.code.length === 6 ? `${totp.code.slice(0, 3)} ${totp.code.slice(3)}` : totp.code}
-                    </span>
-                    <div className="h-1 w-24 overflow-hidden rounded-full bg-surface-muted">
-                      <div
-                        className="h-full bg-primary transition-all duration-500"
-                        style={{ width: `${totpPct}%` }}
-                      />
-                    </div>
-                  </div>
-                </div>
-                <span className="shrink-0 text-xs text-primary opacity-80 group-hover:opacity-100">
-                  {copiedKey === "qk-totp" ? "已复制" : "点击复制"}
-                </span>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* 卡 / 身份 / 安全笔记在悬浮窗内的去框展示 */}
-        {cipher.cipherType === 3 && cipher.card && (
-          <div className="space-y-1 text-xs">
-            {cipher.card.number && (
-              <div
-                onClick={() => void triggerCopy("qk-card", cipher.card!.number!, "卡号", true)}
-                className="flex items-center justify-between rounded-xl px-3 py-2 hover:bg-surface-muted/60 cursor-pointer"
-              >
-                <div>
-                  <div className="text-[11px] text-fg-subtle">卡号</div>
-                  <div className="font-mono text-sm text-fg">{cipher.card.number}</div>
-                </div>
-                <span className="text-primary">{copiedKey === "qk-card" ? "已复制" : "复制"}</span>
-              </div>
-            )}
-            {cipher.card.code && (
-              <div
-                onClick={() => void triggerCopy("qk-cvv", cipher.card!.code!, "安全码", true)}
-                className="flex items-center justify-between rounded-xl px-3 py-2 hover:bg-surface-muted/60 cursor-pointer"
-              >
-                <div>
-                  <div className="text-[11px] text-fg-subtle">安全码</div>
-                  <div className="font-mono text-sm text-fg">{cipher.card.code}</div>
-                </div>
-                <span className="text-primary">{copiedKey === "qk-cvv" ? "已复制" : "复制"}</span>
-              </div>
-            )}
-          </div>
-        )}
-
-        {cipher.cipherType === 4 && cipher.identity && (
-          <div className="space-y-1 text-xs">
-            {[
-              ["姓名", [cipher.identity.lastName, cipher.identity.firstName].filter(Boolean).join("")],
-              ["邮箱", cipher.identity.email],
-              ["电话", cipher.identity.phone],
-            ]
-              .filter(([, val]) => Boolean(val))
-              .map(([lbl, val]) => (
-                <div
-                  key={lbl}
-                  onClick={() => void triggerCopy(`qk-id-${lbl}`, val!, lbl!, false)}
-                  className="flex items-center justify-between rounded-xl px-3 py-2 hover:bg-surface-muted/60 cursor-pointer"
-                >
-                  <div>
-                    <div className="text-[11px] text-fg-subtle">{lbl}</div>
-                    <div className="text-sm text-fg">{val}</div>
-                  </div>
-                  <span className="text-primary">复制</span>
-                </div>
-              ))}
-          </div>
-        )}
-
-        {/* 桌面填充规则与关联网址（极细分割线 + 紧凑胶囊） */}
-        {(cipher.cipherType === 1 || webUris.length > 0) && (
-          <div className="space-y-3 border-t border-border/70 pt-3">
-            {cipher.cipherType === 1 && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs text-fg-muted">桌面填充规则</span>
-                  {canQuickEditRules && (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={ruleSaving}
-                        onPointerDown={() => void startDetailDragProbe()}
-                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium select-none transition-colors disabled:opacity-50 ${
-                          draggingProbe
-                            ? "border-primary bg-primary text-primary-fg cursor-crosshair"
-                            : "border-primary/40 bg-primary-soft text-primary hover:bg-primary/15 cursor-grab"
-                        }`}
-                      >
-                        {ruleSaving ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <Crosshair className="h-3.5 w-3.5" />
-                        )}
-                        {draggingProbe ? "拖到目标窗口松手..." : "拖拽准星识窗"}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={ruleSaving}
-                        onClick={openAddRuleModal}
-                        className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2 py-1 text-[11px] font-medium text-fg-muted hover:bg-surface-muted hover:text-fg transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        手动添加
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {probedBrowserChoice && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary/10 px-2.5 py-1.5 text-[11px]">
-                    <span className="truncate text-fg">
-                      识别到浏览器：{formatShortHost(probedBrowserChoice.browserUrl || "")}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void saveAddedUri(
-                            probedBrowserChoice.browserUrl!,
-                            "已保存网址规则并同步到云端",
-                            hasExplicitPort(probedBrowserChoice.browserUrl!) ? 1 : null,
-                          )
-                        }
-                        className="rounded bg-primary px-2 py-0.5 text-primary-fg cursor-pointer"
-                      >
-                        保存网址
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setProbedBrowserChoice(null)}
-                        className="text-fg-muted hover:text-fg cursor-pointer"
-                      >
-                        取消
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {ruleError && <div className="text-[11px] text-danger">{ruleError}</div>}
-
-                <div className="flex flex-wrap gap-1.5">
-                  {rawDesktopRuleUris.length > 0 ? (
-                    rawDesktopRuleUris.map((ru) => {
-                      const isConfirming = confirmDeleteRuleUri === ru;
-                      return (
-                        <span
-                          key={ru}
-                          title={ru}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-surface-muted/60 px-2.5 py-1 font-mono text-xs text-fg"
-                        >
-                          <Monitor className="h-3 w-3 text-primary" />
-                          <span>{formatDesktopRuleTag(ru)}</span>
-                          {canQuickEditRules && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={ruleSaving}
-                                onClick={() => openEditRuleModal(ru)}
-                                className="rounded p-0.5 text-fg-subtle hover:bg-surface-hover hover:text-fg cursor-pointer disabled:opacity-40"
-                                title="编辑该桌面规则"
-                              >
-                                <Pencil className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={ruleSaving}
-                                onClick={() => handleRuleDeleteClick(ru)}
-                                className={`rounded p-0.5 transition-colors cursor-pointer disabled:opacity-40 ${
-                                  isConfirming
-                                    ? "bg-danger text-white shadow-xs"
-                                    : "text-fg-subtle hover:bg-surface-hover hover:text-danger"
-                                }`}
-                                title={isConfirming ? "再次点击确认删除" : "删除该桌面规则"}
-                              >
-                                {isConfirming ? (
-                                  <Check className="h-3 w-3" />
-                                ) : (
-                                  <X className="h-3 w-3" />
-                                )}
-                              </button>
-                            </>
-                          )}
-                        </span>
-                      );
-                    })
-                  ) : (
-                    <span className="text-xs text-fg-subtle">未绑定桌面软件规则</span>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {webUris.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-xs text-fg-muted">关联网址 ({webUris.length})</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {webUris.map((entry, idx) => {
-                    const host = formatShortHost(entry.uri);
-                    return (
-                      <button
-                        key={`${entry.uri}-${idx}`}
-                        type="button"
-                        title={`${entry.uri}（点击复制）`}
-                        onClick={() =>
-                          void triggerCopy(`qk-uri-${idx}`, entry.uri, "网址", false)
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-surface-muted/60 px-2.5 py-1 text-xs text-fg transition-colors hover:bg-surface-muted cursor-pointer"
-                      >
-                        <span className="h-1.5 w-1.5 rounded-full bg-fg-subtle" />
-                        <span className="max-w-[180px] truncate">{host}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {cipher.notes && (
-          <div className="border-t border-border/70 pt-3 text-xs text-fg-muted">
-            <div className="mb-1 text-fg-subtle">备注</div>
-            <div className="whitespace-pre-wrap leading-relaxed text-fg">{cipher.notes}</div>
-          </div>
-        )}
-
-        <DesktopRuleModal
-          open={ruleModalOpen}
-          saving={ruleSaving}
-          initialTarget={modalInitialTarget}
-          initialRuleUri={editingRuleUri}
-          onSaveRuleUri={async (ruleUri) => {
-            if (editingRuleUri) {
-              await replaceDesktopRuleUri(editingRuleUri, ruleUri);
-            } else {
-              await saveAddedUri(ruleUri, "已添加桌面规则并加密同步到云端", 5);
-            }
-          }}
-          onSaveWebUri={async (webUrl, useHostPortMatch) => {
-            await saveAddedUri(
-              webUrl,
-              useHostPortMatch
-                ? "已保存网页地址并自动启用「域（含端口）」精确匹配"
-                : "已保存网页地址并同步到云端",
-              useHostPortMatch ? 1 : null,
-            );
-          }}
-          onClose={() => {
-            setRuleModalOpen(false);
-            setModalInitialTarget(null);
-            setEditingRuleUri(null);
-          }}
-        />
-      </div>
-    );
-  }
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {/* 顶部标题栏（与左/中栏统一 h-13 齐平高度） */}
-      <div className="flex h-13 shrink-0 items-center gap-2.5 border-b border-border bg-surface px-4 sm:px-5">
+      {/* 顶部标题栏（与左/中栏齐平高度，compactQuick 模式略紧凑） */}
+      <div
+        className={`flex shrink-0 items-center gap-2.5 border-b border-border bg-surface ${
+          compactQuick ? "h-11 px-3.5" : "h-13 px-4 sm:px-5"
+        }`}
+      >
         {onBackMobile && (
           <Button variant="ghost" size="icon" onClick={onBackMobile} className="h-8 w-8 md:hidden">
             <ArrowLeft className="h-4 w-4" />
           </Button>
         )}
-        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary-soft text-xs font-semibold text-primary">
+        <div
+          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-xs font-semibold ${getAvatarTint(cipher.name)}`}
+        >
           {cipher.cipherType === 3 ? (
             <CreditCard className="h-4 w-4" />
           ) : cipher.cipherType === 4 ? (
@@ -1077,7 +659,11 @@ export function CipherDetail({
       </div>
 
       {/* 主体详情内容 */}
-      <div className="lw-scroll flex-1 space-y-3.5 overflow-y-auto p-4 sm:p-5">
+      <div
+        className={`lw-scroll flex-1 overflow-y-auto ${
+          compactQuick ? "space-y-3 p-3 sm:p-3.5" : "space-y-3.5 p-4 sm:p-5"
+        }`}
+      >
         {/* 卡片详情信息 */}
         {cipher.card &&
           (cipher.card.cardholderName ||
@@ -1381,9 +967,19 @@ export function CipherDetail({
             );
           })()}
 
-        {/* 账号与密码卡片 */}
-        {(cipher.username || cipher.password) && (
-          <section className="overflow-hidden rounded-xl border border-border bg-surface divide-y divide-border/70">
+        {/* 账号与密码 + 动态 TOTP 验证码（宽屏并排双栏） */}
+        {(cipher.username || cipher.password || totp) && (
+          <div
+            className={`grid grid-cols-1 gap-4 items-stretch ${
+              (cipher.username || cipher.password) && totp ? "xl:grid-cols-12" : ""
+            }`}
+          >
+            {(cipher.username || cipher.password) && (
+              <section
+                className={`${
+                  totp ? "xl:col-span-7" : ""
+                } overflow-hidden rounded-xl border border-border bg-surface divide-y divide-border/70`}
+              >
             {cipher.username && (
               <div className="flex items-center justify-between gap-3 px-4 py-3">
                 <div className="min-w-0 flex-1">
@@ -1444,51 +1040,58 @@ export function CipherDetail({
 
         {/* 动态 TOTP 验证码卡片 */}
         {totp && (
-          <section className="rounded-xl border border-border bg-surface px-4 py-3">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-fg-subtle">
-                  <KeyRound className="h-3.5 w-3.5 text-primary" />
-                  动态验证码（TOTP）
-                </div>
-                <div className="mt-1 flex items-baseline gap-2.5">
-                  <span className="font-mono text-2xl font-semibold tracking-widest text-fg">
-                    {totp.code}
-                  </span>
-                  {totp.nextCode && (
-                    <span
-                      title="下一周期验证码预览"
-                      className="inline-flex items-baseline gap-1 rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11px] text-fg-subtle"
-                    >
-                      <span className="select-none">下一组</span>
-                      <span>{totp.nextCode}</span>
-                    </span>
-                  )}
-                </div>
+          <section
+            className={`${
+              cipher.username || cipher.password ? "xl:col-span-5 flex flex-col justify-between" : ""
+            } rounded-xl border border-border bg-surface px-4 py-3`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-fg-subtle">
+                <KeyRound className="h-3.5 w-3.5 text-primary" />
+                动态验证码（TOTP）
               </div>
-              <div className="flex items-center gap-2">
-                <span
-                  className={`font-mono text-xs font-medium ${
-                    totp.remainingSecs <= 5 ? "text-danger" : "text-fg-muted"
-                  }`}
-                >
-                  {totp.remainingSecs}s
-                </span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => triggerCopy("totp", totp.code, "动态验证码", true)}
-                >
-                  {copiedKey === "totp" ? (
-                    <Check className="h-3.5 w-3.5 text-success" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  复制
-                </Button>
-              </div>
+              <span
+                className={`font-mono text-xs font-medium tabular-nums ${
+                  totp.remainingSecs <= 5 ? "text-danger" : "text-fg-muted"
+                }`}
+              >
+                {totp.remainingSecs}s
+              </span>
             </div>
-            <div className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-surface-muted">
+
+            <div className="my-2 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="whitespace-nowrap font-mono text-2xl font-semibold tracking-widest text-fg">
+                  {totp.code.length === 6
+                    ? `${totp.code.slice(0, 3)} ${totp.code.slice(3)}`
+                    : totp.code}
+                </div>
+                {totp.nextCode && (
+                  <div
+                    title="下一周期验证码预览"
+                    className="mt-1 inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11px] text-fg-subtle"
+                  >
+                    <span className="select-none">下一组</span>
+                    <span>{totp.nextCode}</span>
+                  </div>
+                )}
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                className="shrink-0"
+                onClick={() => triggerCopy("totp", totp.code, "动态验证码", true)}
+              >
+                {copiedKey === "totp" ? (
+                  <Check className="h-3.5 w-3.5 text-success" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                复制
+              </Button>
+            </div>
+
+            <div className="h-1 w-full overflow-hidden rounded-full bg-surface-muted">
               <div
                 className={`h-full rounded-full transition-all duration-500 ${
                   totp.remainingSecs <= 5 ? "bg-danger" : "bg-primary"
@@ -1498,7 +1101,18 @@ export function CipherDetail({
             </div>
           </section>
         )}
+          </div>
+        )}
 
+        {/* 通行密钥与桌面自动填充规则（宽屏并排双栏） */}
+        {(cipher.passkeys.length > 0 || canQuickEditRules || cipher.desktopRules.length > 0) && (
+          <div
+            className={`grid grid-cols-1 gap-4 items-stretch ${
+              cipher.passkeys.length > 0 && (canQuickEditRules || cipher.desktopRules.length > 0)
+                ? "xl:grid-cols-2"
+                : ""
+            }`}
+          >
         {/* 通行密钥（Passkey）卡片 */}
         {cipher.passkeys.length > 0 && (
           <section className="overflow-hidden rounded-xl border border-border bg-surface">
@@ -1598,19 +1212,21 @@ export function CipherDetail({
         {/* 桌面自动填充规则（支持详情页直接拖拽识窗或输入添加，无需先点编辑） */}
         {(canQuickEditRules || cipher.desktopRules.length > 0) && (
           <section className="overflow-hidden rounded-xl border border-border bg-surface">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-2.5">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-fg">
-                <Monitor className="h-3.5 w-3.5 text-primary" />
-                桌面自动填充规则
-                <span className="text-[11px] font-normal text-fg-subtle">（随密码库加密同步）</span>
+            <div className="flex items-center justify-between gap-2 border-b border-border/70 px-4 py-2.5">
+              <div
+                className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-fg"
+                title="桌面自动填充规则会随密码库加密同步"
+              >
+                <Monitor className="h-3.5 w-3.5 shrink-0 text-primary" />
+                <span className="truncate">桌面自动填充规则</span>
               </div>
               {canQuickEditRules && (
-                <div className="flex items-center gap-1.5">
+                <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
                     disabled={ruleSaving}
                     onPointerDown={() => void startDetailDragProbe()}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium select-none transition-colors disabled:opacity-50 ${
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium select-none transition-colors disabled:opacity-50 ${
                       draggingProbe
                         ? "border-primary bg-primary text-primary-fg cursor-crosshair"
                         : "border-primary/40 bg-primary-soft text-primary hover:bg-primary/15 cursor-grab"
@@ -1619,18 +1235,18 @@ export function CipherDetail({
                     {ruleSaving ? (
                       <Loader2 className="h-3 w-3 animate-spin" />
                     ) : (
-                      <Crosshair className="h-3.5 w-3.5" />
+                      <Crosshair className="h-3 w-3" />
                     )}
-                    {draggingProbe ? "拖到目标窗口松手..." : "拖拽准星识窗"}
+                    {draggingProbe ? "拖到目标窗口..." : "准星识窗"}
                   </button>
                   <button
                     type="button"
                     disabled={ruleSaving}
                     onClick={openAddRuleModal}
-                    className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-fg-muted hover:bg-surface-muted hover:text-fg transition-colors cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2 py-1 text-[11px] font-medium text-fg-muted hover:bg-surface-muted hover:text-fg transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    <Plus className="h-3.5 w-3.5" />
-                    手动添加
+                    <Plus className="h-3 w-3" />
+                    添加
                   </button>
                 </div>
               )}
@@ -1761,6 +1377,8 @@ export function CipherDetail({
             )}
           </section>
         )}
+          </div>
+        )}
 
         <DesktopRuleModal
           open={ruleModalOpen}
@@ -1801,7 +1419,7 @@ export function CipherDetail({
               <span className="text-[11px] text-fg-subtle">{webUris.length} 项</span>
             </div>
             <div className="divide-y divide-border/70">
-              {webUris.map((entry, idx) => {
+              {(expandUris ? webUris : webUris.slice(0, 2)).map((entry, idx) => {
                 const u = entry.uri;
                 const canOpen = isOpenableWebUrl(u);
                 const isMobile = isMobileAppUri(u);
@@ -1868,6 +1486,15 @@ export function CipherDetail({
                 );
               })}
             </div>
+            {webUris.length > 2 && (
+              <button
+                type="button"
+                onClick={() => setExpandUris((v) => !v)}
+                className="w-full border-t border-border/70 bg-surface-muted/30 py-2 text-center text-[11px] font-medium text-primary hover:bg-surface-muted/60 cursor-pointer"
+              >
+                {expandUris ? "收起多余 URI" : `展开其余 ${webUris.length - 2} 项 URI`}
+              </button>
+            )}
             {openUrlErr && (
               <div className="border-t border-danger/20 bg-danger-soft px-4 py-1.5 text-[11px] text-danger">
                 {openUrlErr}
@@ -1929,28 +1556,30 @@ export function CipherDetail({
           </section>
         )}
 
-        {/* 底部归属与时间戳元信息（参考 Keyguard 居中布局） */}
-        <footer className="space-y-1 pt-4 pb-3 text-center text-xs text-fg-subtle">
-          {(accountEmail || serverUrl) && (
-            <div className="pb-0.5">
-              保存到{" "}
-              <span className="font-medium text-fg-muted">
-                {accountEmail}
-                {accountEmail && serverUrl ? " · " : ""}
-                {formatServerHost(serverUrl)}
-              </span>
-            </div>
-          )}
-          {formatZhDateTime(cipher.creationDate) && (
-            <div>创建于 {formatZhDateTime(cipher.creationDate)}</div>
-          )}
-          {formatZhDateTime(cipher.revisionDate) && (
-            <div>最后修改于 {formatZhDateTime(cipher.revisionDate)}</div>
-          )}
-          {formatZhDateTime(cipher.passwordRevisionDate) && (
-            <div>密码修改于 {formatZhDateTime(cipher.passwordRevisionDate)}</div>
-          )}
-        </footer>
+        {/* 底部归属与时间戳元信息（仅主界面展示，快捷弹窗隐藏以保持紧凑） */}
+        {!compactQuick && (
+          <footer className="space-y-1 pt-4 pb-3 text-center text-xs text-fg-subtle">
+            {(accountEmail || serverUrl) && (
+              <div className="pb-0.5">
+                保存到{" "}
+                <span className="font-medium text-fg-muted">
+                  {accountEmail}
+                  {accountEmail && serverUrl ? " · " : ""}
+                  {formatServerHost(serverUrl)}
+                </span>
+              </div>
+            )}
+            {formatZhDateTime(cipher.creationDate) && (
+              <div>创建于 {formatZhDateTime(cipher.creationDate)}</div>
+            )}
+            {formatZhDateTime(cipher.revisionDate) && (
+              <div>最后修改于 {formatZhDateTime(cipher.revisionDate)}</div>
+            )}
+            {formatZhDateTime(cipher.passwordRevisionDate) && (
+              <div>密码修改于 {formatZhDateTime(cipher.passwordRevisionDate)}</div>
+            )}
+          </footer>
+        )}
       </div>
 
       {/* 二维码预览弹窗 */}

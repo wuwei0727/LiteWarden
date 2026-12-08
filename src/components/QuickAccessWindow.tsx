@@ -274,6 +274,41 @@ export function QuickAccessWindow() {
   const [defaultFillMode, setDefaultFillMode] = useState<FillMode>("smart");
   const [fillMenuOpen, setFillMenuOpen] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
+  const [qaListWidth, setQaListWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem("lw_qa_list_pane_width"));
+      if (Number.isFinite(saved) && saved >= 190 && saved <= 380) return saved;
+    } catch {
+      // 忽略异常
+    }
+    return 250;
+  });
+  const qaListWidthRef = useRef(qaListWidth);
+  qaListWidthRef.current = qaListWidth;
+
+  const startResizeQaList = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = qaListWidthRef.current;
+    document.body.style.cursor = "col-resize";
+    const onMove = (mv: MouseEvent) => {
+      const maxW = Math.max(220, Math.min(380, window.innerWidth - 260));
+      const next = Math.max(190, Math.min(maxW, Math.round(startW + (mv.clientX - startX))));
+      setQaListWidth(next);
+    };
+    const onUp = () => {
+      document.body.style.cursor = "";
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      try {
+        window.localStorage.setItem("lw_qa_list_pane_width", String(qaListWidthRef.current));
+      } catch {
+        // 忽略异常
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   useEffect(() => {
     const onResize = () => setWinWidth(window.innerWidth);
@@ -768,8 +803,7 @@ export function QuickAccessWindow() {
   }, [target?.browserUrl]);
 
   const isSmall = winWidth < 560;
-  const leftPaneWidthClass =
-    winWidth >= 860 ? "w-[275px]" : winWidth < 680 ? "w-[215px]" : "w-[245px]";
+  const clampedQaWidth = Math.max(190, Math.min(qaListWidth, Math.max(220, winWidth - 260)));
 
   const renderTargetPill = (compact: boolean) => {
     if (!target) {
@@ -1122,8 +1156,9 @@ export function QuickAccessWindow() {
           <div className="flex min-h-0 flex-1">
             {(!isSmall || !narrowDetailOpen) && (
               <div
+                style={isSmall ? undefined : { width: `${clampedQaWidth}px` }}
                 className={`lw-scroll shrink-0 overflow-y-auto p-2 space-y-1 ${
-                  isSmall ? "w-full" : `${leftPaneWidthClass} border-r border-border/70`
+                  isSmall ? "w-full" : ""
                 }`}
               >
                 {orderedItems.length === 0 ? (
@@ -1153,16 +1188,15 @@ export function QuickAccessWindow() {
                         }}
                         className={`relative flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer select-none ${
                           selected
-                            ? "bg-surface-muted/85 shadow-xs"
+                            ? "bg-primary-soft ring-1 ring-primary/30"
                             : "hover:bg-surface-muted/45"
                         }`}
                       >
-                        {selected && (
-                          <span className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-primary" />
-                        )}
                         <div className="flex min-w-0 items-center gap-2.5">
                           <div
-                            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border text-xs font-bold ${tint}`}
+                            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-xs font-bold ${
+                              selected ? "bg-primary text-primary-fg border-transparent" : tint
+                            }`}
                           >
                             {entry.cipher.cipherType === 3 ? (
                               <CreditCard className="h-3.5 w-3.5" />
@@ -1260,6 +1294,19 @@ export function QuickAccessWindow() {
                     );
                   })
                 )}
+              </div>
+            )}
+
+            {/* 可拖拽列表宽度分割线（与主窗口一致） */}
+            {!isSmall && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                title="左右拖拽调节列表宽度"
+                onMouseDown={startResizeQaList}
+                className="flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-r border-border/70 bg-transparent hover:bg-primary/25 transition-colors"
+              >
+                <div className="h-8 w-0.5 rounded-full bg-border" />
               </div>
             )}
 
