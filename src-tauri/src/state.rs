@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD},
@@ -47,10 +47,10 @@ pub struct AppState {
     pub db_path: std::sync::RwLock<PathBuf>,
     pub session: Mutex<Option<UnlockedSession>>,
     pub captured_target: std::sync::Mutex<Option<TargetWindowInfo>>,
+    pub captured_focus_hwnd: AtomicIsize,
     pub session_pin: std::sync::Mutex<Option<PinProtectedPayload>>,
     pub hide_on_blur: AtomicBool,
     pub clear_before_type: AtomicBool,
-    pub use_hardware_scancode: AtomicBool,
     pub tab_delay_ms: AtomicU64,
     pub char_delay_ms: AtomicU64,
     pub default_sequence: std::sync::Mutex<String>,
@@ -80,10 +80,10 @@ impl AppState {
             db_path: std::sync::RwLock::new(db_path),
             session: Mutex::new(None),
             captured_target: std::sync::Mutex::new(None),
+            captured_focus_hwnd: AtomicIsize::new(0),
             session_pin: std::sync::Mutex::new(None),
             hide_on_blur: AtomicBool::new(true),
             clear_before_type: AtomicBool::new(true),
-            use_hardware_scancode: AtomicBool::new(false),
             tab_delay_ms: AtomicU64::new(90),
             char_delay_ms: AtomicU64::new(11),
             default_sequence: std::sync::Mutex::new("{USERNAME}{TAB}{PASSWORD}".into()),
@@ -126,11 +126,6 @@ impl AppState {
             .and_then(|s| s.get_setting("autotype_clear_before_type").ok().flatten())
             .map(|v| v != "false")
             .unwrap_or(true);
-        let use_hardware_scancode = store
-            .as_ref()
-            .and_then(|s| s.get_setting("autotype_use_hardware_scancode").ok().flatten())
-            .map(|v| v == "true")
-            .unwrap_or(false);
         let tab_delay_ms = store
             .as_ref()
             .and_then(|s| s.get_setting("autotype_tab_delay_ms").ok().flatten())
@@ -179,7 +174,6 @@ impl AppState {
 
         self.hide_on_blur.store(hide_on_blur, Ordering::Relaxed);
         self.clear_before_type.store(clear_before_type, Ordering::Relaxed);
-        self.use_hardware_scancode.store(use_hardware_scancode, Ordering::Relaxed);
         self.tab_delay_ms.store(tab_delay_ms, Ordering::Relaxed);
         self.char_delay_ms.store(char_delay_ms, Ordering::Relaxed);
         if let Ok(mut g) = self.default_sequence.lock() {
@@ -279,21 +273,6 @@ impl AppState {
         store
             .set_setting(
                 "autotype_clear_before_type",
-                if value { "true" } else { "false" },
-            )
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn get_use_hardware_scancode(&self) -> bool {
-        self.use_hardware_scancode.load(Ordering::SeqCst)
-    }
-
-    pub fn set_use_hardware_scancode(&self, value: bool) -> Result<(), String> {
-        self.use_hardware_scancode.store(value, Ordering::SeqCst);
-        let store = self.open_store()?;
-        store
-            .set_setting(
-                "autotype_use_hardware_scancode",
                 if value { "true" } else { "false" },
             )
             .map_err(|e| e.to_string())
@@ -511,9 +490,21 @@ impl AppState {
     }
 
     pub fn set_captured_target(&self, target: Option<TargetWindowInfo>) {
+        #[cfg(windows)]
+        let focus = target
+            .as_ref()
+            .and_then(|t| crate::platform::windows::window_probe::capture_focus_hwnd(t.hwnd))
+            .unwrap_or(0);
+        #[cfg(not(windows))]
+        let focus = 0isize;
+        self.captured_focus_hwnd.store(focus, Ordering::SeqCst);
         if let Ok(mut guard) = self.captured_target.lock() {
             *guard = target;
         }
+    }
+
+    pub fn get_captured_focus_hwnd(&self) -> isize {
+        self.captured_focus_hwnd.load(Ordering::SeqCst)
     }
 
     pub fn get_captured_target(&self) -> Option<TargetWindowInfo> {

@@ -1,9 +1,15 @@
-import { StrictMode } from "react";
+import { StrictMode, Suspense, lazy } from "react";
 import { createRoot } from "react-dom/client";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import App from "./App";
-import { QuickAccessWindow } from "./components/QuickAccessWindow";
+import { initThemeSync } from "./lib/theme";
 import "./index.css";
+
+initThemeSync();
+
+const App = lazy(() => import("./App"));
+const QuickAccessWindow = lazy(() =>
+  import("./components/QuickAccessWindow").then((m) => ({ default: m.QuickAccessWindow })),
+);
 
 let isQuickAccess = false;
 try {
@@ -13,5 +19,9 @@ try {
 }
 
 createRoot(document.getElementById("root")!).render(
-  <StrictMode>{isQuickAccess ? <QuickAccessWindow /> : <App />}</StrictMode>,
+  <StrictMode>
+    <Suspense fallback={<div className="h-screen w-screen bg-bg" />}>
+      {isQuickAccess ? <QuickAccessWindow /> : <App />}
+    </Suspense>
+  </StrictMode>,
 );

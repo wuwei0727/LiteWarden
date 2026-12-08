@@ -5,17 +5,23 @@ use std::path::Path;
 use litewarden_core::matcher::{TargetWindowInfo, is_browser_executable};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-    OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
     QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumChildWindows, GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, SW_RESTORE,
-    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WindowFromPoint,
+    BringWindowToTop, EnumChildWindows, GA_ROOT, GUITHREADINFO, GetAncestor, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, SetWindowPos, ShowWindow,
+    WindowFromPoint,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -283,6 +289,121 @@ pub fn restore_foreground_window(hwnd_raw: isize) -> bool {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
         ok
+    }
+}
+
+/// 捕获目标窗口线程当前真正聚焦的子控件句柄
+pub fn capture_focus_hwnd(root_hwnd_raw: isize) -> Option<isize> {
+    if root_hwnd_raw == 0 {
+        return None;
+    }
+    unsafe {
+        let root = HWND(root_hwnd_raw as *mut _);
+        let tid = GetWindowThreadProcessId(root, None);
+        if tid == 0 {
+            return None;
+        }
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gui).is_ok() && !gui.hwndFocus.0.is_null() {
+            Some(gui.hwndFocus.0 as isize)
+        } else {
+            None
+        }
+    }
+}
+
+/// 若目标窗口内存在独立子控件焦点（如内嵌 WebView / 子编辑框），切回前台后精确还原其焦点
+pub fn restore_focus_control(root_hwnd_raw: isize, focus_hwnd_raw: isize) {
+    if focus_hwnd_raw == 0 || focus_hwnd_raw == root_hwnd_raw {
+        return;
+    }
+    unsafe {
+        let root = HWND(root_hwnd_raw as *mut _);
+        let focus = HWND(focus_hwnd_raw as *mut _);
+        if !IsWindow(focus).as_bool() {
+            return;
+        }
+        let target_tid = GetWindowThreadProcessId(root, None);
+        let cur_tid = GetCurrentThreadId();
+        let attached = target_tid != 0
+            && target_tid != cur_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+        let _ = SetFocus(focus);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+    }
+}
+
+/// 将指定窗口显式提升至系统置顶层（HWND_TOPMOST）最前排
+pub fn promote_window_topmost(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+/// 回收当前进程及所有 WebView2 子进程树的空闲物理内存工作集（用于隐藏到托盘后大幅降低常驻内存）
+pub fn trim_process_tree_memory() {
+    unsafe {
+        let root_pid = GetCurrentProcessId();
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            let _ = EmptyWorkingSet(GetCurrentProcess());
+            return;
+        };
+
+        let mut relations: Vec<(u32, u32)> = Vec::new();
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                relations.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+
+        // BFS 收集当前进程及所有后代 WebView2（GPU / Renderer / Network 等）进程 PID
+        let mut targets = vec![root_pid];
+        let mut idx = 0;
+        while idx < targets.len() {
+            let parent = targets[idx];
+            idx += 1;
+            for &(pid, ppid) in &relations {
+                if ppid == parent && !targets.contains(&pid) {
+                    targets.push(pid);
+                }
+            }
+        }
+
+        for pid in targets {
+            if pid == root_pid {
+                let _ = EmptyWorkingSet(GetCurrentProcess());
+            } else if let Ok(handle) =
+                OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            {
+                let _ = EmptyWorkingSet(handle);
+                let _ = CloseHandle(handle);
+            }
+        }
     }
 }
 

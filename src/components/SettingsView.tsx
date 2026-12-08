@@ -65,7 +65,6 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [autoTypeSettings, setAutoTypeSettings] = useState<AutoTypeSettingsDto>({
     hideOnBlur: true,
     clearBeforeType: true,
-    useHardwareScancode: false,
     tabDelayMs: 90,
     charDelayMs: 11,
     defaultSequence: "{USERNAME}{TAB}{PASSWORD}",
@@ -1126,22 +1125,6 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 type="checkbox"
                 checked={autoTypeSettings.hideOnBlur}
                 onChange={(e) => void updateAutoTypeOption({ hideOnBlur: e.target.checked })}
-                className="h-4 w-4 shrink-0 accent-primary"
-              />
-            </label>
-            <label className="flex items-center justify-between gap-3 border-t border-border pt-2 cursor-pointer select-none">
-              <div>
-                <div className="font-medium text-fg">物理键码兼容模式（兼容 QQ / 游戏 / 特殊密码框）</div>
-                <div className="text-[11px] text-fg-muted">
-                  开启后 ASCII 字符改用真实虚拟键码 + 硬件扫描码发送，解决部分软件拦截 Unicode 键入的问题
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={autoTypeSettings.useHardwareScancode}
-                onChange={(e) =>
-                  void updateAutoTypeOption({ useHardwareScancode: e.target.checked })
-                }
                 className="h-4 w-4 shrink-0 accent-primary"
               />
             </label>

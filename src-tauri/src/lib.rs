@@ -24,6 +24,76 @@ fn is_within_qa_open_grace_period() -> bool {
     opened > 0 && now_epoch_ms().saturating_sub(opened) < 350
 }
 
+fn schedule_memory_trim(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            let main_visible = handle
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let qa_visible = handle
+                .get_webview_window("quick-access")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if !main_visible && !qa_visible {
+                let _ = tokio::task::spawn_blocking(|| {
+                    platform::windows::window_probe::trim_process_tree_memory();
+                })
+                .await;
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+    }
+}
+
+fn present_quick_access_window(
+    app: &tauri::AppHandle,
+    qa: &tauri::WebviewWindow,
+    state: &AppState,
+) {
+    mark_qa_opened_now();
+    if !state.mark_qa_positioned() {
+        let _ = qa.center();
+    }
+    let _ = qa.unminimize();
+    let _ = qa.set_always_on_top(true);
+    let _ = qa.show();
+    #[cfg(windows)]
+    if let Ok(hwnd) = qa.hwnd() {
+        let hwnd_raw = hwnd.0 as isize;
+        platform::windows::window_probe::promote_window_topmost(hwnd_raw);
+        platform::windows::window_probe::restore_foreground_window(hwnd_raw);
+        platform::windows::window_probe::promote_window_topmost(hwnd_raw);
+    }
+    let _ = qa.set_focus();
+    let _ = qa.emit("quick-access-opened", ());
+
+    // 呼出后短延迟再次巩固置顶 Z 序，防止几乎同时触发的其他置顶浮窗反盖
+    #[cfg(windows)]
+    {
+        let app_for_top = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+            let handle_for_main = app_for_top.clone();
+            let _ = app_for_top.run_on_main_thread(move || {
+                if let Some(win) = handle_for_main.get_webview_window("quick-access") {
+                    if win.is_visible().unwrap_or(false) {
+                        if let Ok(hwnd) = win.hwnd() {
+                            platform::windows::window_probe::promote_window_topmost(hwnd.0 as isize);
+                        }
+                    }
+                }
+            });
+        });
+    }
+}
+
 use litewarden_core::crypto::{decrypt_user_key, derive_master_key};
 use litewarden_core::export::{ExportFormat, build_vault_export};
 use litewarden_core::matcher::{
@@ -411,7 +481,6 @@ struct HotkeyStatusDto {
 struct AutoTypeSettingsDto {
     hide_on_blur: bool,
     clear_before_type: bool,
-    use_hardware_scancode: bool,
     tab_delay_ms: u64,
     char_delay_ms: u64,
     default_sequence: String,
@@ -1730,7 +1799,6 @@ fn get_autotype_settings(state: State<'_, AppState>) -> AutoTypeSettingsDto {
     AutoTypeSettingsDto {
         hide_on_blur: state.get_hide_on_blur(),
         clear_before_type: state.get_clear_before_type(),
-        use_hardware_scancode: state.get_use_hardware_scancode(),
         tab_delay_ms: state.get_tab_delay_ms(),
         char_delay_ms: state.get_char_delay_ms(),
         default_sequence: state.get_default_sequence(),
@@ -1743,7 +1811,6 @@ fn set_autotype_settings(
     state: State<'_, AppState>,
     hide_on_blur: Option<bool>,
     clear_before_type: Option<bool>,
-    use_hardware_scancode: Option<bool>,
     tab_delay_ms: Option<u64>,
     char_delay_ms: Option<u64>,
     default_sequence: Option<String>,
@@ -1753,9 +1820,6 @@ fn set_autotype_settings(
     }
     if let Some(v) = clear_before_type {
         state.set_clear_before_type(v)?;
-    }
-    if let Some(v) = use_hardware_scancode {
-        state.set_use_hardware_scancode(v)?;
     }
     if let Some(v) = tab_delay_ms {
         state.set_tab_delay_ms(v)?;
@@ -1882,18 +1946,7 @@ fn open_quick_access_preview(app: tauri::AppHandle, state: State<'_, AppState>) 
     }
 
     if let Some(qa) = app.get_webview_window("quick-access") {
-        mark_qa_opened_now();
-        if !state.mark_qa_positioned() {
-            let _ = qa.center();
-        }
-        let _ = qa.unminimize();
-        let _ = qa.show();
-        #[cfg(windows)]
-        if let Ok(hwnd) = qa.hwnd() {
-            platform::windows::window_probe::restore_foreground_window(hwnd.0 as isize);
-        }
-        let _ = qa.set_focus();
-        let _ = qa.emit("quick-access-opened", ());
+        present_quick_access_window(&app, &qa, &state);
     }
     Ok(())
 }
@@ -1907,6 +1960,7 @@ fn hide_quick_access(
     if let Some(qa) = app.get_webview_window("quick-access") {
         let _ = qa.hide();
     }
+    schedule_memory_trim(&app);
     #[cfg(windows)]
     if restore_focus.unwrap_or(true) {
         if let Some(target) = state.get_captured_target() {
@@ -2088,6 +2142,7 @@ async fn execute_quick_fill(
     if let Some(qa) = app.get_webview_window("quick-access") {
         let _ = qa.hide();
     }
+    schedule_memory_trim(&app);
 
     #[cfg(windows)]
     let mut result = {
@@ -2095,7 +2150,7 @@ async fn execute_quick_fill(
         let timing = platform::windows::autotype::AutoTypeTiming {
             char_delay_ms: state.get_char_delay_ms(),
             tab_delay_ms: state.get_tab_delay_ms(),
-            use_hardware_scancode: state.get_use_hardware_scancode(),
+            focus_hwnd: state.get_captured_focus_hwnd(),
         };
         tokio::task::spawn_blocking(move || {
             platform::windows::autotype::execute_autotype(&target_clone, &steps, timing)
@@ -2176,6 +2231,12 @@ pub fn run() {
         let is_relaunch = std::env::args().any(|a| a == "--relaunch");
         let is_passkey_plugin = std::env::args().any(|a| a.eq_ignore_ascii_case("--passkey-plugin"));
         let no_elevate = std::env::args().any(|a| a == "--no-elevate");
+
+        // 若当前为系统按需拉起的 --passkey-plugin 进程且管理员主进程桥接管道在线，
+        // 则直接运行纯 Rust 无 WebView2 轻量 COM 代理并退出，避免高/中权限隔离与多余内存占用
+        if is_passkey_plugin && platform::windows::passkey_plugin::try_run_headless_passkey_proxy() {
+            return;
+        }
 
         if !is_relaunch
             && !is_passkey_plugin
@@ -2278,20 +2339,8 @@ pub fn run() {
                                 app_handle.state::<AppState>().set_captured_target(target);
                             }
                             if let Some(qa) = app_handle.get_webview_window("quick-access") {
-                                mark_qa_opened_now();
-                                if !app_handle.state::<AppState>().mark_qa_positioned() {
-                                    let _ = qa.center();
-                                }
-                                let _ = qa.unminimize();
-                                let _ = qa.show();
-                                #[cfg(windows)]
-                                if let Ok(hwnd) = qa.hwnd() {
-                                    platform::windows::window_probe::restore_foreground_window(
-                                        hwnd.0 as isize,
-                                    );
-                                }
-                                let _ = qa.set_focus();
-                                let _ = qa.emit("quick-access-opened", ());
+                                let state = app_handle.state::<AppState>();
+                                present_quick_access_window(app_handle, &qa, &state);
                             }
                         }
                         "tray-sync" => {
@@ -2332,6 +2381,7 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 if start_minimized {
                     let _ = window.hide();
+                    schedule_memory_trim(app.handle());
                 } else {
                     let _ = window.unminimize();
                     let _ = window.show();
@@ -2346,6 +2396,7 @@ pub fn run() {
                         if app_for_close.state::<AppState>().get_close_to_tray() {
                             api.prevent_close();
                             let _ = main_clone.hide();
+                            schedule_memory_trim(&app_for_close);
                         } else {
                             app_for_close.exit(0);
                         }
@@ -2364,6 +2415,7 @@ pub fn run() {
                         }
                         if app_for_blur.state::<AppState>().get_hide_on_blur() {
                             let _ = qa_clone.hide();
+                            schedule_memory_trim(&app_for_blur);
                         }
                     }
                 });
@@ -2380,8 +2432,22 @@ pub fn run() {
                     .map(|v| v == "true")
                     .unwrap_or(false);
                 platform::windows::passkey_plugin::set_skip_uv_when_unlocked(skip_uv);
-                platform::windows::passkey_plugin::start_passkey_com_server(app.handle().clone());
-                if std::env::args().any(|a| a.eq_ignore_ascii_case("--passkey-plugin")) {
+                let is_passkey_plugin =
+                    std::env::args().any(|a| a.eq_ignore_ascii_case("--passkey-plugin"));
+                if platform::windows::window_probe::is_current_process_elevated()
+                    && !is_passkey_plugin
+                {
+                    // 管理员权限主进程不注册高权限 COM，改为启动安全命名管道服务；
+                    // 浏览器请求 Passkey 时由系统按需拉起普通权限 --passkey-plugin 代理转发。
+                    platform::windows::passkey_plugin::start_passkey_bridge_server(
+                        app.handle().clone(),
+                    );
+                } else {
+                    platform::windows::passkey_plugin::start_passkey_com_server(
+                        app.handle().clone(),
+                    );
+                }
+                if is_passkey_plugin {
                     if let Some(main_win) = app.get_webview_window("main") {
                         let _ = main_win.hide();
                     }
@@ -2423,20 +2489,7 @@ pub fn run() {
                         state.touch_activity();
                         state.set_captured_target(target);
 
-                        mark_qa_opened_now();
-                        // 仅首次呼出时居中，之后保留用户拖动后的位置
-                        if !state.mark_qa_positioned() {
-                            let _ = qa.center();
-                        }
-                        let _ = qa.unminimize();
-                        let _ = qa.show();
-                        if let Ok(hwnd) = qa.hwnd() {
-                            platform::windows::window_probe::restore_foreground_window(
-                                hwnd.0 as isize,
-                            );
-                        }
-                        let _ = qa.set_focus();
-                        let _ = qa.emit("quick-access-opened", ());
+                        present_quick_access_window(&handle, &qa, &state);
                     });
                 });
 
