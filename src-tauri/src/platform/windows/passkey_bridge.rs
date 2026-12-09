@@ -327,3 +327,50 @@ pub fn call_bridge(req: &BridgeRequest) -> Result<BridgeResponse, String> {
 pub fn is_bridge_alive() -> bool {
     matches!(call_bridge(&BridgeRequest::Ping), Ok(BridgeResponse::Pong))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_messages_roundtrip_json() {
+        let req = BridgeRequest::MakeCredential {
+            rp_id: "example.com".into(),
+            rp_name: Some("Example".into()),
+            user_handle: vec![1, 2, 3, 4],
+            user_name: "demo@example.com".into(),
+            user_display_name: Some("Demo".into()),
+            client_data_hash: vec![9; 32],
+        };
+        let encoded = serde_json::to_vec(&req).unwrap();
+        let decoded: BridgeRequest = serde_json::from_slice(&encoded).unwrap();
+        match decoded {
+            BridgeRequest::MakeCredential { rp_id, user_name, .. } => {
+                assert_eq!(rp_id, "example.com");
+                assert_eq!(user_name, "demo@example.com");
+            }
+            _ => panic!("unexpected variant"),
+        }
+
+        let resp = BridgeResponse::GetAssertionResult {
+            ok: true,
+            hr: 0,
+            credential_id: vec![5, 6],
+            authenticator_data: vec![7, 8],
+            signature_der: vec![9, 10],
+            user_handle: vec![1, 2],
+            user_name: "demo@example.com".into(),
+            user_display_name: "Demo".into(),
+            error: None,
+        };
+        let resp_bytes = serde_json::to_vec(&resp).unwrap();
+        let resp_dec: BridgeResponse = serde_json::from_slice(&resp_bytes).unwrap();
+        assert!(matches!(resp_dec, BridgeResponse::GetAssertionResult { ok: true, .. }));
+    }
+
+    #[test]
+    fn current_user_sid_starts_with_s_1() {
+        let sid = current_user_sid_string().expect("should read current user SID");
+        assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
+    }
+}

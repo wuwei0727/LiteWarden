@@ -8,6 +8,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileText,
   Fingerprint,
   FolderOpen,
   HardDrive,
@@ -30,6 +31,7 @@ import {
   type AutoTypeSettingsDto,
   type DataStorageInfoDto,
   type DesktopBehaviorDto,
+  type DiagnosticLogStatusDto,
   type HotkeyStatusDto,
   type PinStatusDto,
   type SecuritySettingsDto,
@@ -151,6 +153,10 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [storageErr, setStorageErr] = useState<string | null>(null);
   const [pendingConflictTarget, setPendingConflictTarget] =
     useState<TargetDataDirInspectDto | null>(null);
+  const [diagStatus, setDiagStatus] = useState<DiagnosticLogStatusDto | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagMsg, setDiagMsg] = useState<string | null>(null);
+  const [diagErr, setDiagErr] = useState<string | null>(null);
 
   useEffect(() => {
     void getVersion().then(setAppVersion).catch(() => {});
@@ -168,6 +174,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
     void api.getDesktopBehavior().then(setDesktopBehavior).catch(() => {});
     void api.getWin11PasskeyStatus().then(setPasskeyStatus).catch(() => {});
     void api.getDataStorageInfo().then(setStorageInfo).catch(() => {});
+    void api.getDiagnosticLogStatus().then(setDiagStatus).catch(() => {});
     void api
       .getSyncSettings()
       .then((s) => setSyncIntervalMins(s.intervalMins))
@@ -1938,6 +1945,103 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 <span>当前版本</span>
                 <span className="font-mono text-fg-muted">LiteWarden v{appVersion}</span>
               </div>
+            </section>
+
+            {/* 诊断日志与问题反馈 */}
+            <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-1.5 font-medium text-fg">
+                    <FileText className="h-4 w-4 text-primary" />
+                    诊断日志与问题反馈
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-fg-muted">
+                    遇到闪退、同步或自动填充异常时，可一键导出脱敏诊断报告（绝不包含密码库、账号、密码或密钥）。
+                  </p>
+                </div>
+                {diagStatus && (
+                  <span className="shrink-0 text-[11px] text-fg-subtle font-mono">
+                    {((diagStatus.mainLogBytes + diagStatus.passkeyLogBytes) / 1024).toFixed(1)} KB
+                  </span>
+                )}
+              </div>
+
+              <label className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-bg-subtle/40 px-3 py-2 cursor-pointer">
+                <div>
+                  <div className="font-medium text-fg">详细调试日志（排错模式）</div>
+                  <div className="text-[11px] text-fg-muted">
+                    平时建议关闭；复现偶发问题时可临时开启以记录更细的排查轨迹。
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={diagStatus?.verboseLogging ?? false}
+                  disabled={diagBusy || !diagStatus}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    setDiagBusy(true);
+                    setDiagErr(null);
+                    setDiagMsg(null);
+                    try {
+                      await api.setVerboseLogging(next);
+                      const refreshed = await api.getDiagnosticLogStatus();
+                      setDiagStatus(refreshed);
+                      setDiagMsg(next ? "已开启详细调试日志" : "已关闭详细调试日志");
+                    } catch (err) {
+                      setDiagErr(typeof err === "string" ? err : String(err));
+                    } finally {
+                      setDiagBusy(false);
+                    }
+                  }}
+                  className="h-4 w-4 accent-primary shrink-0"
+                />
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  disabled={diagBusy}
+                  onClick={async () => {
+                    setDiagBusy(true);
+                    setDiagErr(null);
+                    setDiagMsg(null);
+                    try {
+                      const res = await api.exportDiagnosticReport();
+                      if (!res.cancelled && res.path) {
+                        setDiagMsg(`已导出诊断报告至 ${res.path}`);
+                      }
+                      const refreshed = await api.getDiagnosticLogStatus();
+                      setDiagStatus(refreshed);
+                    } catch (err) {
+                      setDiagErr(typeof err === "string" ? err : String(err));
+                    } finally {
+                      setDiagBusy(false);
+                    }
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  导出诊断报告
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={diagBusy}
+                  onClick={async () => {
+                    setDiagErr(null);
+                    try {
+                      await api.openLogDirectory();
+                    } catch (err) {
+                      setDiagErr(typeof err === "string" ? err : String(err));
+                    }
+                  }}
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  打开日志目录
+                </Button>
+              </div>
+
+              {diagMsg && <div className="text-[11px] text-success break-all">{diagMsg}</div>}
+              {diagErr && <div className="text-[11px] text-danger break-all">{diagErr}</div>}
             </section>
 
         {/* 卸载程序与清理证书 */}

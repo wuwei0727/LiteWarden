@@ -1,4 +1,5 @@
 mod clipboard;
+mod diag_log;
 mod platform;
 mod state;
 
@@ -471,6 +472,200 @@ fn open_data_directory(state: State<'_, AppState>) -> Result<(), String> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct DiagnosticLogStatusDto {
+    verbose_logging: bool,
+    log_dir: String,
+    main_log_bytes: u64,
+    passkey_log_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportDiagnosticResultDto {
+    cancelled: bool,
+    path: Option<String>,
+}
+
+#[tauri::command]
+fn get_diagnostic_log_status(state: State<'_, AppState>) -> DiagnosticLogStatusDto {
+    let log_dir = diag_log::current_log_dir();
+    let main_log_bytes = diag_log::file_size_or_zero(&diag_log::main_log_path())
+        + diag_log::file_size_or_zero(&diag_log::main_log_old_path());
+    #[cfg(windows)]
+    let passkey_log_bytes = {
+        let (p_cur, p_old) = platform::windows::passkey_plugin::passkey_log_paths();
+        diag_log::file_size_or_zero(&p_cur) + diag_log::file_size_or_zero(&p_old)
+    };
+    #[cfg(not(windows))]
+    let passkey_log_bytes = 0;
+
+    DiagnosticLogStatusDto {
+        verbose_logging: state.verbose_logging.load(std::sync::atomic::Ordering::Relaxed),
+        log_dir: log_dir.to_string_lossy().into_owned(),
+        main_log_bytes,
+        passkey_log_bytes,
+    }
+}
+
+#[tauri::command]
+fn set_verbose_logging(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let store = state.open_store()?;
+    store
+        .set_setting("desktop_verbose_logging", if enabled { "true" } else { "false" })
+        .map_err(|e| e.to_string())?;
+    state
+        .verbose_logging
+        .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    diag_log::set_verbose(enabled);
+    diag_log::info(
+        "diag",
+        if enabled {
+            "verbose debug logging enabled"
+        } else {
+            "verbose debug logging disabled"
+        },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn open_log_directory() -> Result<(), String> {
+    let dir = diag_log::current_log_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开日志目录失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn export_diagnostic_report(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ExportDiagnosticResultDto, String> {
+    #[cfg(windows)]
+    let owner_hwnd = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner_hwnd: Option<isize> = None;
+
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let default_name = format!("LiteWarden_诊断报告_{stamp}.txt");
+
+    #[cfg(windows)]
+    let chosen_path = tokio::task::spawn_blocking(move || {
+        pick_save_file_path(
+            owner_hwnd,
+            &default_name,
+            "诊断报告 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0\0",
+            "txt\0",
+            "选择诊断报告保存位置\0",
+        )
+    })
+    .await
+    .map_err(|e| format!("打开文件保存对话框失败: {e}"))?;
+
+    #[cfg(not(windows))]
+    let chosen_path: Option<std::path::PathBuf> = {
+        let _ = (owner_hwnd, default_name);
+        return Err("当前平台暂不支持导出诊断报告".into());
+    };
+
+    let Some(target_path) = chosen_path else {
+        return Ok(ExportDiagnosticResultDto {
+            cancelled: true,
+            path: None,
+        });
+    };
+
+    let is_custom_dir = state
+        .current_db_path()
+        .parent()
+        .map(|p| p != default_app_data_dir())
+        .unwrap_or(false);
+    let verbose = state.verbose_logging.load(std::sync::atomic::Ordering::Relaxed);
+
+    #[cfg(windows)]
+    let env_summary = {
+        let elevated = platform::windows::window_probe::is_current_process_elevated();
+        let msix = platform::windows::passkey_plugin::detect_msix_package_identity();
+        let passkey_status = platform::windows::passkey_plugin::inspect_win11_passkey_environment(0);
+        format!(
+            "app_version: {}\nos: {} ({})\nprocess_elevated: {}\nmsix_package_identity: {}\nwebauthn_api_version: {}\npasskey_plugin_supported: {}\npasskey_plugin_registered: {}\npasskey_plugin_enabled: {}\ndata_dir_mode: {}\nverbose_logging: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            elevated,
+            msix,
+            passkey_status.webauthn_api_version,
+            passkey_status.plugin_api_supported,
+            passkey_status.plugin_registered,
+            passkey_status.plugin_enabled,
+            if is_custom_dir { "custom" } else { "default" },
+            verbose,
+        )
+    };
+    #[cfg(not(windows))]
+    let env_summary = format!(
+        "app_version: {}\nos: {} ({})\ndata_dir_mode: {}\nverbose_logging: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if is_custom_dir { "custom" } else { "default" },
+        verbose,
+    );
+
+    let mut report = String::new();
+    report.push_str("=== LiteWarden 诊断报告（已脱敏，不含密码库、账号、密码或密钥） ===\n");
+    report.push_str(&format!(
+        "generated_at: {}\n\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z")
+    ));
+    report.push_str("--- 环境摘要 ---\n");
+    report.push_str(&env_summary);
+    report.push('\n');
+
+    let mut append_section = |title: &str, path: &std::path::Path, max_bytes: usize| {
+        report.push_str(&format!("--- {title} ---\n"));
+        if let Some(text) = diag_log::read_tail_text(path, max_bytes) {
+            report.push_str(&text);
+            if !text.ends_with('\n') {
+                report.push('\n');
+            }
+        } else {
+            report.push_str("(无记录)\n");
+        }
+        report.push('\n');
+    };
+
+    append_section("主程序日志 (litewarden.log.old)", &diag_log::main_log_old_path(), 64 * 1024);
+    append_section("主程序日志 (litewarden.log)", &diag_log::main_log_path(), 192 * 1024);
+
+    #[cfg(windows)]
+    {
+        let (p_cur, p_old) = platform::windows::passkey_plugin::passkey_log_paths();
+        append_section("Passkey 提供程序日志 (litewarden-passkey.log.old)", &p_old, 32 * 1024);
+        append_section("Passkey 提供程序日志 (litewarden-passkey.log)", &p_cur, 96 * 1024);
+    }
+
+    std::fs::write(&target_path, report.as_bytes())
+        .map_err(|e| format!("写入诊断报告失败: {e}"))?;
+    diag_log::info("diag", "diagnostic report exported");
+
+    Ok(ExportDiagnosticResultDto {
+        cancelled: false,
+        path: Some(target_path.to_string_lossy().into_owned()),
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct HotkeyStatusDto {
     registered: bool,
     shortcut: String,
@@ -536,9 +731,11 @@ fn spawn_silent_sync_if_stale(app: tauri::AppHandle, min_stale_secs: i64) {
         let _ = app.emit("vault-sync-started", ());
         match perform_sync(&state).await {
             Ok(snapshot) => {
+                diag_log::debug("sync", &format!("auto-sync ok ciphers={}", snapshot.ciphers.len()));
                 let _ = app.emit("vault-synced", snapshot);
             }
             Err(err) => {
+                diag_log::warn("sync", &format!("auto-sync failed: {err}"));
                 let _ = app.emit("vault-sync-error", err);
             }
         }
@@ -854,7 +1051,16 @@ async fn sync_vault(
             return Err(format!("刚刚已同步过，请 {wait_secs} 秒后再试"));
         }
     }
-    perform_sync(&state).await
+    match perform_sync(&state).await {
+        Ok(snapshot) => {
+            diag_log::debug("sync", &format!("manual-sync ok ciphers={}", snapshot.ciphers.len()));
+            Ok(snapshot)
+        }
+        Err(err) => {
+            diag_log::warn("sync", &format!("manual-sync failed: {err}"));
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1313,7 +1519,13 @@ struct ExportBackupResultDto {
 }
 
 #[cfg(windows)]
-fn pick_export_save_path(owner_hwnd: Option<isize>, is_csv: bool, default_name: &str) -> Option<std::path::PathBuf> {
+fn pick_save_file_path(
+    owner_hwnd: Option<isize>,
+    default_name: &str,
+    filter_spec: &str,
+    def_ext_str: &str,
+    dialog_title: &str,
+) -> Option<std::path::PathBuf> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Controls::Dialogs::{
         GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -1323,17 +1535,9 @@ fn pick_export_save_path(owner_hwnd: Option<isize>, is_csv: bool, default_name: 
     let mut file_buf: Vec<u16> = default_name.encode_utf16().collect();
     file_buf.resize(1024, 0);
 
-    let filter: Vec<u16> = if is_csv {
-        "CSV 备份文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect()
-    } else {
-        "Bitwarden 备份文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect()
-    };
-    let def_ext: Vec<u16> = (if is_csv { "csv\0" } else { "json\0" }).encode_utf16().collect();
-    let title: Vec<u16> = "选择密码库备份保存位置\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter_spec.encode_utf16().collect();
+    let def_ext: Vec<u16> = def_ext_str.encode_utf16().collect();
+    let title: Vec<u16> = dialog_title.encode_utf16().collect();
 
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -1360,6 +1564,23 @@ fn pick_export_save_path(owner_hwnd: Option<isize>, is_csv: bool, default_name: 
     } else {
         Some(std::path::PathBuf::from(path_str))
     }
+}
+
+#[cfg(windows)]
+fn pick_export_save_path(owner_hwnd: Option<isize>, is_csv: bool, default_name: &str) -> Option<std::path::PathBuf> {
+    let filter_spec = if is_csv {
+        "CSV 备份文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*\0\0"
+    } else {
+        "Bitwarden 备份文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0"
+    };
+    let def_ext = if is_csv { "csv\0" } else { "json\0" };
+    pick_save_file_path(
+        owner_hwnd,
+        default_name,
+        filter_spec,
+        def_ext,
+        "选择密码库备份保存位置\0",
+    )
 }
 
 #[tauri::command]
@@ -1788,7 +2009,13 @@ fn set_global_hotkey(
     #[cfg(windows)]
     {
         let (registered, normalized) =
-            platform::windows::hotkey::update_global_hotkey(&shortcut)?;
+            platform::windows::hotkey::update_global_hotkey(&shortcut).map_err(|e| {
+                diag_log::warn("hotkey", &format!("update_global_hotkey failed: {e}"));
+                e
+            })?;
+        if !registered {
+            diag_log::warn("hotkey", &format!("hotkey not registered: {normalized}"));
+        }
         let store = state.open_store()?;
         store
             .set_setting("quick_access_hotkey", &normalized)
@@ -2167,7 +2394,14 @@ async fn execute_quick_fill(
             platform::windows::autotype::execute_autotype(&target_clone, &steps, timing)
         })
         .await
-        .map_err(|e| format!("自动填充执行线程异常: {e}"))??
+        .map_err(|e| {
+            diag_log::error("autotype", &format!("join error: {e}"));
+            format!("自动填充执行线程异常: {e}")
+        })?
+        .map_err(|e| {
+            diag_log::warn("autotype", &format!("exe={} mode={} err={e}", target.exe_name, mode));
+            e
+        })?
     };
 
     #[cfg(not(windows))]
@@ -2236,6 +2470,26 @@ pub fn run() {
     let early_data_dir = resolve_active_data_dir();
     let _ = std::fs::create_dir_all(&early_data_dir);
     let early_db_path = early_data_dir.join("vault.db");
+    let early_verbose = litewarden_core::store::VaultStore::open(&early_db_path)
+        .ok()
+        .and_then(|s| s.get_setting("desktop_verbose_logging").ok().flatten())
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    diag_log::init(&early_data_dir, early_verbose);
+    #[cfg(windows)]
+    {
+        let elevated = platform::windows::window_probe::is_current_process_elevated();
+        let msix = platform::windows::passkey_plugin::detect_msix_package_identity();
+        diag_log::info(
+            "app",
+            &format!(
+                "startup version={} elevated={} msix={}",
+                env!("CARGO_PKG_VERSION"),
+                elevated,
+                msix
+            ),
+        );
+    }
 
     #[cfg(windows)]
     {
@@ -2709,6 +2963,10 @@ pub fn run() {
             pick_data_directory,
             change_data_directory,
             open_data_directory,
+            get_diagnostic_log_status,
+            set_verbose_logging,
+            open_log_directory,
+            export_diagnostic_report,
         ])
         .build(tauri::generate_context!())
         .expect("启动 LiteWarden 桌面端失败")
