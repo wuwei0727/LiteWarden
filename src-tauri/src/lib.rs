@@ -664,6 +664,39 @@ async fn export_diagnostic_report(
     })
 }
 
+#[tauri::command]
+fn log_frontend_event(level: String, tag: String, message: String) {
+    let safe_tag: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    let tag_ref = if safe_tag.is_empty() {
+        "frontend"
+    } else {
+        safe_tag.as_str()
+    };
+    let prefixed = format!("ui:{tag_ref}");
+    match level.as_str() {
+        "error" => diag_log::error(&prefixed, &message),
+        "debug" => diag_log::debug(&prefixed, &message),
+        _ => diag_log::warn(&prefixed, &message),
+    }
+}
+
+#[tauri::command]
+async fn check_app_update() -> Result<litewarden_core::api::LatestReleaseInfo, String> {
+    litewarden_core::api::fetch_latest_github_release(
+        "wuwei0727/LiteWarden",
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await
+    .map_err(|e| {
+        diag_log::warn("update", &format!("check_app_update failed: {e}"));
+        e.to_string()
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HotkeyStatusDto {
@@ -2967,6 +3000,8 @@ pub fn run() {
             set_verbose_logging,
             open_log_directory,
             export_diagnostic_report,
+            log_frontend_event,
+            check_app_update,
         ])
         .build(tauri::generate_context!())
         .expect("启动 LiteWarden 桌面端失败")

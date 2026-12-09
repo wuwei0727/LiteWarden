@@ -615,9 +615,110 @@ impl BitwardenClient {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestReleaseInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub published_at: Option<String>,
+    pub notes_excerpt: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleaseApiResponse {
+    tag_name: String,
+    html_url: String,
+    published_at: Option<String>,
+    body: Option<String>,
+}
+
+fn parse_semver_parts(raw: &str) -> Vec<u64> {
+    raw.trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let cur = parse_semver_parts(current);
+    let lat = parse_semver_parts(latest);
+    if cur.is_empty() || lat.is_empty() {
+        return false;
+    }
+    let max_len = cur.len().max(lat.len());
+    for i in 0..max_len {
+        let c = *cur.get(i).unwrap_or(&0);
+        let l = *lat.get(i).unwrap_or(&0);
+        if l != c {
+            return l > c;
+        }
+    }
+    false
+}
+
+pub async fn fetch_latest_github_release(
+    repo: &str,
+    current_version: &str,
+) -> Result<LatestReleaseInfo, CoreError> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()?;
+
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let resp = client
+        .get(&url)
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("LiteWarden/{current_version}"),
+        )
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(CoreError::ApiError {
+            status: status.as_u16(),
+            message: format!("获取最新版本失败（HTTP {}）", status.as_u16()),
+        });
+    }
+
+    let payload: GithubReleaseApiResponse = resp.json().await?;
+
+    let latest_clean = payload.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(current_version, &latest_clean);
+    let notes_excerpt = payload
+        .body
+        .map(|b| {
+            let trimmed = b.trim();
+            if trimmed.chars().count() > 240 {
+                let head: String = trimmed.chars().take(240).collect();
+                format!("{head}...")
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .filter(|s| !s.is_empty());
+
+    Ok(LatestReleaseInfo {
+        current_version: current_version.to_string(),
+        latest_version: latest_clean,
+        has_update,
+        release_url: payload.html_url,
+        published_at: payload.published_at,
+        notes_excerpt,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::BitwardenClient;
+    use super::{BitwardenClient, is_newer_version};
     use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 
     #[test]
@@ -646,5 +747,14 @@ mod tests {
 
         headers.insert(RETRY_AFTER, HeaderValue::from_static("invalid"));
         assert_eq!(BitwardenClient::parse_retry_after_ms(&headers), None);
+    }
+
+    #[test]
+    fn semver_comparison_handles_prefixes_and_segments() {
+        assert!(is_newer_version("0.1.1", "v0.1.2"));
+        assert!(is_newer_version("0.1.1", "0.2.0"));
+        assert!(!is_newer_version("0.1.2", "v0.1.2"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert!(is_newer_version("0.1.1", "0.1.1.1"));
     }
 }
