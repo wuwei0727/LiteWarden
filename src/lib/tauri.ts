@@ -319,6 +319,18 @@ export interface DataStorageInfoDto {
   dbSizeBytes: number;
 }
 
+export interface DiagnosticLogStatusDto {
+  verboseLogging: boolean;
+  logDir: string;
+  mainLogBytes: number;
+  passkeyLogBytes: number;
+}
+
+export interface ExportDiagnosticResultDto {
+  cancelled: boolean;
+  path: string | null;
+}
+
 export interface TargetDataDirInspectDto {
   normalizedDir: string;
   writable: boolean;
@@ -551,4 +563,11 @@ export const api = {
   changeDataDirectory: (targetDir: string, mode?: "migrate" | "use_existing") =>
     invoke<DataStorageInfoDto>("change_data_directory", { targetDir, mode }),
   openDataDirectory: () => invoke<void>("open_data_directory"),
+  getDiagnosticLogStatus: () =>
+    invoke<DiagnosticLogStatusDto>("get_diagnostic_log_status"),
+  setVerboseLogging: (enabled: boolean) =>
+    invoke<void>("set_verbose_logging", { enabled }),
+  openLogDirectory: () => invoke<void>("open_log_directory"),
+  exportDiagnosticReport: () =>
+    invoke<ExportDiagnosticResultDto>("export_diagnostic_report"),
 };

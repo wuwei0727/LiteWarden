@@ -69,6 +69,7 @@ pub struct AppState {
     pub sync_in_flight: AtomicBool,
     pub last_sync_success_ms: AtomicU64,
     pub qa_positioned: AtomicBool,
+    pub verbose_logging: AtomicBool,
 }
 
 impl AppState {
@@ -98,6 +99,7 @@ impl AppState {
             sync_in_flight: AtomicBool::new(false),
             last_sync_success_ms: AtomicU64::new(0),
             qa_positioned: AtomicBool::new(false),
+            verbose_logging: AtomicBool::new(false),
         };
         state.reload_settings_from_store();
         state
@@ -111,6 +113,9 @@ impl AppState {
     }
 
     pub fn set_db_path(&self, next: PathBuf) {
+        if let Some(parent) = next.parent() {
+            crate::diag_log::update_data_dir(parent);
+        }
         if let Ok(mut g) = self.db_path.write() {
             *g = next;
         }
@@ -175,6 +180,11 @@ impl AppState {
             .and_then(|v| v.parse::<u64>().ok())
             .map(|v| if v == 0 { 0 } else { v.clamp(5, 120) })
             .unwrap_or(15);
+        let verbose_logging = store
+            .as_ref()
+            .and_then(|s| s.get_setting("desktop_verbose_logging").ok().flatten())
+            .map(|v| v == "true")
+            .unwrap_or(false);
 
         self.hide_on_blur.store(hide_on_blur, Ordering::Relaxed);
         self.clear_before_type.store(clear_before_type, Ordering::Relaxed);
@@ -190,6 +200,8 @@ impl AppState {
         self.clipboard_clear_secs.store(clipboard_clear_secs, Ordering::Relaxed);
         self.close_to_tray.store(close_to_tray, Ordering::Relaxed);
         self.auto_sync_interval_mins.store(auto_sync_interval_mins, Ordering::Relaxed);
+        self.verbose_logging.store(verbose_logging, Ordering::Relaxed);
+        crate::diag_log::set_verbose(verbose_logging);
     }
 
     pub fn touch_activity(&self) {

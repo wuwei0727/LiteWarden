@@ -132,14 +132,67 @@ impl BitwardenClient {
         &self.endpoints
     }
 
+    fn is_retryable_status(status: u16) -> bool {
+        matches!(status, 429 | 502 | 503 | 504)
+    }
+
+    fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+        let val = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+        let secs = val.parse::<u64>().ok()?;
+        Some((secs * 1000).clamp(500, 5000))
+    }
+
+    /// 对幂等请求执行短退避重试（应对代理抖动、服务冷启动或 HTTP 429/5xx 限流）
+    async fn send_with_retry<F>(&self, mut build_req: F) -> CoreResult<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        const BACKOFFS_MS: [u64; 2] = [400, 1200];
+        let mut attempt = 0usize;
+        loop {
+            match build_req().send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    Self::update_clock_offset_from_headers(resp.headers());
+                    if Self::is_retryable_status(status.as_u16()) && attempt < BACKOFFS_MS.len() {
+                        let wait_ms = if status.as_u16() == 429 {
+                            Self::parse_retry_after_ms(resp.headers())
+                                .unwrap_or(BACKOFFS_MS[attempt])
+                        } else {
+                            BACKOFFS_MS[attempt]
+                        };
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                        continue;
+                    }
+                    if status.as_u16() == 429 {
+                        return Err(CoreError::ApiError {
+                            status: 429,
+                            message: "请求过于频繁（HTTP 429），请稍后再试".into(),
+                        });
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    let retryable = err.is_timeout() || err.is_connect();
+                    if retryable && attempt < BACKOFFS_MS.len() {
+                        let wait_ms = BACKOFFS_MS[attempt];
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
+    }
+
     /// 1. Prelogin：获取账号的 KDF 算法与参数
     pub async fn prelogin(&self, email: &str) -> CoreResult<PreloginResponse> {
         let url = format!("{}/accounts/prelogin", self.endpoints.identity_url);
+        let body = serde_json::json!({ "email": email.trim().to_lowercase() });
         let resp = self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({ "email": email.trim().to_lowercase() }))
-            .send()
+            .send_with_retry(|| self.http.post(&url).json(&body))
             .await?;
 
         let status = resp.status();
@@ -266,9 +319,10 @@ impl BitwardenClient {
             ("deviceName", "LiteWarden"),
         ];
 
-        let resp = self.http.post(&url).form(&form).send().await?;
+        let resp = self
+            .send_with_retry(|| self.http.post(&url).form(&form))
+            .await?;
         let status = resp.status();
-        Self::update_clock_offset_from_headers(resp.headers());
         let body_text = resp.text().await.unwrap_or_default();
 
         if status.is_success() {
@@ -305,9 +359,10 @@ impl BitwardenClient {
             ("refresh_token", refresh_token),
         ];
 
-        let resp = self.http.post(&url).form(&form).send().await?;
+        let resp = self
+            .send_with_retry(|| self.http.post(&url).form(&form))
+            .await?;
         let status = resp.status();
-        Self::update_clock_offset_from_headers(resp.headers());
         let body_text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(CoreError::ApiError {
@@ -322,14 +377,10 @@ impl BitwardenClient {
     pub async fn sync(&self, access_token: &str) -> CoreResult<RawSyncResponse> {
         let url = format!("{}/sync", self.endpoints.api_url);
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(access_token)
-            .send()
+            .send_with_retry(|| self.http.get(&url).bearer_auth(access_token))
             .await?;
 
         let status = resp.status();
-        Self::update_clock_offset_from_headers(resp.headers());
         let body_text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(CoreError::ApiError {
@@ -372,10 +423,7 @@ impl BitwardenClient {
     pub async fn get_cipher(&self, access_token: &str, cipher_id: &str) -> CoreResult<RawCipher> {
         let url = format!("{}/ciphers/{}", self.endpoints.api_url, cipher_id);
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(access_token)
-            .send()
+            .send_with_retry(|| self.http.get(&url).bearer_auth(access_token))
             .await?;
 
         let status = resp.status();
@@ -564,5 +612,39 @@ impl BitwardenClient {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BitwardenClient;
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    #[test]
+    fn retryable_status_matches_transient_errors_only() {
+        assert!(BitwardenClient::is_retryable_status(429));
+        assert!(BitwardenClient::is_retryable_status(502));
+        assert!(BitwardenClient::is_retryable_status(503));
+        assert!(BitwardenClient::is_retryable_status(504));
+        assert!(!BitwardenClient::is_retryable_status(200));
+        assert!(!BitwardenClient::is_retryable_status(400));
+        assert!(!BitwardenClient::is_retryable_status(401));
+        assert!(!BitwardenClient::is_retryable_status(404));
+    }
+
+    #[test]
+    fn parses_and_clamps_retry_after_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("2"));
+        assert_eq!(BitwardenClient::parse_retry_after_ms(&headers), Some(2000));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("60"));
+        assert_eq!(BitwardenClient::parse_retry_after_ms(&headers), Some(5000));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        assert_eq!(BitwardenClient::parse_retry_after_ms(&headers), Some(500));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("invalid"));
+        assert_eq!(BitwardenClient::parse_retry_after_ms(&headers), None);
     }
 }

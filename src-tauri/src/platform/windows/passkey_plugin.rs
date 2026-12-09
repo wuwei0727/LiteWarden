@@ -342,9 +342,24 @@ struct WEBAUTHN_CTAPCBOR_GET_ASSERTION_RESPONSE {
     pbUnsignedExtensionOutputs: *mut u8,
 }
 
+pub fn passkey_log_paths() -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir();
+    (
+        dir.join("litewarden-passkey.log"),
+        dir.join("litewarden-passkey.log.old"),
+    )
+}
+
 fn log_plugin_event(msg: &str) {
     use std::io::Write;
-    let path = std::env::temp_dir().join("litewarden-passkey.log");
+    const MAX_LOG_BYTES: u64 = 512 * 1024;
+    let (path, backup) = passkey_log_paths();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::rename(&path, &backup);
+        }
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         let _ = writeln!(f, "[{ts}] {msg}");
