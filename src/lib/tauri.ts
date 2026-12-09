@@ -331,6 +331,15 @@ export interface ExportDiagnosticResultDto {
   path: string | null;
 }
 
+export interface LatestReleaseInfoDto {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  publishedAt: string | null;
+  notesExcerpt: string | null;
+}
+
 export interface TargetDataDirInspectDto {
   normalizedDir: string;
   writable: boolean;
@@ -570,4 +579,7 @@ export const api = {
   openLogDirectory: () => invoke<void>("open_log_directory"),
   exportDiagnosticReport: () =>
     invoke<ExportDiagnosticResultDto>("export_diagnostic_report"),
+  logFrontendEvent: (level: "error" | "warn" | "debug", tag: string, message: string) =>
+    invoke<void>("log_frontend_event", { level, tag, message }),
+  checkAppUpdate: () => invoke<LatestReleaseInfoDto>("check_app_update"),
 };

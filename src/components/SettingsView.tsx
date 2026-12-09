@@ -33,6 +33,7 @@ import {
   type DesktopBehaviorDto,
   type DiagnosticLogStatusDto,
   type HotkeyStatusDto,
+  type LatestReleaseInfoDto,
   type PinStatusDto,
   type SecuritySettingsDto,
   type TargetDataDirInspectDto,
@@ -157,6 +158,9 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagMsg, setDiagMsg] = useState<string | null>(null);
   const [diagErr, setDiagErr] = useState<string | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<LatestReleaseInfoDto | null>(null);
+  const [updateErr, setUpdateErr] = useState<string | null>(null);
 
   useEffect(() => {
     void getVersion().then(setAppVersion).catch(() => {});
@@ -1941,10 +1945,57 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               <p>• 本地 SQLite 仅保存服务端加密密文，锁定后自动通过 Zeroize 擦除内存对称密钥。</p>
               <p>• Windows 安全复制自动排除系统剪贴板历史（Win+V）与云同步，30 秒后核对哈希自动清空。</p>
               <p>• 自动填充遵循「抓取 → 确认 → 恢复焦点 → 复核目标 → 键入」闭环，防误填串窗。</p>
-              <div className="pt-1.5 text-[11px] text-fg-subtle flex items-center justify-between border-t border-border/60">
-                <span>当前版本</span>
-                <span className="font-mono text-fg-muted">LiteWarden v{appVersion}</span>
+              <div className="pt-2 text-[11px] text-fg-subtle flex flex-wrap items-center justify-between gap-2 border-t border-border/60">
+                <div className="flex items-center gap-2">
+                  <span>当前版本</span>
+                  <span className="font-mono text-fg-muted">LiteWarden v{appVersion}</span>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={updateBusy}
+                  onClick={async () => {
+                    setUpdateBusy(true);
+                    setUpdateErr(null);
+                    try {
+                      const res = await api.checkAppUpdate();
+                      setUpdateInfo(res);
+                    } catch (err) {
+                      setUpdateErr(typeof err === "string" ? err : String(err));
+                    } finally {
+                      setUpdateBusy(false);
+                    }
+                  }}
+                >
+                  {updateBusy ? "正在检查..." : "检查更新"}
+                </Button>
               </div>
+              {updateInfo && (
+                <div className="rounded-lg border border-border/70 bg-bg-subtle/40 px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-fg">
+                    {updateInfo.hasUpdate ? (
+                      <span>
+                        发现新版本 <span className="font-mono font-semibold text-primary">v{updateInfo.latestVersion}</span>
+                      </span>
+                    ) : (
+                      <span className="text-success">
+                        当前已是最新版本（v{updateInfo.latestVersion}）
+                      </span>
+                    )}
+                  </div>
+                  {updateInfo.hasUpdate && (
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        void api.openExternalUrl(updateInfo.releaseUrl).catch(() => {});
+                      }}
+                    >
+                      前往下载
+                    </Button>
+                  )}
+                </div>
+              )}
+              {updateErr && <div className="text-[11px] text-danger break-all">{updateErr}</div>}
             </section>
 
             {/* 诊断日志与问题反馈 */}
