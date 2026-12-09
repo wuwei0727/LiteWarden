@@ -159,6 +159,106 @@ function formatFullIdentityAddress(identity: NonNullable<VaultCipher["identity"]
   return lines.length > 0 ? lines.join(" ") : null;
 }
 
+interface TotpCardProps {
+  cipherId: string;
+  totpSecret: string;
+  pairedWithCreds: boolean;
+  onCopy: (text: string, label: string, isSecret: boolean) => Promise<void>;
+}
+
+/** 独立 TOTP 倒计时卡片：每秒刷新仅局部重绘，不触发整个详情页重渲染 */
+function TotpCard({ cipherId, totpSecret, pairedWithCreds, onCopy }: TotpCardProps) {
+  const [totp, setTotp] = useState<TotpCode | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const res = await api.getTotp(totpSecret);
+        if (!cancelled) setTotp(res);
+      } catch {
+        if (!cancelled) setTotp(null);
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [cipherId, totpSecret]);
+
+  if (!totp) return null;
+
+  return (
+    <section
+      className={`${
+        pairedWithCreds ? "xl:col-span-5 flex flex-col justify-between" : ""
+      } rounded-xl border border-border bg-surface px-4 py-3`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-[11px] font-medium text-fg-subtle">
+          <KeyRound className="h-3.5 w-3.5 text-primary" />
+          动态验证码（TOTP）
+        </div>
+        <span
+          className={`font-mono text-xs font-medium tabular-nums ${
+            totp.remainingSecs <= 5 ? "text-danger" : "text-fg-muted"
+          }`}
+        >
+          {totp.remainingSecs}s
+        </span>
+      </div>
+
+      <div className="my-2 flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="whitespace-nowrap font-mono text-2xl font-semibold tracking-widest text-fg select-text">
+            {totp.code}
+          </div>
+          {totp.nextCode && (
+            <div
+              title="下一周期验证码预览"
+              className="mt-1 inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11px] text-fg-subtle"
+            >
+              <span className="select-none">下一组</span>
+              <span>{totp.nextCode}</span>
+            </div>
+          )}
+        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          className="shrink-0"
+          onClick={async () => {
+            await onCopy(totp.code, "动态验证码", true);
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1500);
+          }}
+        >
+          {copied ? (
+            <Check className="h-3.5 w-3.5 text-success" />
+          ) : (
+            <Copy className="h-3.5 w-3.5" />
+          )}
+          复制
+        </Button>
+      </div>
+
+      <div className="h-1 w-full overflow-hidden rounded-full bg-surface-muted">
+        <div
+          className={`h-full rounded-full transition-all duration-500 ${
+            totp.remainingSecs <= 5 ? "bg-danger" : "bg-primary"
+          }`}
+          style={{ width: `${Math.max(4, (totp.remainingSecs / totp.period) * 100)}%` }}
+        />
+      </div>
+    </section>
+  );
+}
+
 interface CipherDetailProps {
   cipher: VaultCipher;
   folderName?: string | null;
@@ -198,7 +298,6 @@ export function CipherDetail({
   const [showPassword, setShowPassword] = useState(false);
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [totp, setTotp] = useState<TotpCode | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [mutating, setMutating] = useState(false);
   const [qrModal, setQrModal] = useState<{ label: string; text: string; dataUrl: string } | null>(
@@ -280,30 +379,6 @@ export function CipherDetail({
       setPkTestingId(null);
     }
   };
-
-  useEffect(() => {
-    if (!cipher.totpSecret) {
-      setTotp(null);
-      return;
-    }
-    let cancelled = false;
-    const refresh = async () => {
-      try {
-        const res = await api.getTotp(cipher.totpSecret!);
-        if (!cancelled) setTotp(res);
-      } catch {
-        if (!cancelled) setTotp(null);
-      }
-    };
-    void refresh();
-    const timer = window.setInterval(() => {
-      void refresh();
-    }, 1000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [cipher.id, cipher.totpSecret]);
 
   const triggerCopy = async (key: string, text: string, label: string, isSecret: boolean) => {
     await onCopy(text, label, isSecret);
@@ -968,16 +1043,16 @@ export function CipherDetail({
           })()}
 
         {/* 账号与密码 + 动态 TOTP 验证码（宽屏并排双栏） */}
-        {(cipher.username || cipher.password || totp) && (
+        {(cipher.username || cipher.password || Boolean(cipher.totpSecret)) && (
           <div
             className={`grid grid-cols-1 gap-4 items-stretch ${
-              (cipher.username || cipher.password) && totp ? "xl:grid-cols-12" : ""
+              (cipher.username || cipher.password) && Boolean(cipher.totpSecret) ? "xl:grid-cols-12" : ""
             }`}
           >
             {(cipher.username || cipher.password) && (
               <section
                 className={`${
-                  totp ? "xl:col-span-7" : ""
+                  cipher.totpSecret ? "xl:col-span-7" : ""
                 } overflow-hidden rounded-xl border border-border bg-surface divide-y divide-border/70`}
               >
             {cipher.username && (
@@ -1038,68 +1113,14 @@ export function CipherDetail({
           </section>
         )}
 
-        {/* 动态 TOTP 验证码卡片 */}
-        {totp && (
-          <section
-            className={`${
-              cipher.username || cipher.password ? "xl:col-span-5 flex flex-col justify-between" : ""
-            } rounded-xl border border-border bg-surface px-4 py-3`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-fg-subtle">
-                <KeyRound className="h-3.5 w-3.5 text-primary" />
-                动态验证码（TOTP）
-              </div>
-              <span
-                className={`font-mono text-xs font-medium tabular-nums ${
-                  totp.remainingSecs <= 5 ? "text-danger" : "text-fg-muted"
-                }`}
-              >
-                {totp.remainingSecs}s
-              </span>
-            </div>
-
-            <div className="my-2 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="whitespace-nowrap font-mono text-2xl font-semibold tracking-widest text-fg">
-                  {totp.code.length === 6
-                    ? `${totp.code.slice(0, 3)} ${totp.code.slice(3)}`
-                    : totp.code}
-                </div>
-                {totp.nextCode && (
-                  <div
-                    title="下一周期验证码预览"
-                    className="mt-1 inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11px] text-fg-subtle"
-                  >
-                    <span className="select-none">下一组</span>
-                    <span>{totp.nextCode}</span>
-                  </div>
-                )}
-              </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                className="shrink-0"
-                onClick={() => triggerCopy("totp", totp.code, "动态验证码", true)}
-              >
-                {copiedKey === "totp" ? (
-                  <Check className="h-3.5 w-3.5 text-success" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-                复制
-              </Button>
-            </div>
-
-            <div className="h-1 w-full overflow-hidden rounded-full bg-surface-muted">
-              <div
-                className={`h-full rounded-full transition-all duration-500 ${
-                  totp.remainingSecs <= 5 ? "bg-danger" : "bg-primary"
-                }`}
-                style={{ width: `${Math.max(4, (totp.remainingSecs / totp.period) * 100)}%` }}
-              />
-            </div>
-          </section>
+        {/* 动态 TOTP 验证码卡片（独立局部刷新组件） */}
+        {cipher.totpSecret && (
+          <TotpCard
+            cipherId={cipher.id}
+            totpSecret={cipher.totpSecret}
+            pairedWithCreds={Boolean(cipher.username || cipher.password)}
+            onCopy={onCopy}
+          />
         )}
           </div>
         )}

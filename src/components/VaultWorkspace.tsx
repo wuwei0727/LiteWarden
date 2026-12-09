@@ -151,6 +151,7 @@ export function VaultWorkspace({
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const syncCooldownUntilRef = useRef<number>(0);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [toast, setToast] = useState<string | null>(null);
   const [editorState, setEditorState] = useState<
@@ -343,10 +344,20 @@ export function VaultWorkspace({
   );
 
   const handleSync = async () => {
+    if (syncing) return;
+    if (!syncError) {
+      const remainMs = syncCooldownUntilRef.current - Date.now();
+      if (remainMs > 0) {
+        const waitSecs = Math.ceil(remainMs / 1000);
+        showToast(`刚刚已同步过，请 ${waitSecs} 秒后再试`);
+        return;
+      }
+    }
     setSyncing(true);
     setSyncError(null);
     try {
       const next = await api.syncVault();
+      syncCooldownUntilRef.current = Date.now() + 10_000;
       onSnapshotUpdated(next);
       setNowTick(Date.now());
       showToast(`同步完成，共 ${next.ciphers.length} 条记录`);
