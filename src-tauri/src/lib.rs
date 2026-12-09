@@ -843,6 +843,17 @@ fn clear_pin(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<PinSta
 async fn sync_vault(
     state: State<'_, AppState>,
 ) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    const MANUAL_SYNC_COOLDOWN_MS: u64 = 10_000;
+    let last_ms = state
+        .last_sync_success_ms
+        .load(std::sync::atomic::Ordering::SeqCst);
+    if last_ms > 0 {
+        let elapsed = state::now_millis_u64().saturating_sub(last_ms);
+        if elapsed < MANUAL_SYNC_COOLDOWN_MS {
+            let wait_secs = ((MANUAL_SYNC_COOLDOWN_MS - elapsed) + 999) / 1000;
+            return Err(format!("刚刚已同步过，请 {wait_secs} 秒后再试"));
+        }
+    }
     perform_sync(&state).await
 }
 

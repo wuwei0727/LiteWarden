@@ -66,6 +66,8 @@ pub struct AppState {
     pub close_to_tray: AtomicBool,
     /// 后台自动同步间隔（分钟；0 表示仅手动，默认 15 分钟）
     pub auto_sync_interval_mins: AtomicU64,
+    pub sync_in_flight: AtomicBool,
+    pub last_sync_success_ms: AtomicU64,
     pub qa_positioned: AtomicBool,
 }
 
@@ -93,6 +95,8 @@ impl AppState {
             last_activity_unix: AtomicU64::new(now_unix),
             close_to_tray: AtomicBool::new(true),
             auto_sync_interval_mins: AtomicU64::new(15),
+            sync_in_flight: AtomicBool::new(false),
+            last_sync_success_ms: AtomicU64::new(0),
             qa_positioned: AtomicBool::new(false),
         };
         state.reload_settings_from_store();
@@ -1172,7 +1176,30 @@ async fn acquire_fresh_token(
     Err("登录凭证已过期，请退出后重新登录".to_string())
 }
 
+struct SyncFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for SyncFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn now_millis_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 pub async fn perform_sync(state: &AppState) -> Result<VaultSnapshot, String> {
+    if state
+        .sync_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("正在同步中，请稍候".to_string());
+    }
+    let _flight_guard = SyncFlightGuard(&state.sync_in_flight);
     let (meta, user_key, existing_access_token) = {
         let guard = state.session.lock().await;
         let session = guard.as_ref().ok_or_else(|| "密码库处于锁定状态".to_string())?;
@@ -1244,6 +1271,9 @@ pub async fn perform_sync(state: &AppState) -> Result<VaultSnapshot, String> {
         session.access_token = access_token;
         session.snapshot = snapshot.clone();
     }
+    state
+        .last_sync_success_ms
+        .store(now_millis_u64(), Ordering::SeqCst);
 
     Ok(snapshot)
 }
