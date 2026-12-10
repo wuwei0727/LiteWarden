@@ -25,6 +25,15 @@ fn is_within_qa_open_grace_period() -> bool {
     opened > 0 && now_epoch_ms().saturating_sub(opened) < 350
 }
 
+fn request_app_exit(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // 脱离当前 Win32 同步消息回调栈后再退出，避免 tao 事件循环重入 panic
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        handle.exit(0);
+    });
+}
+
 fn schedule_memory_trim(app: &tauri::AppHandle) {
     #[cfg(windows)]
     {
@@ -2665,7 +2674,7 @@ pub fn run() {
                             });
                         }
                         "tray-quit" => {
-                            app_handle.exit(0);
+                            request_app_exit(&app_handle);
                         }
                         _ => {}
                     });
@@ -2696,7 +2705,8 @@ pub fn run() {
                             let _ = main_clone.hide();
                             schedule_memory_trim(&app_for_close);
                         } else {
-                            app_for_close.exit(0);
+                            api.prevent_close();
+                            request_app_exit(&app_for_close);
                         }
                     }
                 });

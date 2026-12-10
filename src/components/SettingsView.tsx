@@ -1977,6 +1977,10 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                       <span>
                         发现新版本 <span className="font-mono font-semibold text-primary">v{updateInfo.latestVersion}</span>
                       </span>
+                    ) : updateInfo.notesExcerpt === "NO_RELEASE_YET" ? (
+                      <span className="text-fg-muted">
+                        暂无可用更新（当前为 v{updateInfo.currentVersion}，尚未发布线上正式版）
+                      </span>
                     ) : (
                       <span className="text-success">
                         当前已是最新版本（v{updateInfo.latestVersion}）

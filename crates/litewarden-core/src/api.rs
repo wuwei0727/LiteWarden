@@ -682,6 +682,16 @@ pub async fn fetch_latest_github_release(
         .await?;
 
     let status = resp.status();
+    if status.as_u16() == 404 {
+        return Ok(LatestReleaseInfo {
+            current_version: current_version.to_string(),
+            latest_version: current_version.to_string(),
+            has_update: false,
+            release_url: format!("https://github.com/{repo}/releases"),
+            published_at: None,
+            notes_excerpt: Some("NO_RELEASE_YET".to_string()),
+        });
+    }
     if !status.is_success() {
         return Err(CoreError::ApiError {
             status: status.as_u16(),
