@@ -431,6 +431,36 @@ fn test_window_ranking_browser_isolation_and_autotype_sequence() {
     assert_eq!(ranked_qq[1].cipher_id, "g1");
     assert_eq!(ranked_qq[1].reason, None);
 
+    // 2b-2. 同根域名下多级独立子域名（如 aide-dev.stag.qcdl.com.cn vs harbor.stag.qcdl.com.cn）：
+    // 命中精确子域名时，其余同根异子域系统不得再冒充 DomainMatch 推荐出来
+    let mut aide_dev = make_cipher("sub_exact", "暖德酒馆", None);
+    aide_dev.uris = vec!["https://aide-dev.stag.qcdl.com.cn/auth/login".into()];
+    let mut harbor = make_cipher("sub_other", "harbor.stag.qcdl.com.cn", None);
+    harbor.uris = vec!["https://harbor.stag.qcdl.com.cn".into()];
+    let aide_win = TargetWindowInfo {
+        hwnd: 10031,
+        pid: 44,
+        exe_name: "chrome.exe".into(),
+        exe_path: None,
+        title: "暖德酒馆 - Google Chrome".into(),
+        is_elevated: false,
+        is_browser: true,
+        product_name: None,
+        file_description: None,
+        browser_url: Some("https://aide-dev.stag.qcdl.com.cn/auth/login".into()),
+        app_icon_data_url: None,
+    };
+    let ranked_sub = rank_ciphers_for_window(
+        &[harbor.clone(), aide_dev.clone()],
+        Some(&aide_win),
+        &[],
+        &empty_usage,
+    );
+    assert_eq!(ranked_sub[0].cipher_id, "sub_exact");
+    assert_eq!(ranked_sub[0].reason, Some(MatchReason::DomainMatch));
+    assert_eq!(ranked_sub[1].cipher_id, "sub_other");
+    assert_eq!(ranked_sub[1].reason, None);
+
     // 2c. 2 字母桌面程序 QQ.exe + PE ProductName 元数据 + wardtype:// 兼容 + 自动学习
     assert!(parse_desktop_rule("wardtype://win/QQ.exe?field=exe").is_some());
 

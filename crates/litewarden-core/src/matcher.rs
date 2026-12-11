@@ -658,14 +658,16 @@ fn match_browser_url_against_cipher(cipher: &VaultCipher, browser_url: &str) -> 
                     if entry.host_port == target.host_port {
                         best = best.max(960);
                     } else if entry.host == target.host {
-                        best = best.max(920);
+                        best = best.max(930);
                     } else if !entry.is_ip_or_localhost
                         && (target.host.ends_with(&format!(".{}", entry.host))
                             || entry.host.ends_with(&format!(".{}", target.host)))
                     {
                         best = best.max(910);
                     } else if !entry.is_ip_or_localhost && entry.base_domain == target.base_domain {
-                        best = best.max(890);
+                        // 仅共享根域名但属于不同独立子域名（如 harbor.stag.a.com vs aide-dev.stag.a.com）：
+                        // 降权为弱参考，避免公司内网多套系统全部挤占“域名匹配”推荐位
+                        best = best.max(420);
                     }
                 }
             }
@@ -826,13 +828,17 @@ pub fn rank_ciphers_for_window(
                 best_reason = Some(MatchReason::Remembered);
             }
 
-            // 浏览器免扩展真实网址精确域名匹配（优先级极高）
+            // 浏览器免扩展真实网址精确域名匹配（优先级极高；仅同根异子域降级为弱智能推荐）
             if win.is_browser {
                 if let Some(url) = win.browser_url.as_deref() {
                     if let Some(d_score) = match_browser_url_against_cipher(cipher, url) {
                         if d_score > best_score {
                             best_score = d_score;
-                            best_reason = Some(MatchReason::DomainMatch);
+                            best_reason = Some(if d_score >= 900 {
+                                MatchReason::DomainMatch
+                            } else {
+                                MatchReason::SmartGuess
+                            });
                         }
                     }
                 }
@@ -893,6 +899,22 @@ pub fn rank_ciphers_for_window(
             cipher.name.to_lowercase(),
             candidate,
         ));
+    }
+
+    // 若浏览器当前已有精确/父子域匹配或最近使用命中，过滤掉仅“同根域名但不同独立子域名”的弱推荐噪音
+    if target.map(|t| t.is_browser).unwrap_or(false) {
+        let has_strong_browser_hit = ranked.iter().any(|(score, _, _, _, c)| {
+            *score >= 900 || c.reason == Some(MatchReason::RecentUsed)
+        });
+        if has_strong_browser_hit {
+            for item in &mut ranked {
+                if item.0 > 0 && item.0 < 500 && item.4.reason == Some(MatchReason::SmartGuess) {
+                    item.0 = 0;
+                    item.4.score = 0;
+                    item.4.reason = None;
+                }
+            }
+        }
     }
 
     ranked.sort_by(|a, b| {
