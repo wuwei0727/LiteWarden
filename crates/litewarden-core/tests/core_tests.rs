@@ -431,6 +431,36 @@ fn test_window_ranking_browser_isolation_and_autotype_sequence() {
     assert_eq!(ranked_qq[1].cipher_id, "g1");
     assert_eq!(ranked_qq[1].reason, None);
 
+    // 2b-2. 同根域名下多级独立子域名（如 portal.dev.example.test vs registry.dev.example.test）：
+    // 命中精确子域名时，其余同根异子域系统不得再冒充 DomainMatch 推荐出来
+    let mut portal = make_cipher("sub_exact", "演示门户", None);
+    portal.uris = vec!["https://portal.dev.example.test/auth/login".into()];
+    let mut registry = make_cipher("sub_other", "registry.dev.example.test", None);
+    registry.uris = vec!["https://registry.dev.example.test".into()];
+    let portal_win = TargetWindowInfo {
+        hwnd: 10031,
+        pid: 44,
+        exe_name: "chrome.exe".into(),
+        exe_path: None,
+        title: "演示门户 - Google Chrome".into(),
+        is_elevated: false,
+        is_browser: true,
+        product_name: None,
+        file_description: None,
+        browser_url: Some("https://portal.dev.example.test/auth/login".into()),
+        app_icon_data_url: None,
+    };
+    let ranked_sub = rank_ciphers_for_window(
+        &[registry.clone(), portal.clone()],
+        Some(&portal_win),
+        &[],
+        &empty_usage,
+    );
+    assert_eq!(ranked_sub[0].cipher_id, "sub_exact");
+    assert_eq!(ranked_sub[0].reason, Some(MatchReason::DomainMatch));
+    assert_eq!(ranked_sub[1].cipher_id, "sub_other");
+    assert_eq!(ranked_sub[1].reason, None);
+
     // 2c. 2 字母桌面程序 QQ.exe + PE ProductName 元数据 + wardtype:// 兼容 + 自动学习
     assert!(parse_desktop_rule("wardtype://win/QQ.exe?field=exe").is_some());
 
