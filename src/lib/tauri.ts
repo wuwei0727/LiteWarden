@@ -338,6 +338,17 @@ export interface LatestReleaseInfoDto {
   releaseUrl: string;
   publishedAt: string | null;
   notesExcerpt: string | null;
+  assetName: string | null;
+  assetUrl: string | null;
+  assetSize: number | null;
+  assetSha256: string | null;
+}
+
+export interface UpdateProgressDto {
+  stage: "downloading" | "installing" | string;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
 }
 
 export interface TargetDataDirInspectDto {
@@ -582,4 +593,9 @@ export const api = {
   logFrontendEvent: (level: "error" | "warn" | "debug", tag: string, message: string) =>
     invoke<void>("log_frontend_event", { level, tag, message }),
   checkAppUpdate: () => invoke<LatestReleaseInfoDto>("check_app_update"),
+  downloadAndInstallUpdate: (opts: {
+    url: string;
+    assetName: string;
+    expectedSha256: string | null;
+  }) => invoke<void>("download_and_install_update", opts),
 };

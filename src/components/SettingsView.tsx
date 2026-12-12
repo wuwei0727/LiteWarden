@@ -38,6 +38,7 @@ import {
   type SecuritySettingsDto,
   type TargetDataDirInspectDto,
   type TargetWindowInfo,
+  type UpdateProgressDto,
   type VaultExportFormat,
   type VaultSnapshot,
   type Win11PasskeyStatusDto,
@@ -161,6 +162,8 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<LatestReleaseInfoDto | null>(null);
   const [updateErr, setUpdateErr] = useState<string | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressDto | null>(null);
 
   useEffect(() => {
     void getVersion().then(setAppVersion).catch(() => {});
@@ -1953,7 +1956,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={updateBusy}
+                  disabled={updateBusy || installingUpdate}
                   onClick={async () => {
                     setUpdateBusy(true);
                     setUpdateErr(null);
@@ -1971,31 +1974,103 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 </Button>
               </div>
               {updateInfo && (
-                <div className="rounded-lg border border-border/70 bg-bg-subtle/40 px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-fg">
-                    {updateInfo.hasUpdate ? (
-                      <span>
-                        发现新版本 <span className="font-mono font-semibold text-primary">v{updateInfo.latestVersion}</span>
-                      </span>
-                    ) : updateInfo.notesExcerpt === "NO_RELEASE_YET" ? (
-                      <span className="text-fg-muted">
-                        暂无可用更新（当前为 v{updateInfo.currentVersion}，尚未发布线上正式版）
-                      </span>
-                    ) : (
-                      <span className="text-success">
-                        当前已是最新版本（v{updateInfo.latestVersion}）
-                      </span>
+                <div className="rounded-lg border border-border/70 bg-bg-subtle/40 px-3 py-2 text-[11px] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-fg">
+                      {updateInfo.hasUpdate ? (
+                        <span>
+                          发现新版本 <span className="font-mono font-semibold text-primary">v{updateInfo.latestVersion}</span>
+                          {updateInfo.assetSize ? (
+                            <span className="ml-1.5 text-fg-subtle">
+                              ({(updateInfo.assetSize / (1024 * 1024)).toFixed(1)} MB)
+                            </span>
+                          ) : null}
+                        </span>
+                      ) : updateInfo.notesExcerpt === "NO_RELEASE_YET" ? (
+                        <span className="text-fg-muted">
+                          暂无可用更新（当前为 v{updateInfo.currentVersion}，尚未发布线上正式版）
+                        </span>
+                      ) : (
+                        <span className="text-success">
+                          当前已是最新版本（v{updateInfo.latestVersion}）
+                        </span>
+                      )}
+                    </div>
+                    {updateInfo.hasUpdate && (
+                      <div className="flex items-center gap-1.5">
+                        {updateInfo.assetUrl && updateInfo.assetName && (
+                          <Button
+                            size="sm"
+                            disabled={installingUpdate}
+                            onClick={async () => {
+                              if (!updateInfo.assetUrl || !updateInfo.assetName) return;
+                              setInstallingUpdate(true);
+                              setUpdateErr(null);
+                              setUpdateProgress({
+                                stage: "downloading",
+                                percent: 0,
+                                downloadedBytes: 0,
+                                totalBytes: updateInfo.assetSize ?? null,
+                              });
+                              const unlisten = await listen<UpdateProgressDto>(
+                                "app-update-progress",
+                                (ev) => {
+                                  setUpdateProgress(ev.payload);
+                                },
+                              );
+                              try {
+                                await api.downloadAndInstallUpdate({
+                                  url: updateInfo.assetUrl,
+                                  assetName: updateInfo.assetName,
+                                  expectedSha256: updateInfo.assetSha256,
+                                });
+                              } catch (err) {
+                                setUpdateErr(typeof err === "string" ? err : String(err));
+                                setInstallingUpdate(false);
+                                setUpdateProgress(null);
+                              } finally {
+                                unlisten();
+                              }
+                            }}
+                          >
+                            {installingUpdate ? "正在更新..." : "立即更新并重启"}
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={installingUpdate}
+                          onClick={() => {
+                            void api.openExternalUrl(updateInfo.releaseUrl).catch(() => {});
+                          }}
+                        >
+                          手动下载
+                        </Button>
+                      </div>
                     )}
                   </div>
-                  {updateInfo.hasUpdate && (
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        void api.openExternalUrl(updateInfo.releaseUrl).catch(() => {});
-                      }}
-                    >
-                      前往下载
-                    </Button>
+                  {installingUpdate && updateProgress && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                        <span>
+                          {updateProgress.stage === "installing"
+                            ? "校验通过，正在静默安装并重启..."
+                            : `正在下载更新包... ${updateProgress.percent}%`}
+                        </span>
+                        {updateProgress.stage === "downloading" && updateProgress.totalBytes ? (
+                          <span className="font-mono">
+                            {(updateProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} /{" "}
+                            {(updateProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/60">
+                        <div
+                          className="h-full bg-primary transition-all duration-150"
+                          style={{ width: `${Math.max(4, updateProgress.percent)}%` }}
+                        />
+                      </div>
+                    </div>
                   )}
                 </div>
               )}
