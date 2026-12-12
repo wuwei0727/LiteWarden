@@ -655,6 +655,7 @@ async fn export_diagnostic_report(
 
     append_section("主程序日志 (litewarden.log.old)", &diag_log::main_log_old_path(), 64 * 1024);
     append_section("主程序日志 (litewarden.log)", &diag_log::main_log_path(), 192 * 1024);
+    append_section("自动更新日志 (litewarden-update.log)", &diag_log::update_log_path(), 32 * 1024);
 
     #[cfg(windows)]
     {
@@ -804,15 +805,57 @@ async fn download_and_install_update(
         let escaped_path = dest_path.to_string_lossy().replace('\'', "''");
         let is_msix = lower_name.ends_with(".msix");
 
-        let ps_script = if is_msix {
-            format!(
-                "$p={current_pid}; for($i=0;$i -lt 40;$i++){{ if(-not (Get-Process -Id $p -ErrorAction SilentlyContinue)){{ break }}; Start-Sleep -Milliseconds 250 }}; Add-AppxPackage -Path '{escaped_path}' -ForceApplicationShutdown; $pkg=Get-AppxPackage -Name 'com.litewarden.app' | Select-Object -First 1; if($pkg -and $pkg.PackageFamilyName){{ Start-Process 'explorer.exe' \"shell:AppsFolder\\$($pkg.PackageFamilyName)!LiteWardenApp\" }}"
-            )
+        let escaped_log = diag_log::update_log_path()
+            .to_string_lossy()
+            .replace('\'', "''");
+        let escaped_name = trimmed_name.replace('\'', "''");
+        let install_step = if is_msix {
+            "Add-AppxPackage -Path $pkgPath -ForceApplicationShutdown"
         } else {
-            format!(
-                "$p={current_pid}; for($i=0;$i -lt 40;$i++){{ if(-not (Get-Process -Id $p -ErrorAction SilentlyContinue)){{ break }}; Start-Sleep -Milliseconds 250 }}; Start-Process -FilePath '{escaped_path}'"
-            )
+            "Start-Process -FilePath $pkgPath -Wait"
         };
+
+        // 安装失败兜底：无论成功与否都重新拉起已安装的 LiteWarden（失败时即为旧版本），
+        // 并把每一步结果写入 logs/litewarden-update.log，便于诊断报告收集
+        let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$log = '__LOG__'
+$pkgPath = '__PATH__'
+function W([string]$m) {
+  try { Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') + '] ' + $m) -Encoding UTF8 } catch {}
+}
+$p = __PID__
+for ($i = 0; $i -lt 40; $i++) {
+  if (-not (Get-Process -Id $p -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 250
+}
+$ok = $false
+try {
+  W 'installing __NAME__'
+  __INSTALL__
+  $ok = $true
+  W 'install succeeded'
+} catch {
+  W ('install failed: ' + $_.Exception.Message)
+}
+try {
+  $pkg = Get-AppxPackage -Name 'com.litewarden.app' | Select-Object -First 1
+  if ($pkg -and $pkg.PackageFamilyName) {
+    Start-Process 'explorer.exe' ('shell:AppsFolder\' + $pkg.PackageFamilyName + '!LiteWardenApp')
+    W ('relaunched version ' + $pkg.Version)
+  } else {
+    W 'package not found, cannot relaunch'
+  }
+} catch {
+  W ('relaunch failed: ' + $_.Exception.Message)
+}
+if ($ok) { Remove-Item -LiteralPath $pkgPath -Force -ErrorAction SilentlyContinue }
+"#
+        .replace("__LOG__", &escaped_log)
+        .replace("__PATH__", &escaped_path)
+        .replace("__PID__", &current_pid.to_string())
+        .replace("__NAME__", &escaped_name)
+        .replace("__INSTALL__", install_step);
 
         let utf16_bytes: Vec<u8> = ps_script
             .encode_utf16()

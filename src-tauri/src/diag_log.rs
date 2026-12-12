@@ -48,6 +48,18 @@ pub fn main_log_old_path() -> PathBuf {
     current_log_dir().join("litewarden.log.old")
 }
 
+/// 应用内自动更新脚本的执行日志（由外部 PowerShell 进程追加写入）
+pub fn update_log_path() -> PathBuf {
+    let dir = current_log_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("litewarden-update.log");
+    // 超过 256 KB 时截断重写，避免长期累积
+    if file_size_or_zero(&path) > 256 * 1024 {
+        let _ = std::fs::remove_file(&path);
+    }
+    path
+}
+
 pub fn set_verbose(enabled: bool) {
     VERBOSE_ENABLED.store(enabled, Ordering::Relaxed);
 }
