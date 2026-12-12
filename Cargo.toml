@@ -2,11 +2,12 @@
 resolver = "2"
 members = [
     "crates/litewarden-core",
+    "crates/litewarden-ffi",
     "src-tauri",
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 authors = ["LiteWarden"]
 license = "MIT"
