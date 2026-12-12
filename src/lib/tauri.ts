@@ -351,6 +351,39 @@ export interface UpdateProgressDto {
   totalBytes: number | null;
 }
 
+export type ImportFormat = "browserCsv" | "bitwardenCsv" | "bitwardenJson";
+
+export interface ImportPreviewItemDto {
+  name: string;
+  username: string | null;
+  primaryUri: string | null;
+  cipherType: number;
+  hasPassword: boolean;
+  hasTotp: boolean;
+  isDuplicate: boolean;
+}
+
+export interface ImportPreviewDto {
+  cancelled: boolean;
+  filePath: string | null;
+  detectedFormat: ImportFormat | null;
+  totalCount: number;
+  duplicateCount: number;
+  items: ImportPreviewItemDto[];
+}
+
+export interface ImportProgressDto {
+  done: number;
+  total: number;
+}
+
+export interface ImportExecutionResultDto {
+  importedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  firstError: string | null;
+}
+
 export interface TargetDataDirInspectDto {
   normalizedDir: string;
   writable: boolean;
@@ -598,4 +631,11 @@ export const api = {
     assetName: string;
     expectedSha256: string | null;
   }) => invoke<void>("download_and_install_update", opts),
+  pickAndPreviewImportFile: () =>
+    invoke<ImportPreviewDto>("pick_and_preview_import_file"),
+  executeVaultImport: (opts: {
+    filePath: string;
+    folderId: string | null;
+    skipDuplicates: boolean;
+  }) => invoke<ImportExecutionResultDto>("execute_vault_import", opts),
 };

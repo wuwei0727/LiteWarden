@@ -1423,6 +1423,91 @@ pub async fn perform_create_cipher(
     })
 }
 
+pub struct BatchImportOutcome {
+    pub snapshot: Option<VaultSnapshot>,
+    pub imported_count: usize,
+    pub failed_count: usize,
+    pub first_error: Option<String>,
+}
+
+pub async fn perform_batch_import_ciphers<F>(
+    state: &AppState,
+    inputs: Vec<CipherWriteInput>,
+    mut on_progress: F,
+) -> Result<BatchImportOutcome, String>
+where
+    F: FnMut(usize, usize),
+{
+    let total = inputs.len();
+    if total == 0 {
+        return Ok(BatchImportOutcome {
+            snapshot: None,
+            imported_count: 0,
+            failed_count: 0,
+            first_error: None,
+        });
+    }
+
+    let mut ctx = prepare_authed_write(state).await?;
+    let mut raw_sync = load_cached_raw_sync(state)?;
+    let mut imported_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut first_error: Option<String> = None;
+
+    for (idx, input) in inputs.into_iter().enumerate() {
+        let payload = match encrypt_cipher_for_create(&input, &ctx.user_key) {
+            Ok(p) => p,
+            Err(e) => {
+                failed_count += 1;
+                if first_error.is_none() {
+                    first_error = Some(e.to_string());
+                }
+                on_progress(idx + 1, total);
+                continue;
+            }
+        };
+
+        let res = match ctx.client.create_cipher(&ctx.access_token, &payload).await {
+            Ok(c) => Ok(c),
+            Err(CoreError::ApiError { status: 401, .. }) => {
+                refresh_write_token(&mut ctx).await?;
+                ctx.client
+                    .create_cipher(&ctx.access_token, &payload)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+
+        match res {
+            Ok(created) => {
+                raw_sync.ciphers.push(created);
+                imported_count += 1;
+            }
+            Err(err) => {
+                failed_count += 1;
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        on_progress(idx + 1, total);
+    }
+
+    let snapshot = if imported_count > 0 {
+        Some(commit_raw_sync_mutation(state, ctx, raw_sync).await?)
+    } else {
+        None
+    };
+
+    Ok(BatchImportOutcome {
+        snapshot,
+        imported_count,
+        failed_count,
+        first_error,
+    })
+}
+
 async fn fetch_latest_raw_cipher(
     ctx: &mut AuthedWriteCtx,
     cipher_id: &str,

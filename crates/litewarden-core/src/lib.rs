@@ -2,6 +2,7 @@ pub mod api;
 pub mod crypto;
 pub mod error;
 pub mod export;
+pub mod import;
 pub mod matcher;
 pub mod models;
 pub mod passkey;
