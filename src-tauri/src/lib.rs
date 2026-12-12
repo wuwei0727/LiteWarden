@@ -127,6 +127,7 @@ use state::{
     perform_login_api_key, perform_permanent_delete_cipher, perform_rename_folder,
     perform_restore_cipher, perform_self_test_cipher_passkey, perform_set_pin,
     perform_soft_delete_cipher, perform_sync, perform_toggle_cipher_favorite, perform_unlock,
+    perform_batch_import_ciphers,
     perform_unlock_with_pin, perform_unlock_with_winhello, perform_update_cipher,
     perform_update_pin_policy,
 };
@@ -1743,16 +1744,18 @@ struct ExportBackupResultDto {
 }
 
 #[cfg(windows)]
-fn pick_save_file_path(
+fn pick_file_dialog_path(
     owner_hwnd: Option<isize>,
     default_name: &str,
     filter_spec: &str,
     def_ext_str: &str,
     dialog_title: &str,
+    is_save: bool,
 ) -> Option<std::path::PathBuf> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Controls::Dialogs::{
-        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+        OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     use windows::core::{PCWSTR, PWSTR};
 
@@ -1762,6 +1765,12 @@ fn pick_save_file_path(
     let filter: Vec<u16> = filter_spec.encode_utf16().collect();
     let def_ext: Vec<u16> = def_ext_str.encode_utf16().collect();
     let title: Vec<u16> = dialog_title.encode_utf16().collect();
+
+    let flags = if is_save {
+        OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    } else {
+        OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    };
 
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -1773,11 +1782,17 @@ fn pick_save_file_path(
         nMaxFile: file_buf.len() as u32,
         lpstrTitle: PCWSTR(title.as_ptr()),
         lpstrDefExt: PCWSTR(def_ext.as_ptr()),
-        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        Flags: flags,
         ..Default::default()
     };
 
-    let ok = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
+    let ok = unsafe {
+        if is_save {
+            GetSaveFileNameW(&mut ofn).as_bool()
+        } else {
+            GetOpenFileNameW(&mut ofn).as_bool()
+        }
+    };
     if !ok {
         return None;
     }
@@ -1788,6 +1803,210 @@ fn pick_save_file_path(
     } else {
         Some(std::path::PathBuf::from(path_str))
     }
+}
+
+#[cfg(windows)]
+fn pick_save_file_path(
+    owner_hwnd: Option<isize>,
+    default_name: &str,
+    filter_spec: &str,
+    def_ext_str: &str,
+    dialog_title: &str,
+) -> Option<std::path::PathBuf> {
+    pick_file_dialog_path(
+        owner_hwnd,
+        default_name,
+        filter_spec,
+        def_ext_str,
+        dialog_title,
+        true,
+    )
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportPreviewItemDto {
+    name: String,
+    username: Option<String>,
+    primary_uri: Option<String>,
+    cipher_type: u8,
+    has_password: bool,
+    has_totp: bool,
+    is_duplicate: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportPreviewDto {
+    cancelled: bool,
+    file_path: Option<String>,
+    detected_format: Option<litewarden_core::import::ImportFormat>,
+    total_count: usize,
+    duplicate_count: usize,
+    items: Vec<ImportPreviewItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportProgressDto {
+    done: usize,
+    total: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportExecutionResultDto {
+    imported_count: usize,
+    skipped_count: usize,
+    failed_count: usize,
+    first_error: Option<String>,
+}
+
+#[tauri::command]
+async fn pick_and_preview_import_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ImportPreviewDto, String> {
+    #[cfg(windows)]
+    let owner_hwnd = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner_hwnd: Option<isize> = None;
+
+    #[cfg(windows)]
+    let chosen_path = tokio::task::spawn_blocking(move || {
+        pick_file_dialog_path(
+            owner_hwnd,
+            "",
+            "密码导入文件 (*.csv;*.json)\0*.csv;*.json\0CSV 文件 (*.csv)\0*.csv\0JSON 文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0",
+            "csv\0",
+            "选择要导入的密码文件\0",
+            false,
+        )
+    })
+    .await
+    .map_err(|e| format!("打开文件选择框失败: {e}"))?;
+
+    #[cfg(not(windows))]
+    let chosen_path: Option<std::path::PathBuf> = {
+        let _ = owner_hwnd;
+        return Err("当前平台暂不支持文件导入".into());
+    };
+
+    let Some(path) = chosen_path else {
+        return Ok(ImportPreviewDto {
+            cancelled: true,
+            file_path: None,
+            detected_format: None,
+            total_count: 0,
+            duplicate_count: 0,
+            items: vec![],
+        });
+    };
+
+    let existing_ciphers = {
+        let guard = state.session.lock().await;
+        let session = guard.as_ref().ok_or_else(|| "请先解锁密码库后再导入".to_string())?;
+        session.snapshot.ciphers.clone()
+    };
+
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取导入文件失败（请确认文件为 UTF-8 编码）: {e}"))?;
+    let parsed = litewarden_core::import::parse_import_content(&raw, &existing_ciphers)
+        .map_err(|e| e.to_string())?;
+
+    let duplicate_count = parsed.entries.iter().filter(|e| e.is_duplicate).count();
+    let total_count = parsed.entries.len();
+    let items = parsed
+        .entries
+        .iter()
+        .take(100)
+        .map(|e| ImportPreviewItemDto {
+            name: e.input.name.clone(),
+            username: e.input.username.clone(),
+            primary_uri: e.primary_uri.clone(),
+            cipher_type: e.input.cipher_type,
+            has_password: e
+                .input
+                .password
+                .as_deref()
+                .map(|p| !p.is_empty())
+                .unwrap_or(false),
+            has_totp: e.input.totp_secret.is_some(),
+            is_duplicate: e.is_duplicate,
+        })
+        .collect();
+
+    Ok(ImportPreviewDto {
+        cancelled: false,
+        file_path: Some(path.to_string_lossy().into_owned()),
+        detected_format: Some(parsed.format),
+        total_count,
+        duplicate_count,
+        items,
+    })
+}
+
+#[tauri::command]
+async fn execute_vault_import(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    file_path: String,
+    folder_id: Option<String>,
+    skip_duplicates: bool,
+) -> Result<ImportExecutionResultDto, String> {
+    let existing_ciphers = {
+        let guard = state.session.lock().await;
+        let session = guard.as_ref().ok_or_else(|| "请先解锁密码库后再导入".to_string())?;
+        session.snapshot.ciphers.clone()
+    };
+
+    let raw = std::fs::read_to_string(&file_path)
+        .map_err(|e| format!("读取导入文件失败: {e}"))?;
+    let parsed = litewarden_core::import::parse_import_content(&raw, &existing_ciphers)
+        .map_err(|e| e.to_string())?;
+
+    let target_folder = folder_id.filter(|s| !s.trim().is_empty());
+    let mut skipped_count = 0usize;
+    let mut inputs = Vec::with_capacity(parsed.entries.len());
+
+    for mut entry in parsed.entries {
+        if skip_duplicates && entry.is_duplicate {
+            skipped_count += 1;
+            continue;
+        }
+        entry.input.folder_id = target_folder.clone();
+        inputs.push(entry.input);
+    }
+
+    let app_for_emit = app.clone();
+    let outcome = perform_batch_import_ciphers(&state, inputs, |done, total| {
+        if done == total || done % 3 == 0 {
+            let _ = app_for_emit.emit("vault-import-progress", ImportProgressDto { done, total });
+        }
+    })
+    .await?;
+
+    if let Some(snapshot) = outcome.snapshot {
+        let _ = app.emit("vault-synced", &snapshot);
+    }
+
+    diag_log::info(
+        "import",
+        &format!(
+            "imported={} skipped={} failed={}",
+            outcome.imported_count, skipped_count, outcome.failed_count
+        ),
+    );
+
+    Ok(ImportExecutionResultDto {
+        imported_count: outcome.imported_count,
+        skipped_count,
+        failed_count: outcome.failed_count,
+        first_error: outcome.first_error,
+    })
 }
 
 #[cfg(windows)]
@@ -3195,6 +3414,8 @@ pub fn run() {
             log_frontend_event,
             check_app_update,
             download_and_install_update,
+            pick_and_preview_import_file,
+            execute_vault_import,
         ])
         .build(tauri::generate_context!())
         .expect("启动 LiteWarden 桌面端失败")

@@ -21,6 +21,7 @@ import {
   Shield,
   Sun,
   Trash2,
+  Upload,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -33,6 +34,8 @@ import {
   type DesktopBehaviorDto,
   type DiagnosticLogStatusDto,
   type HotkeyStatusDto,
+  type ImportPreviewDto,
+  type ImportProgressDto,
   type LatestReleaseInfoDto,
   type PinStatusDto,
   type SecuritySettingsDto,
@@ -164,6 +167,13 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [updateErr, setUpdateErr] = useState<string | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressDto | null>(null);
+  const [importPreview, setImportPreview] = useState<ImportPreviewDto | null>(null);
+  const [importFolderId, setImportFolderId] = useState<string>("");
+  const [importSkipDup, setImportSkipDup] = useState(true);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importProgress, setImportProgress] = useState<ImportProgressDto | null>(null);
+  const [importMsg, setImportMsg] = useState<string | null>(null);
+  const [importErr, setImportErr] = useState<string | null>(null);
 
   useEffect(() => {
     void getVersion().then(setAppVersion).catch(() => {});
@@ -1933,6 +1943,202 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
 
           {exportMsg && <div className="text-[11px] text-success break-all">{exportMsg}</div>}
           {exportErr && <div className="text-[11px] text-danger">{exportErr}</div>}
+        </section>
+
+        {/* 导入密码向导 */}
+        <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5 font-medium text-fg">
+                <Upload className="h-4 w-4 text-primary" />
+                导入密码（Chrome / Edge CSV / Bitwarden JSON）
+              </div>
+              <p className="mt-0.5 text-[11px] text-fg-muted">
+                从浏览器导出的 CSV 或 Bitwarden 明文 JSON 批量导入条目，支持预览、去重与指定分组。
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={importBusy}
+              onClick={async () => {
+                setImportErr(null);
+                setImportMsg(null);
+                try {
+                  const preview = await api.pickAndPreviewImportFile();
+                  if (!preview.cancelled) {
+                    setImportPreview(preview);
+                  }
+                } catch (err) {
+                  setImportErr(typeof err === "string" ? err : String(err));
+                }
+              }}
+            >
+              <Upload className="h-3.5 w-3.5" />
+              {importPreview ? "重新选择文件" : "选择文件并预览"}
+            </Button>
+          </div>
+
+          {importPreview && importPreview.filePath && (
+            <div className="rounded-lg border border-border/80 bg-bg-subtle/40 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-2">
+                  <Badge variant="primary">
+                    {importPreview.detectedFormat === "browserCsv"
+                      ? "浏览器 CSV"
+                      : importPreview.detectedFormat === "bitwardenCsv"
+                        ? "Bitwarden CSV"
+                        : "Bitwarden JSON"}
+                  </Badge>
+                  <span className="text-fg">
+                    共识别 <span className="font-semibold">{importPreview.totalCount}</span> 条
+                    {importPreview.duplicateCount > 0 && (
+                      <span className="text-amber ml-1">
+                        （含 {importPreview.duplicateCount} 条疑似重复）
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={importBusy}
+                  onClick={() => setImportPreview(null)}
+                  className="text-fg-subtle hover:text-fg cursor-pointer"
+                >
+                  清除预览
+                </button>
+              </div>
+
+              <div className="max-h-40 overflow-y-auto rounded-md border border-border/70 bg-bg divide-y divide-border/50">
+                {importPreview.items.map((item, idx) => (
+                  <div
+                    key={`${item.name}-${idx}`}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium text-fg">{item.name}</div>
+                      <div className="truncate text-fg-subtle">
+                        {item.username || "无账号"}
+                        {item.primaryUri ? ` · ${item.primaryUri}` : ""}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {item.hasTotp && <Badge variant="default">2FA</Badge>}
+                      {item.isDuplicate && <Badge variant="amber">重复</Badge>}
+                    </div>
+                  </div>
+                ))}
+                {importPreview.totalCount > importPreview.items.length && (
+                  <div className="px-2.5 py-1.5 text-center text-[10px] text-fg-subtle">
+                    仅预览前 {importPreview.items.length} 条，共 {importPreview.totalCount} 条
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 items-center">
+                <label className="flex items-center gap-1.5 text-[11px] text-fg-muted cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={importSkipDup}
+                    disabled={importBusy}
+                    onChange={(e) => setImportSkipDup(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-primary"
+                  />
+                  <span>跳过库中已存在的重复账号</span>
+                </label>
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0 text-[11px] text-fg-muted">目标分组</span>
+                  <select
+                    value={importFolderId}
+                    disabled={importBusy}
+                    onChange={(e) => setImportFolderId(e.target.value)}
+                    className="h-7 flex-1 rounded-md border border-border bg-bg px-2 text-[11px] text-fg focus:outline-none"
+                  >
+                    <option value="">不指定分组（未分组）</option>
+                    {snapshot.folders.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {importBusy && importProgress && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                    <span>正在加密并同步到密码库...</span>
+                    <span className="font-mono">
+                      {importProgress.done} / {importProgress.total}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/60">
+                    <div
+                      className="h-full bg-primary transition-all duration-150"
+                      style={{
+                        width: `${Math.max(4, Math.round((importProgress.done / Math.max(1, importProgress.total)) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <span className="text-[10px] text-fg-subtle">
+                  提示：导入明文 CSV 后请记得及时彻底删除原文件。
+                </span>
+                {(() => {
+                  const effectiveCount = importSkipDup
+                    ? Math.max(0, importPreview.totalCount - importPreview.duplicateCount)
+                    : importPreview.totalCount;
+                  return (
+                    <Button
+                      size="sm"
+                      disabled={importBusy || effectiveCount === 0}
+                      onClick={async () => {
+                        if (!importPreview.filePath) return;
+                        setImportBusy(true);
+                        setImportErr(null);
+                        setImportMsg(null);
+                        setImportProgress({ done: 0, total: effectiveCount });
+                        const unlisten = await listen<ImportProgressDto>(
+                          "vault-import-progress",
+                          (ev) => setImportProgress(ev.payload),
+                        );
+                        try {
+                          const res = await api.executeVaultImport({
+                            filePath: importPreview.filePath,
+                            folderId: importFolderId || null,
+                            skipDuplicates: importSkipDup,
+                          });
+                          setImportPreview(null);
+                          setImportMsg(
+                            `导入完成：成功 ${res.importedCount} 条` +
+                              (res.skippedCount > 0 ? `，跳过重复 ${res.skippedCount} 条` : "") +
+                              (res.failedCount > 0 ? `，失败 ${res.failedCount} 条` : ""),
+                          );
+                          if (res.firstError) {
+                            setImportErr(`部分条目失败：${res.firstError}`);
+                          }
+                        } catch (err) {
+                          setImportErr(typeof err === "string" ? err : String(err));
+                        } finally {
+                          unlisten();
+                          setImportBusy(false);
+                          setImportProgress(null);
+                        }
+                      }}
+                    >
+                      {importBusy ? "正在导入..." : `确认导入（${effectiveCount} 条）`}
+                    </Button>
+                  );
+                })()}
+              </div>
+            </div>
+          )}
+
+          {importMsg && <div className="text-[11px] text-success break-all">{importMsg}</div>}
+          {importErr && <div className="text-[11px] text-danger break-all">{importErr}</div>}
         </section>
           </div>
         )}
