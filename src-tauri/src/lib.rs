@@ -708,6 +708,145 @@ async fn check_app_update() -> Result<litewarden_core::api::LatestReleaseInfo, S
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct UpdateProgressDto {
+    stage: String,
+    percent: u8,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: tauri::AppHandle,
+    url: String,
+    asset_name: String,
+    expected_sha256: Option<String>,
+) -> Result<(), String> {
+    let trimmed_name = asset_name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.contains(['/', '\\'])
+        || trimmed_name.contains("..")
+    {
+        return Err("无效的安装包文件名".into());
+    }
+    let lower_name = trimmed_name.to_ascii_lowercase();
+    if !lower_name.ends_with(".msix") && !lower_name.ends_with(".exe") {
+        return Err("不支持的安装包格式".into());
+    }
+
+    let temp_dir = std::env::temp_dir().join("litewarden-update");
+    let dest_path = temp_dir.join(trimmed_name);
+
+    let _ = app.emit(
+        "app-update-progress",
+        UpdateProgressDto {
+            stage: "downloading".into(),
+            percent: 0,
+            downloaded_bytes: 0,
+            total_bytes: None,
+        },
+    );
+
+    let mut last_emitted_pct: i16 = -1;
+    let mut last_emitted_bytes: u64 = 0;
+    let app_for_emit = app.clone();
+
+    litewarden_core::api::download_release_asset(
+        &url,
+        &dest_path,
+        expected_sha256.as_deref(),
+        env!("CARGO_PKG_VERSION"),
+        |downloaded, total| {
+            let pct: u8 = match total {
+                Some(t) if t > 0 => ((downloaded.saturating_mul(100)) / t).min(100) as u8,
+                _ => 0,
+            };
+            let should_emit = i16::from(pct) != last_emitted_pct
+                || downloaded.saturating_sub(last_emitted_bytes) >= 128 * 1024;
+            if should_emit {
+                last_emitted_pct = i16::from(pct);
+                last_emitted_bytes = downloaded;
+                let _ = app_for_emit.emit(
+                    "app-update-progress",
+                    UpdateProgressDto {
+                        stage: "downloading".into(),
+                        percent: pct,
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                    },
+                );
+            }
+        },
+    )
+    .await
+    .map_err(|e| {
+        diag_log::warn("update", &format!("download_release_asset failed: {e}"));
+        e
+    })?;
+
+    let _ = app.emit(
+        "app-update-progress",
+        UpdateProgressDto {
+            stage: "installing".into(),
+            percent: 100,
+            downloaded_bytes: 0,
+            total_bytes: None,
+        },
+    );
+
+    #[cfg(windows)]
+    {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let current_pid = std::process::id();
+        let escaped_path = dest_path.to_string_lossy().replace('\'', "''");
+        let is_msix = lower_name.ends_with(".msix");
+
+        let ps_script = if is_msix {
+            format!(
+                "$p={current_pid}; for($i=0;$i -lt 40;$i++){{ if(-not (Get-Process -Id $p -ErrorAction SilentlyContinue)){{ break }}; Start-Sleep -Milliseconds 250 }}; Add-AppxPackage -Path '{escaped_path}' -ForceApplicationShutdown; $pkg=Get-AppxPackage -Name 'com.litewarden.app' | Select-Object -First 1; if($pkg -and $pkg.PackageFamilyName){{ Start-Process 'explorer.exe' \"shell:AppsFolder\\$($pkg.PackageFamilyName)!LiteWardenApp\" }}"
+            )
+        } else {
+            format!(
+                "$p={current_pid}; for($i=0;$i -lt 40;$i++){{ if(-not (Get-Process -Id $p -ErrorAction SilentlyContinue)){{ break }}; Start-Sleep -Milliseconds 250 }}; Start-Process -FilePath '{escaped_path}'"
+            )
+        };
+
+        let utf16_bytes: Vec<u8> = ps_script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let encoded = BASE64.encode(&utf16_bytes);
+
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("启动更新安装程序失败: {e}"))?;
+
+        diag_log::info("update", &format!("updater launched for {trimmed_name}, exiting app"));
+        request_app_exit(&app);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = dest_path;
+        Err("当前平台暂不支持应用内自动安装更新".into())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct HotkeyStatusDto {
     registered: bool,
     shortcut: String,
@@ -3012,6 +3151,7 @@ pub fn run() {
             export_diagnostic_report,
             log_frontend_event,
             check_app_update,
+            download_and_install_update,
         ])
         .build(tauri::generate_context!())
         .expect("启动 LiteWarden 桌面端失败")

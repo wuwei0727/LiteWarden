@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -21,6 +22,7 @@ import {
   EyeOff,
   FileText,
   Fingerprint,
+  GripHorizontal,
   KeyRound,
   Loader2,
   Lock,
@@ -876,25 +878,33 @@ export function QuickAccessWindow() {
     </div>
   );
 
+  const handleWindowDragMouseDown = useCallback((e: ReactMouseEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (
+      targetEl?.closest(
+        "button, input, textarea, select, a, label, [role='button'], [data-no-drag='true']",
+      )
+    ) {
+      return;
+    }
+    e.preventDefault();
+    void getCurrentWebviewWindow().startDragging();
+  }, []);
+
   return (
     <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-border-strong bg-surface/95 text-fg shadow-2xl backdrop-blur-xl">
-      {/* 锁定或未登录态保留轻便拖动条；已解锁态直接融合进搜索顶栏 */}
-      {ctx?.status !== "unlocked" && (
-        <div
-          data-tauri-drag-region
-          onMouseDown={(e) => {
-            if (e.button === 0 && !(e.target as HTMLElement).closest("button")) {
-              void getCurrentWebviewWindow().startDragging();
-            }
-          }}
-          className="flex cursor-grab active:cursor-grabbing select-none items-center justify-between gap-2 border-b border-border/70 px-3.5 py-2 text-xs"
-        >
-          <div className="pointer-events-none flex min-w-0 items-center gap-2">
-            {renderTargetPill(isSmall)}
-          </div>
-          {renderWindowControls()}
+      {/* 全状态统一的顶部拖动标题条：抓手 + 目标窗口胶囊 + 钉住/关闭 */}
+      <div
+        onMouseDown={handleWindowDragMouseDown}
+        className="flex h-8 shrink-0 cursor-grab active:cursor-grabbing select-none items-center justify-between gap-2 border-b border-border/70 bg-surface-muted/35 px-3 text-xs"
+      >
+        <div className="pointer-events-none flex min-w-0 items-center gap-2">
+          <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
+          {renderTargetPill(winWidth < 700)}
         </div>
-      )}
+        {renderWindowControls()}
+      </div>
 
       {/* UIPI 管理员提权窗口提醒 */}
       {target?.isElevated && (
@@ -1026,15 +1036,10 @@ export function QuickAccessWindow() {
         </div>
       ) : (
         <>
-          {/* 融合式搜索顶栏（按住空白区可拖动窗口，窄窗下自动把目标胶囊折到第二行） */}
+          {/* 精简搜索栏（空白区也支持拖动窗口） */}
           <div
-            data-tauri-drag-region
-            onMouseDown={(e) => {
-              if (e.button === 0 && !(e.target as HTMLElement).closest("button, input")) {
-                void getCurrentWebviewWindow().startDragging();
-              }
-            }}
-            className="shrink-0 space-y-2 border-b border-border/70 px-3.5 py-2.5 select-none"
+            onMouseDown={handleWindowDragMouseDown}
+            className="shrink-0 border-b border-border/70 px-3.5 py-2 select-none"
           >
             <div className="flex min-w-0 items-center gap-2">
               <Search className="h-4 w-4 shrink-0 text-fg-subtle" />
@@ -1062,7 +1067,6 @@ export function QuickAccessWindow() {
                   <X className="h-3.5 w-3.5" />
                 </button>
               )}
-              {!isSmall && renderTargetPill(winWidth < 700)}
               <Button
                 type="button"
                 size="sm"
@@ -1093,14 +1097,7 @@ export function QuickAccessWindow() {
                 )}
               </Button>
               {busy && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />}
-              {renderWindowControls()}
             </div>
-            {isSmall && (
-              <div className="flex items-center justify-between gap-2">
-                {renderTargetPill(true)}
-                <span className="shrink-0 text-[11px] text-fg-subtle">点条目右侧 › 看详情</span>
-              </div>
-            )}
           </div>
 
           {/* 提示或错误条 */}
@@ -1418,8 +1415,11 @@ export function QuickAccessWindow() {
             )}
           </div>
 
-          {/* 精简底栏：主拆分按钮 + 偏好齿轮气泡 + 极简快捷键提示 */}
-          <div className="relative flex min-h-11 shrink-0 items-center justify-between gap-2 border-t border-border/70 bg-surface-muted/30 px-3.5 py-2">
+          {/* 精简底栏：主拆分按钮 + 偏好齿轮气泡 + 极简快捷键提示（空白处也支持拖动） */}
+          <div
+            onMouseDown={handleWindowDragMouseDown}
+            className="relative flex min-h-11 shrink-0 cursor-grab active:cursor-grabbing select-none items-center justify-between gap-2 border-t border-border/70 bg-surface-muted/30 px-3.5 py-2"
+          >
             <div className="relative flex items-center gap-2">
               <div className="inline-flex overflow-hidden rounded-xl shadow-sm">
                 <Button

@@ -624,6 +624,19 @@ pub struct LatestReleaseInfo {
     pub release_url: String,
     pub published_at: Option<String>,
     pub notes_excerpt: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub asset_size: Option<u64>,
+    pub asset_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GithubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -632,6 +645,52 @@ struct GithubReleaseApiResponse {
     html_url: String,
     published_at: Option<String>,
     body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubReleaseAsset>,
+}
+
+fn normalize_sha256_digest(raw: Option<&str>) -> Option<String> {
+    let val = raw?.trim();
+    let hex = val
+        .strip_prefix("sha256:")
+        .or_else(|| val.strip_prefix("SHA256:"))
+        .unwrap_or(val)
+        .trim();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn select_preferred_release_asset(assets: &[GithubReleaseAsset]) -> Option<&GithubReleaseAsset> {
+    assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".msix"))
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("LiteWarden_Setup.exe"))
+        })
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        })
+}
+
+pub fn is_allowed_release_download_url(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "github.com" || lower.ends_with(".githubusercontent.com")
 }
 
 fn parse_semver_parts(raw: &str) -> Vec<u64> {
@@ -690,6 +749,10 @@ pub async fn fetch_latest_github_release(
             release_url: format!("https://github.com/{repo}/releases"),
             published_at: None,
             notes_excerpt: Some("NO_RELEASE_YET".to_string()),
+            asset_name: None,
+            asset_url: None,
+            asset_size: None,
+            asset_sha256: None,
         });
     }
     if !status.is_success() {
@@ -716,6 +779,12 @@ pub async fn fetch_latest_github_release(
         })
         .filter(|s| !s.is_empty());
 
+    let preferred_asset = select_preferred_release_asset(&payload.assets);
+    let asset_name = preferred_asset.map(|a| a.name.clone());
+    let asset_url = preferred_asset.map(|a| a.browser_download_url.clone());
+    let asset_size = preferred_asset.map(|a| a.size);
+    let asset_sha256 = preferred_asset.and_then(|a| normalize_sha256_digest(a.digest.as_deref()));
+
     Ok(LatestReleaseInfo {
         current_version: current_version.to_string(),
         latest_version: latest_clean,
@@ -723,12 +792,93 @@ pub async fn fetch_latest_github_release(
         release_url: payload.html_url,
         published_at: payload.published_at,
         notes_excerpt,
+        asset_name,
+        asset_url,
+        asset_size,
+        asset_sha256,
     })
+}
+
+pub async fn download_release_asset<F>(
+    url: &str,
+    dest_path: &std::path::Path,
+    expected_sha256: Option<&str>,
+    current_version: &str,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    use sha2::Digest;
+    use std::io::Write;
+
+    if !is_allowed_release_download_url(url) {
+        return Err("下载地址不在允许的 GitHub 域名白名单内".into());
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建临时下载目录失败: {e}"))?;
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+    let mut resp = client
+        .get(url)
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("LiteWarden/{current_version}"),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("下载安装包请求失败: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("下载安装包失败（HTTP {}）", status.as_u16()));
+    }
+
+    let total = resp.content_length();
+    let mut file = std::fs::File::create(dest_path)
+        .map_err(|e| format!("创建安装包临时文件失败: {e}"))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut downloaded: u64 = 0;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取安装包数据流失败: {e}"))?
+    {
+        file.write_all(&chunk)
+            .map_err(|e| format!("写入安装包失败: {e}"))?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+        on_progress(downloaded, total);
+    }
+    file.flush()
+        .map_err(|e| format!("刷新安装包文件缓冲失败: {e}"))?;
+    drop(file);
+
+    if let Some(expected) = normalize_sha256_digest(expected_sha256) {
+        let actual = data_encoding::HEXLOWER.encode(&hasher.finalize());
+        if actual != expected {
+            let _ = std::fs::remove_file(dest_path);
+            return Err("安装包 SHA-256 校验失败，已终止更新".into());
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BitwardenClient, is_newer_version};
+    use super::{
+        BitwardenClient, GithubReleaseAsset, is_allowed_release_download_url, is_newer_version,
+        normalize_sha256_digest, select_preferred_release_asset,
+    };
     use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 
     #[test]
@@ -766,5 +916,39 @@ mod tests {
         assert!(!is_newer_version("0.1.2", "v0.1.2"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
         assert!(is_newer_version("0.1.1", "0.1.1.1"));
+    }
+
+    #[test]
+    fn preferred_asset_and_url_checks() {
+        let assets = vec![
+            GithubReleaseAsset {
+                name: "LiteWardenSelfSigned.cer".into(),
+                browser_download_url: "https://github.com/wuwei0727/LiteWarden/releases/download/v0.1.2/LiteWardenSelfSigned.cer".into(),
+                size: 1024,
+                digest: None,
+            },
+            GithubReleaseAsset {
+                name: "LiteWarden_Setup.exe".into(),
+                browser_download_url: "https://github.com/wuwei0727/LiteWarden/releases/download/v0.1.2/LiteWarden_Setup.exe".into(),
+                size: 8_000_000,
+                digest: None,
+            },
+            GithubReleaseAsset {
+                name: "LiteWarden_0.1.2_x64.msix".into(),
+                browser_download_url: "https://github.com/wuwei0727/LiteWarden/releases/download/v0.1.2/LiteWarden_0.1.2_x64.msix".into(),
+                size: 7_500_000,
+                digest: Some("sha256:8E3C195601668A2DC334BE11E44E1C3AF808D0D560262D89CBEB070D443FDC88".into()),
+            },
+        ];
+        let picked = select_preferred_release_asset(&assets).unwrap();
+        assert_eq!(picked.name, "LiteWarden_0.1.2_x64.msix");
+        assert_eq!(
+            normalize_sha256_digest(picked.digest.as_deref()),
+            Some("8e3c195601668a2dc334be11e44e1c3af808d0d560262d89cbeb070d443fdc88".into())
+        );
+        assert!(is_allowed_release_download_url(&picked.browser_download_url));
+        assert!(is_allowed_release_download_url("https://objects.githubusercontent.com/abc/file.msix"));
+        assert!(!is_allowed_release_download_url("http://github.com/a/b"));
+        assert!(!is_allowed_release_download_url("https://evil.example.com/file.msix"));
     }
 }
