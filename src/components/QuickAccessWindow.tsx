@@ -13,7 +13,6 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
   AlertTriangle,
   ArrowLeft,
-  ChevronDown,
   ChevronRight,
   Clock,
   CornerDownLeft,
@@ -31,6 +30,7 @@ import {
   PinOff,
   Plus,
   Search,
+  Send,
   Settings,
   ShieldCheck,
   Star,
@@ -246,6 +246,13 @@ const FILL_MODE_LABELS: Record<FillMode, string> = {
   totp: "仅填 2FA",
 };
 
+const FILL_ACTIONS = [
+  { mode: "smart", icon: CornerDownLeft, shortcut: "Enter" },
+  { mode: "submit", icon: Send, shortcut: "Ctrl+Enter" },
+  { mode: "password", icon: KeyRound, shortcut: "Ctrl+P" },
+  { mode: "totp", icon: Clock, shortcut: "Ctrl+T" },
+] as const;
+
 export function QuickAccessWindow() {
   const [ctx, setCtx] = useState<QuickAccessContextDto | null>(null);
   const [query, setQuery] = useState("");
@@ -274,7 +281,6 @@ export function QuickAccessWindow() {
   );
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(false);
   const [defaultFillMode, setDefaultFillMode] = useState<FillMode>("smart");
-  const [fillMenuOpen, setFillMenuOpen] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [qaListWidth, setQaListWidth] = useState<number>(() => {
     try {
@@ -334,7 +340,6 @@ export function QuickAccessWindow() {
       setQuickSaveOpen(false);
       setEditingCipher(null);
       setNarrowDetailOpen(false);
-      setFillMenuOpen(false);
       setPrefsOpen(false);
       window.setTimeout(() => {
         if (next.status === "unlocked") {
@@ -548,7 +553,7 @@ export function QuickAccessWindow() {
     async (_key: string, value: string, sensitive: boolean, label: string, hideAfter = false) => {
       if (!value) {
         showTempNotice(`该条目没有可复制的${label}`);
-        return;
+        return false;
       }
       try {
         await api.copySecret(value, sensitive);
@@ -557,8 +562,10 @@ export function QuickAccessWindow() {
         } else {
           showTempNotice(`已复制${label}`);
         }
+        return true;
       } catch (err) {
         setError(typeof err === "string" ? err : String(err));
+        return false;
       }
     },
     [showTempNotice],
@@ -696,6 +703,13 @@ export function QuickAccessWindow() {
 
       if (ctx?.status !== "unlocked" || quickSaveOpen || editingCipher) return;
 
+      if (
+        e.key === "Enter" &&
+        !e.ctrlKey &&
+        e.target instanceof Element &&
+        e.target.closest("[data-fill-actions] button, [data-fill-actions] input")
+      ) return;
+
       const keyLower = e.key.toLowerCase();
 
       if (e.key === "ArrowDown") {
@@ -799,6 +813,8 @@ export function QuickAccessWindow() {
   };
 
   const target = ctx?.target;
+  const listFillMode =
+    defaultFillMode === "totp" && !activeCipher?.hasTotp ? "smart" : defaultFillMode;
   const targetHost = useMemo(() => {
     if (!target?.browserUrl) return null;
     return extractPrimaryHost([target.browserUrl]);
@@ -1181,7 +1197,7 @@ export function QuickAccessWindow() {
                         }}
                         onDoubleClick={() => {
                           setSelectedIndex(idx);
-                          void runFill(defaultFillMode);
+                          void runFill(listFillMode);
                         }}
                         className={`relative flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer select-none ${
                           selected
@@ -1262,9 +1278,9 @@ export function QuickAccessWindow() {
                               disabled={busy || target?.isElevated}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                void runFill(defaultFillMode);
+                                void runFill(listFillMode);
                               }}
-                              title="立即自动填充 (Enter)"
+                              title={FILL_MODE_LABELS[listFillMode]}
                               className="flex items-center gap-0.5 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary hover:bg-primary/25 cursor-pointer disabled:opacity-40"
                             >
                               <CornerDownLeft className="h-2.5 w-2.5" />
@@ -1349,6 +1365,7 @@ export function QuickAccessWindow() {
                     />
                   ) : activeCipher ? (
                     <CipherDetail
+                      key={activeCipher.id}
                       compactQuick
                       cipher={activeCipher}
                       accountEmail={ctx?.email}
@@ -1415,104 +1432,71 @@ export function QuickAccessWindow() {
             )}
           </div>
 
-          {/* 精简底栏：主拆分按钮 + 偏好齿轮气泡 + 极简快捷键提示（空白处也支持拖动） */}
           <div
+            data-fill-actions
             onMouseDown={handleWindowDragMouseDown}
-            className="relative flex min-h-11 shrink-0 cursor-grab active:cursor-grabbing select-none items-center justify-between gap-2 border-t border-border/70 bg-surface-muted/30 px-3.5 py-2"
+            className="flex shrink-0 cursor-grab select-none items-center justify-between gap-2 border-t border-border/70 bg-surface-muted/30 px-3 py-2 active:cursor-grabbing"
           >
-            <div className="relative flex items-center gap-2">
-              <div className="inline-flex overflow-hidden rounded-xl shadow-sm">
+            <div
+              role="group"
+              aria-label="快捷填充操作"
+              className="flex flex-1 flex-wrap items-center gap-1.5"
+            >
+              {FILL_ACTIONS.map(({ mode, icon: Icon, shortcut }) => {
+                if (mode === "totp" && !activeCipher?.hasTotp) return null;
+                return (
+                  <Button
+                    key={mode}
+                    size="sm"
+                    variant={mode === listFillMode ? "default" : "outline"}
+                    disabled={busy || target?.isElevated || activeCipher?.cipherType !== 1}
+                    title={`${FILL_MODE_LABELS[mode]} (${shortcut})`}
+                    aria-pressed={mode === listFillMode}
+                    onClick={() => {
+                      setPrefsOpen(false);
+                      setDefaultFillMode(mode);
+                      void runFill(mode);
+                    }}
+                    className="h-7 gap-1.5 rounded-lg px-2"
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {FILL_MODE_LABELS[mode]}
+                  </Button>
+                );
+              })}
+              {target && !target.isBrowser && activeItem?.reason !== "remembered" && (
                 <Button
                   size="sm"
-                  variant={
-                    target?.isElevated || activeCipher?.cipherType !== 1 ? "secondary" : "default"
-                  }
-                  disabled={
-                    !activeItem ||
-                    busy ||
-                    target?.isElevated ||
-                    (defaultFillMode !== "totp" && activeCipher?.cipherType !== 1) ||
-                    (defaultFillMode === "totp" && !activeCipher?.hasTotp)
-                  }
-                  onClick={() => void runFill(defaultFillMode)}
-                  className="h-7 rounded-none rounded-l-xl px-3 text-xs"
-                >
-                  <span>{FILL_MODE_LABELS[defaultFillMode]}</span>
-                  <kbd className="ml-1 rounded bg-black/20 px-1 py-0.2 font-mono text-[10px]">
-                    ↵
-                  </kbd>
-                </Button>
-                <button
-                  type="button"
+                  variant="ghost"
+                  disabled={!activeItem || busy}
+                  title="记住当前软件推荐 (Ctrl+B)"
                   onClick={() => {
                     setPrefsOpen(false);
-                    setFillMenuOpen((v) => !v);
+                    void runBindTarget();
                   }}
-                  aria-label="切换填充模式"
-                  className="flex h-7 items-center border-l border-white/15 bg-primary/90 px-1.5 text-primary-fg hover:bg-primary cursor-pointer"
+                  className="h-7 gap-1.5 rounded-lg px-2"
                 >
-                  <ChevronDown className="h-3.5 w-3.5" />
-                </button>
-              </div>
-
-              {fillMenuOpen && (
-                <div className="absolute bottom-10 left-0 z-30 w-44 rounded-xl border border-border-strong bg-surface p-1 text-xs shadow-2xl">
-                  {(["smart", "submit", "password", "totp"] as FillMode[]).map((mode) => {
-                    if (mode === "totp" && !activeCipher?.hasTotp) return null;
-                    return (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => {
-                          setDefaultFillMode(mode);
-                          setFillMenuOpen(false);
-                          void runFill(mode);
-                        }}
-                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-surface-muted cursor-pointer ${
-                          defaultFillMode === mode ? "font-medium text-primary" : "text-fg"
-                        }`}
-                      >
-                        <span className="flex items-center gap-1.5">
-                          {mode === "password" && <KeyRound className="h-3 w-3" />}
-                          {mode === "totp" && <Clock className="h-3 w-3" />}
-                          {mode === "smart" && <CornerDownLeft className="h-3 w-3" />}
-                          {FILL_MODE_LABELS[mode]}
-                        </span>
-                        {defaultFillMode === mode && <span>✓</span>}
-                      </button>
-                    );
-                  })}
-                  {target && !target.isBrowser && activeItem?.reason !== "remembered" && (
-                    <button
-                      type="button"
-                      disabled={!activeItem}
-                      onClick={() => {
-                        setFillMenuOpen(false);
-                        void runBindTarget();
-                      }}
-                      className="mt-0.5 flex w-full items-center gap-1.5 border-t border-border/70 px-2.5 py-1.5 text-left text-fg-muted hover:bg-surface-muted hover:text-fg cursor-pointer"
-                    >
-                      <Pin className="h-3 w-3" />
-                      记住当前软件推荐
-                    </button>
-                  )}
-                </div>
+                  <Pin className="h-3.5 w-3.5" />
+                  记住当前软件推荐
+                </Button>
               )}
+            </div>
 
-              <button
-                type="button"
+            <div className="relative flex shrink-0 items-center gap-2">
+              <Button
+                variant="ghost"
+                size="icon"
                 title="填充偏好设置"
-                onClick={() => {
-                  setFillMenuOpen(false);
-                  setPrefsOpen((v) => !v);
-                }}
-                className="flex h-7 w-7 items-center justify-center rounded-xl bg-surface-muted/70 text-fg-muted hover:bg-surface-muted hover:text-fg cursor-pointer"
+                aria-label="填充偏好设置"
+                aria-expanded={prefsOpen}
+                onClick={() => setPrefsOpen((v) => !v)}
+                className="h-7 w-7 rounded-lg"
               >
                 <Settings className="h-3.5 w-3.5" />
-              </button>
+              </Button>
 
               {prefsOpen && (
-                <div className="absolute bottom-10 left-24 z-30 w-48 space-y-2 rounded-xl border border-border-strong bg-surface p-2.5 text-xs shadow-2xl">
+                <div className="absolute bottom-10 right-0 z-30 w-48 space-y-2 rounded-xl border border-border-strong bg-surface p-2.5 text-xs shadow-2xl">
                   <label className="flex items-center justify-between cursor-pointer select-none">
                     <span className="text-fg-muted">填充前清空原文本</span>
                     <input
@@ -1535,30 +1519,13 @@ export function QuickAccessWindow() {
               )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-2.5 text-[11px] text-fg-subtle">
-              {!isSmall && (
-                <>
-                  <span>
-                    <kbd className="rounded bg-surface-muted/80 px-1 py-0.5 font-mono text-fg-muted">
-                      ↑↓
-                    </kbd>{" "}
-                    选择
-                  </span>
-                  <span>
-                    <kbd className="rounded bg-surface-muted/80 px-1 py-0.5 font-mono text-fg-muted">
-                      Ctrl+C
-                    </kbd>{" "}
-                    复制
-                  </span>
-                </>
-              )}
-              <span>
-                <kbd className="rounded bg-surface-muted/80 px-1 py-0.5 font-mono text-fg-muted">
-                  Esc
-                </kbd>{" "}
-                关闭
-              </span>
-            </div>
+            {winWidth >= 800 && (
+              <div className="flex shrink-0 gap-2.5 text-[11px] text-fg-subtle">
+                <span>↑↓ 选择</span>
+                <span>Ctrl+C 复制</span>
+                <span>Esc 关闭</span>
+              </div>
+            )}
           </div>
           </>
           )}

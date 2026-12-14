@@ -26,12 +26,9 @@ export function TitleBar({ onLock, sidebarCollapsed, onToggleSidebar }: TitleBar
       void win.isMaximized().then(setMaximized).catch(() => {});
     };
     syncMax();
-    let unlisten: (() => void) | undefined;
-    void win.onResized(() => syncMax()).then((fn) => {
-      unlisten = fn;
-    });
+    const registration = win.onResized(syncMax).catch(() => undefined);
     return () => {
-      if (unlisten) unlisten();
+      void registration.then((off) => off?.()).catch(() => {});
     };
   }, []);
 

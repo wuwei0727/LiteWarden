@@ -1,5 +1,5 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { subscribe } from "@/lib/events";
 import {
   AlertCircle,
   Check,
@@ -172,90 +172,68 @@ export function VaultWorkspace({
     } catch {
       // 忽略异常
     }
-    return 288;
+    return 304;
   });
   const listWidthRef = useRef(listWidth);
   listWidthRef.current = listWidth;
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const startResizeList = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = listWidthRef.current;
-    document.body.style.cursor = "col-resize";
-    const onMove = (mv: MouseEvent) => {
-      const next = Math.max(230, Math.min(420, Math.round(startW + (mv.clientX - startX))));
-      setListWidth(next);
-    };
-    const onUp = () => {
-      document.body.style.cursor = "";
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      try {
-        window.localStorage.setItem("lw_list_pane_width", String(listWidthRef.current));
-      } catch {
-        // 忽略异常
-      }
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+  const toastTimer = useRef<number | undefined>(undefined);
+  const focusSearch = useRef(false);
+  const showToast = (msg: string) => {
+    window.clearTimeout(toastTimer.current);
+    setToast(msg);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   };
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev));
-    }, 2600);
-  };
+  useEffect(() => {
+    if (focusSearch.current && section === "vault" && !mobileDetailOpen) {
+      searchInputRef.current?.focus();
+      focusSearch.current = false;
+    }
+  }, [section, mobileDetailOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setSection("vault");
-        searchInputRef.current?.focus();
+        if (searchInputRef.current?.offsetWidth) {
+          searchInputRef.current.focus();
+        } else {
+          focusSearch.current = true;
+          setSection("vault");
+          setMobileDetailOpen(false);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
 
-    let unlisten: (() => void) | undefined;
-    let unlistenSyncStart: (() => void) | undefined;
-    let unlistenSynced: (() => void) | undefined;
-    let unlistenSyncErr: (() => void) | undefined;
-    let unlistenSnapshotUpdated: (() => void) | undefined;
-    void listen<QuickFillResultDto>("autotype-finished", (event) => {
-      showToast(event.payload.message);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    void listen("vault-sync-started", () => {
-      setSyncing(true);
-      setSyncError(null);
-    }).then((fn) => {
-      unlistenSyncStart = fn;
-    });
-    void listen("vault-synced", () => {
-      setSyncing(false);
-      setSyncError(null);
-      setNowTick(Date.now());
-    }).then((fn) => {
-      unlistenSynced = fn;
-    });
-    void listen<string>("vault-sync-error", (event) => {
-      setSyncing(false);
-      setSyncError(event.payload || "同步失败");
-    }).then((fn) => {
-      unlistenSyncErr = fn;
-    });
-    void listen("vault-snapshot-updated", () => {
-      void api.getAppStatus().then((st) => {
-        if (st.snapshot) {
-          onSnapshotUpdated(st.snapshot);
-        }
-      }).catch(() => {});
-    }).then((fn) => {
-      unlistenSnapshotUpdated = fn;
-    });
+    let disposed = false;
+    const unsubscribe = [
+      subscribe<QuickFillResultDto>("autotype-finished", (event) => {
+        showToast(event.payload.message);
+      }),
+      subscribe("vault-sync-started", () => {
+        setSyncing(true);
+        setSyncError(null);
+      }),
+      subscribe("vault-synced", () => {
+        setSyncing(false);
+        setSyncError(null);
+        setNowTick(Date.now());
+      }),
+      subscribe<string>("vault-sync-error", (event) => {
+        setSyncing(false);
+        setSyncError(event.payload || "同步失败");
+      }),
+      subscribe("vault-snapshot-updated", () => {
+        void api.getAppStatus().then((st) => {
+          if (!disposed && st.snapshot) {
+            onSnapshotUpdated(st.snapshot);
+          }
+        }).catch(() => {});
+      }),
+    ];
 
     const relTimer = window.setInterval(() => {
       setNowTick(Date.now());
@@ -264,11 +242,9 @@ export function VaultWorkspace({
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.clearInterval(relTimer);
-      if (unlisten) unlisten();
-      if (unlistenSyncStart) unlistenSyncStart();
-      if (unlistenSynced) unlistenSynced();
-      if (unlistenSyncErr) unlistenSyncErr();
-      if (unlistenSnapshotUpdated) unlistenSnapshotUpdated();
+      disposed = true;
+      window.clearTimeout(toastTimer.current);
+      unsubscribe.forEach((off) => off());
     };
   }, []);
 
@@ -507,9 +483,10 @@ export function VaultWorkspace({
             : `已安全复制${label}（排除剪贴板历史）`
           : `已复制${label}`,
       );
+      return true;
     } catch {
-      await navigator.clipboard.writeText(text);
-      showToast(`已复制${label}`);
+      showToast(`复制${label}失败，请稍后重试`);
+      return false;
     }
   };
 
@@ -521,29 +498,33 @@ export function VaultWorkspace({
     return true;
   };
 
+  const categories = [
+    { f: { kind: "all" } as VaultFilter, label: "全部条目", count: counts.all, icon: ShieldCheck },
+    { f: { kind: "favorites" } as VaultFilter, label: "已收藏", count: counts.favorites, icon: Star },
+    { f: { kind: "logins" } as VaultFilter, label: "登录账号", count: counts.logins, icon: KeyRound },
+    { f: { kind: "cards" } as VaultFilter, label: "卡片", count: counts.cards, icon: CreditCard },
+    { f: { kind: "identities" } as VaultFilter, label: "身份", count: counts.identities, icon: User },
+    { f: { kind: "passkeys" } as VaultFilter, label: "通行密钥", count: counts.passkeys, icon: Fingerprint },
+    { f: { kind: "notes" } as VaultFilter, label: "安全笔记", count: counts.notes, icon: FileText },
+    { f: { kind: "trash" } as VaultFilter, label: "回收站", count: counts.trash, icon: Trash2 },
+  ] as const;
+  const filterLabel = filter.kind === "folder"
+    ? folderMap.get(filter.folderId)
+    : categories.find(({ f }) => f.kind === filter.kind)?.label;
+
   return (
     <div className="flex h-full flex-col bg-bg text-fg md:flex-row">
-      {/* 左侧导航栏（默认展开 w-40，可一键折叠为 56px 极窄图标轨 w-14） */}
+      {/* 左侧导航栏 */}
       <aside
-        className={`hidden shrink-0 flex-col border-r border-border bg-surface transition-[width] duration-150 md:flex ${
-          sidebarCollapsed ? "w-14" : "w-40"
+        className={`hidden shrink-0 flex-col border-r border-border bg-surface-muted/60 transition-[width] duration-150 md:flex ${
+          sidebarCollapsed ? "w-14" : "w-40 lg:w-46"
         }`}
       >
         {/* 上半区：分类筛选 + 分组 */}
-        <nav className="lw-scroll flex-1 space-y-3 overflow-y-auto px-1.5 py-2 text-xs">
-          <div className="space-y-0.5">
-            {(
-              [
-                { f: { kind: "all" } as VaultFilter, label: "全部条目", count: counts.all, icon: ShieldCheck },
-                { f: { kind: "favorites" } as VaultFilter, label: "已收藏", count: counts.favorites, icon: Star },
-                { f: { kind: "logins" } as VaultFilter, label: "登录账号", count: counts.logins, icon: KeyRound },
-                { f: { kind: "cards" } as VaultFilter, label: "卡片", count: counts.cards, icon: CreditCard },
-                { f: { kind: "identities" } as VaultFilter, label: "身份", count: counts.identities, icon: User },
-                { f: { kind: "passkeys" } as VaultFilter, label: "通行密钥", count: counts.passkeys, icon: Fingerprint },
-                { f: { kind: "notes" } as VaultFilter, label: "安全笔记", count: counts.notes, icon: FileText },
-                { f: { kind: "trash" } as VaultFilter, label: "回收站", count: counts.trash, icon: Trash2 },
-              ] as const
-            ).map((item) => {
+        <nav className="lw-scroll flex-1 space-y-4 overflow-y-auto px-2 py-3 text-[13px]">
+          {!sidebarCollapsed && <h2 className="px-2 pb-2 text-xs font-semibold text-fg-subtle">密码库</h2>}
+          <div className="space-y-1">
+            {categories.map((item) => {
               const Icon = item.icon;
               const active = isFilterActive(item.f);
               return (
@@ -555,11 +536,11 @@ export function VaultWorkspace({
                     setSection("vault");
                     setFilter(item.f);
                   }}
-                  className={`flex w-full items-center rounded-lg py-1.5 font-medium transition-colors cursor-pointer ${
+                  className={`flex w-full items-center rounded-lg py-2 font-medium transition-colors cursor-pointer ${
                     sidebarCollapsed ? "justify-center px-0" : "justify-between px-2"
                   } ${
                     active
-                      ? "bg-primary-soft text-primary"
+                      ? "bg-primary-soft text-primary ring-1 ring-inset ring-primary/15"
                       : "text-fg-muted hover:bg-surface-muted hover:text-fg"
                   }`}
                 >
@@ -568,7 +549,7 @@ export function VaultWorkspace({
                     {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
                   </span>
                   {!sidebarCollapsed && (
-                    <span className="ml-1 shrink-0 font-mono text-[10px] opacity-70">
+                    <span className="ml-1 shrink-0 text-xs tabular-nums opacity-80">
                       {item.count}
                     </span>
                   )}
@@ -650,7 +631,7 @@ export function VaultWorkspace({
                     key={folder.id}
                     className={`group flex w-full items-center justify-between gap-1 rounded-lg px-2 py-1.5 font-medium transition-colors ${
                       active
-                        ? "bg-primary-soft text-primary"
+                        ? "bg-primary-soft text-primary ring-1 ring-inset ring-primary/15"
                         : "text-fg-muted hover:bg-surface-muted hover:text-fg"
                     }`}
                   >
@@ -666,7 +647,7 @@ export function VaultWorkspace({
                       <Folder className="h-3.5 w-3.5 shrink-0" />
                       <span className="truncate">{folder.name}</span>
                     </button>
-                    <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                    <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
                       <button
                         type="button"
                         title="重命名分组"
@@ -709,7 +690,7 @@ export function VaultWorkspace({
                       }}
                       className={`flex w-full items-center justify-center rounded-lg py-1.5 transition-colors cursor-pointer ${
                         active
-                          ? "bg-primary-soft text-primary"
+                          ? "bg-primary-soft text-primary ring-1 ring-inset ring-primary/15"
                           : "text-fg-muted hover:bg-surface-muted hover:text-fg"
                       }`}
                     >
@@ -723,16 +704,16 @@ export function VaultWorkspace({
         </nav>
 
         {/* 沉底区：工具入口 + 紧凑同步状态（消除中间大片空白，去掉冗余邮箱行） */}
-        <div className="border-t border-border/80 p-1.5 space-y-1 text-xs">
+        <div className="border-t border-border/80 p-2 space-y-1 text-[13px]">
           <button
             type="button"
             title="生成器"
             onClick={() => setSection("generator")}
-            className={`flex w-full items-center rounded-lg py-1.5 font-medium transition-colors cursor-pointer ${
+            className={`flex w-full items-center rounded-lg py-2 font-medium transition-colors cursor-pointer ${
               sidebarCollapsed ? "justify-center px-0" : "gap-2 px-2"
             } ${
               section === "generator"
-                ? "bg-primary-soft text-primary"
+                ? "bg-primary-soft text-primary ring-1 ring-inset ring-primary/15"
                 : "text-fg-muted hover:bg-surface-muted hover:text-fg"
             }`}
           >
@@ -743,11 +724,11 @@ export function VaultWorkspace({
             type="button"
             title="设置与安全"
             onClick={() => setSection("settings")}
-            className={`flex w-full items-center rounded-lg py-1.5 font-medium transition-colors cursor-pointer ${
+            className={`flex w-full items-center rounded-lg py-2 font-medium transition-colors cursor-pointer ${
               sidebarCollapsed ? "justify-center px-0" : "gap-2 px-2"
             } ${
               section === "settings"
-                ? "bg-primary-soft text-primary"
+                ? "bg-primary-soft text-primary ring-1 ring-inset ring-primary/15"
                 : "text-fg-muted hover:bg-surface-muted hover:text-fg"
             }`}
           >
@@ -787,9 +768,9 @@ export function VaultWorkspace({
                       syncing ? "text-primary" : syncError ? "text-amber" : "text-success"
                     }`}
                   >
-                    {syncing ? "正在同步..." : syncError ? "同步失败" : "已是最新"}
+                    {syncing ? "正在同步..." : syncError ? "同步失败" : snapshot.syncedAt ? "已同步" : "等待同步"}
                   </div>
-                  <div className="truncate text-[10px] text-fg-subtle">
+                  <div className="truncate text-[11px] text-fg-subtle">
                     {syncing
                       ? "连接云端..."
                       : syncError
@@ -804,27 +785,28 @@ export function VaultWorkspace({
       </aside>
 
       {/* 主内容区域 */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {section === "vault" ? (
           <>
             {/* 中间条目列表 */}
             <div
               style={{ "--lw-list-w": `${listWidth}px` } as React.CSSProperties}
-              className={`flex w-full flex-col border-r border-border md:border-r-0 bg-bg md:w-[var(--lw-list-w)] md:shrink-0 ${
+              className={`@container/list w-full flex-col bg-surface md:w-[var(--lw-list-w)] md:max-w-[calc(100%_-_356px)] md:shrink-0 ${
                 mobileDetailOpen ? "hidden md:flex" : "flex"
               }`}
             >
-              <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-border bg-surface px-2.5">
+              <div className="flex h-15 shrink-0 items-center gap-2 px-3">
                 <div className="relative flex-1 min-w-0">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" />
                   <Input
                     ref={searchInputRef}
                     type="search"
                     enterKeyHint="search"
-                    placeholder="搜索条目..."
+                    aria-label="搜索条目"
+                    placeholder="搜索条目"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    className="h-8 pl-8 pr-14 text-xs"
+                    className="h-9 bg-surface-muted/60 pl-8 pr-7 text-[13px] @min-[280px]/list:pr-14"
                   />
                   {query ? (
                     <button
@@ -836,7 +818,7 @@ export function VaultWorkspace({
                       <X className="h-3.5 w-3.5" />
                     </button>
                   ) : (
-                    <kbd className="pointer-events-none hidden sm:inline-flex items-center rounded border border-border bg-surface-muted px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle absolute right-2 top-1/2 -translate-y-1/2">
+                    <kbd className="pointer-events-none hidden @min-[280px]/list:inline-flex items-center rounded border border-border bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-fg-subtle absolute right-2 top-1/2 -translate-y-1/2">
                       Ctrl+K
                     </kbd>
                   )}
@@ -844,7 +826,7 @@ export function VaultWorkspace({
                 <Button
                   variant="default"
                   size="icon"
-                  className="h-8 w-8 shrink-0"
+                  className="h-9 w-9 shrink-0"
                   title="新建条目"
                   onClick={() => {
                     setEditorState({ mode: "create" });
@@ -857,6 +839,7 @@ export function VaultWorkspace({
                   variant="ghost"
                   size="icon"
                   className="md:hidden"
+                  title="立即同步"
                   disabled={syncing}
                   onClick={() => void handleSync()}
                 >
@@ -864,11 +847,37 @@ export function VaultWorkspace({
                 </Button>
               </div>
 
-              <div className="lw-scroll flex-1 overflow-y-auto p-2 space-y-1">
+              <div className="flex items-center justify-between gap-2 border-b border-border px-4 pb-3">
+                <h2 className="hidden truncate text-sm font-semibold md:block">{filterLabel}</h2>
+                <select
+                  aria-label="筛选条目"
+                  className="min-w-0 max-w-2/3 rounded-md bg-surface-muted px-2 py-1 text-sm md:hidden"
+                  value={filter.kind === "folder" ? `folder:${filter.folderId}` : filter.kind}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    const category = categories.find(({ f }) => f.kind === value);
+                    setFilter(category?.f ?? { kind: "folder", folderId: value.slice(7) });
+                  }}
+                >
+                  {categories.map(({ f, label }) => <option key={f.kind} value={f.kind}>{label}</option>)}
+                  {snapshot.folders.map(({ id, name }) => (
+                    <option key={id} value={`folder:${id}`}>分组 · {name}</option>
+                  ))}
+                </select>
+                <span className="shrink-0 text-xs tabular-nums text-fg-subtle">
+                  {query.trim() ? "找到 " : "共 "}{filteredCiphers.length} 条
+                </span>
+              </div>
+              <div className="lw-scroll flex-1 space-y-1 overflow-y-auto p-2">
                 {filteredCiphers.length === 0 ? (
                   <div className="flex h-48 flex-col items-center justify-center text-center text-xs text-fg-subtle">
                     <ShieldCheck className="mb-2 h-8 w-8 opacity-40" />
-                    <div>没有匹配的密码条目</div>
+                    <div>{query.trim() ? "没有匹配的条目" : "此分类暂无条目"}</div>
+                    {query.trim() && (
+                      <Button variant="ghost" size="sm" className="mt-2 text-primary" onClick={() => setQuery("")}>
+                        清空搜索
+                      </Button>
+                    )}
                   </div>
                 ) : (
                   filteredCiphers.map((item) => {
@@ -887,6 +896,7 @@ export function VaultWorkspace({
                           setMobileDetailOpen(true);
                         }}
                         onKeyDown={(e) => {
+                          if (e.target !== e.currentTarget) return;
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
                             setSelectedId(item.id);
@@ -894,10 +904,10 @@ export function VaultWorkspace({
                             setMobileDetailOpen(true);
                           }
                         }}
-                        className={`group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                        className={`group flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-left transition-colors cursor-pointer ${
                           active
                             ? "bg-primary-soft ring-1 ring-primary/30"
-                            : "hover:bg-surface"
+                            : "hover:bg-surface-muted"
                         }`}
                       >
                         <div
@@ -928,7 +938,7 @@ export function VaultWorkspace({
                             </span>
                           </div>
                         </div>
-                        <div className="flex shrink-0 items-center gap-1 group-hover:hidden">
+                        <div className="flex shrink-0 items-center gap-1 group-hover:hidden group-focus-within:hidden">
                           {item.passkeys.length > 0 && (
                             <Badge variant="success" className="px-1.5 py-0 text-[10px]">
                               PK
@@ -942,7 +952,7 @@ export function VaultWorkspace({
                         </div>
                         {(item.username || item.password) && (
                           <div
-                            className="hidden shrink-0 items-center gap-1 group-hover:flex"
+                            className="hidden shrink-0 items-center gap-1 group-hover:flex group-focus-within:flex"
                             onClick={(e) => e.stopPropagation()}
                           >
                             {item.username && (
@@ -979,8 +989,25 @@ export function VaultWorkspace({
               role="separator"
               aria-orientation="vertical"
               title="左右拖拽调节列表宽度"
-              onMouseDown={startResizeList}
-              className="hidden md:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-r border-border bg-transparent hover:bg-primary/25 transition-colors"
+              onPointerDown={(event) => {
+                if (event.button !== 0) return;
+                event.currentTarget.setPointerCapture(event.pointerId);
+              }}
+              onPointerMove={(event) => {
+                const bar = event.currentTarget;
+                if (!bar.hasPointerCapture(event.pointerId)) return;
+                const bounds = bar.parentElement!.getBoundingClientRect();
+                const width = Math.round(event.clientX - bounds.left);
+                setListWidth(Math.max(230, Math.min(420, bounds.width - 356, width)));
+              }}
+              onLostPointerCapture={() => {
+                try {
+                  window.localStorage.setItem("lw_list_pane_width", String(listWidthRef.current));
+                } catch {
+                  // 忽略受限存储环境
+                }
+              }}
+              className="hidden md:flex w-1.5 shrink-0 touch-none select-none cursor-col-resize items-center justify-center border-r border-border bg-surface hover:bg-primary/25 transition-colors"
             >
               <div className="h-8 w-0.5 rounded-full bg-border" />
             </div>
@@ -1027,11 +1054,15 @@ export function VaultWorkspace({
                       setEditorState(null);
                       showToast(msg);
                     }}
-                    onCancel={() => setEditorState(null)}
+                    onCancel={() => {
+                      if (editorState.mode === "create") setMobileDetailOpen(false);
+                      setEditorState(null);
+                    }}
                   />
                 </Suspense>
               ) : selectedCipher ? (
                 <CipherDetail
+                  key={selectedCipher.id}
                   cipher={selectedCipher}
                   folderName={
                     selectedCipher.folderId ? folderMap.get(selectedCipher.folderId) : null
@@ -1056,7 +1087,7 @@ export function VaultWorkspace({
             </main>
           </>
         ) : section === "generator" ? (
-          <main className="min-w-0 flex-1 bg-bg">
+          <main className="@container/tools min-w-0 flex-1 bg-bg">
             <Suspense fallback={<SectionLoadingFallback />}>
               <GeneratorView
                 onCopy={handleCopy}
@@ -1077,7 +1108,7 @@ export function VaultWorkspace({
             </Suspense>
           </main>
         ) : (
-          <main className="min-w-0 flex-1 bg-bg">
+          <main className="@container/tools min-w-0 flex-1 bg-bg">
             <Suspense fallback={<SectionLoadingFallback />}>
               <SettingsView snapshot={snapshot} onLock={handleLock} onLogout={handleLogout} />
             </Suspense>
@@ -1119,7 +1150,7 @@ export function VaultWorkspace({
       {toast && (
         <div
           role="status"
-          className="fixed bottom-16 left-1/2 z-50 -translate-x-1/2 rounded-full border border-border-strong bg-surface px-4 py-2 text-xs font-medium text-fg shadow-lg md:bottom-5"
+          className="fixed bottom-16 left-1/2 z-50 w-max max-w-[90vw] break-all -translate-x-1/2 rounded-full border border-border-strong bg-surface px-4 py-2 text-xs font-medium text-fg shadow-lg md:bottom-5"
         >
           {toast}
         </div>

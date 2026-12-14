@@ -163,7 +163,7 @@ interface TotpCardProps {
   cipherId: string;
   totpSecret: string;
   pairedWithCreds: boolean;
-  onCopy: (text: string, label: string, isSecret: boolean) => Promise<void>;
+  onCopy: (text: string, label: string, isSecret: boolean) => Promise<boolean>;
 }
 
 /** 独立 TOTP 倒计时卡片：每秒刷新仅局部重绘，不触发整个详情页重渲染 */
@@ -173,12 +173,18 @@ function TotpCard({ cipherId, totpSecret, pairedWithCreds, onCopy }: TotpCardPro
 
   useEffect(() => {
     let cancelled = false;
+    let pending = false;
+    setTotp(null);
     const refresh = async () => {
+      if (pending) return;
+      pending = true;
       try {
         const res = await api.getTotp(totpSecret);
         if (!cancelled) setTotp(res);
       } catch {
         if (!cancelled) setTotp(null);
+      } finally {
+        pending = false;
       }
     };
     void refresh();
@@ -196,7 +202,7 @@ function TotpCard({ cipherId, totpSecret, pairedWithCreds, onCopy }: TotpCardPro
   return (
     <section
       className={`${
-        pairedWithCreds ? "xl:col-span-5 flex flex-col justify-between" : ""
+        pairedWithCreds ? "@min-[740px]/detail:col-span-5 flex flex-col justify-between" : ""
       } rounded-xl border border-border bg-surface px-4 py-3`}
     >
       <div className="flex items-center justify-between gap-2">
@@ -233,7 +239,7 @@ function TotpCard({ cipherId, totpSecret, pairedWithCreds, onCopy }: TotpCardPro
           size="sm"
           className="shrink-0"
           onClick={async () => {
-            await onCopy(totp.code, "动态验证码", true);
+            if (!(await onCopy(totp.code, "动态验证码", true))) return;
             setCopied(true);
             window.setTimeout(() => setCopied(false), 1500);
           }}
@@ -265,7 +271,7 @@ interface CipherDetailProps {
   accountEmail?: string | null;
   serverUrl?: string | null;
   compactQuick?: boolean;
-  onCopy: (text: string, label: string, isSecret: boolean) => Promise<void>;
+  onCopy: (text: string, label: string, isSecret: boolean) => Promise<boolean>;
   onEdit?: (cipher: VaultCipher) => void;
   onToggleFavorite?: (cipher: VaultCipher) => Promise<void>;
   onQuickUpdateUris?: (
@@ -326,26 +332,6 @@ export function CipherDetail({
   const canQuickEditRules =
     !isOrgReadOnly && !cipher.deleted && cipher.cipherType === 1 && Boolean(onQuickUpdateUris);
 
-  useEffect(() => {
-    setShowPassword(false);
-    setRevealedSecrets({});
-    setCopiedKey(null);
-    setConfirmDelete(false);
-    setQrModal(null);
-    setOpenUrlErr(null);
-    setRuleModalOpen(false);
-    setModalInitialTarget(null);
-    setEditingRuleUri(null);
-    setConfirmDeleteRuleUri(null);
-    setRuleError(null);
-    setProbedBrowserChoice(null);
-    setPkTestingId(null);
-    setPkDeletingId(null);
-    setPkConfirmDeleteId(null);
-    setPkTestResults({});
-    setExpandUris(false);
-  }, [cipher.id]);
-
   const handleDeletePasskey = async (credentialId: string) => {
     setPkDeletingId(credentialId);
     try {
@@ -381,7 +367,7 @@ export function CipherDetail({
   };
 
   const triggerCopy = async (key: string, text: string, label: string, isSecret: boolean) => {
-    await onCopy(text, label, isSecret);
+    if (!(await onCopy(text, label, isSecret))) return;
     setCopiedKey(key);
     window.setTimeout(() => {
       setCopiedKey((prev) => (prev === key ? null : prev));
@@ -554,11 +540,11 @@ export function CipherDetail({
 
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="@container/detail flex h-full flex-col overflow-hidden">
       {/* 顶部标题栏（与左/中栏齐平高度，compactQuick 模式略紧凑） */}
       <div
         className={`flex shrink-0 items-center gap-2.5 border-b border-border bg-surface ${
-          compactQuick ? "h-11 px-3.5" : "h-13 px-4 sm:px-5"
+          compactQuick ? "h-11 px-3.5" : "min-h-15 flex-wrap px-3 py-2 @min-[500px]/detail:px-5"
         }`}
       >
         {onBackMobile && (
@@ -579,26 +565,26 @@ export function CipherDetail({
             cipher.name.slice(0, 1).toUpperCase() || "?"
           )}
         </div>
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <h2 className="truncate text-sm font-semibold text-fg">{cipher.name}</h2>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+          <h2 title={cipher.name} className="min-w-0 max-w-full truncate text-[15px] font-semibold text-fg">{cipher.name}</h2>
           {cipher.cipherType === 3 && (
-            <Badge className="hidden shrink-0 sm:inline-flex">卡片</Badge>
+            <Badge className="hidden max-w-full @min-[480px]/detail:inline-flex">卡片</Badge>
           )}
           {cipher.cipherType === 4 && (
-            <Badge className="hidden shrink-0 sm:inline-flex">身份</Badge>
+            <Badge className="hidden max-w-full @min-[480px]/detail:inline-flex">身份</Badge>
           )}
           {cipher.cipherType === 2 && (
-            <Badge className="hidden shrink-0 sm:inline-flex">安全笔记</Badge>
+            <Badge className="hidden max-w-full @min-[480px]/detail:inline-flex">安全笔记</Badge>
           )}
-          {folderName && <Badge className="hidden shrink-0 sm:inline-flex">{folderName}</Badge>}
+          {folderName && <Badge className="hidden max-w-full @min-[480px]/detail:inline-flex"><span className="truncate">{folderName}</span></Badge>}
           {cipher.organizationName && (
-            <Badge variant="primary" className="hidden shrink-0 sm:inline-flex">
+            <Badge variant="primary" className="hidden max-w-full @min-[480px]/detail:inline-flex">
               <Building2 className="h-3 w-3" />
-              {cipher.organizationName}（只读）
+              <span className="truncate">{cipher.organizationName}</span>（只读）
             </Badge>
           )}
           {cipher.passkeys.length > 0 && (
-            <Badge variant="success" className="hidden shrink-0 lg:inline-flex">
+            <Badge variant="success" className="hidden @min-[620px]/detail:inline-flex">
               <Fingerprint className="h-3 w-3" />
               {cipher.passkeys.length} 通行密钥
             </Badge>
@@ -735,8 +721,8 @@ export function CipherDetail({
 
       {/* 主体详情内容 */}
       <div
-        className={`lw-scroll flex-1 overflow-y-auto ${
-          compactQuick ? "space-y-3 p-3 sm:p-3.5" : "space-y-3.5 p-4 sm:p-5"
+        className={`lw-scroll mx-auto w-full max-w-5xl flex-1 overflow-y-auto ${
+          compactQuick ? "space-y-3 p-3 sm:p-3.5" : "space-y-4 p-3 @min-[480px]/detail:p-5 @min-[800px]/detail:p-6"
         }`}
       >
         {/* 卡片详情信息 */}
@@ -1046,13 +1032,13 @@ export function CipherDetail({
         {(cipher.username || cipher.password || Boolean(cipher.totpSecret)) && (
           <div
             className={`grid grid-cols-1 gap-4 items-stretch ${
-              (cipher.username || cipher.password) && Boolean(cipher.totpSecret) ? "xl:grid-cols-12" : ""
+              (cipher.username || cipher.password) && Boolean(cipher.totpSecret) ? "@min-[740px]/detail:grid-cols-12" : ""
             }`}
           >
             {(cipher.username || cipher.password) && (
               <section
                 className={`${
-                  cipher.totpSecret ? "xl:col-span-7" : ""
+                  cipher.totpSecret ? "@min-[740px]/detail:col-span-7" : ""
                 } overflow-hidden rounded-xl border border-border bg-surface divide-y divide-border/70`}
               >
             {cipher.username && (
@@ -1130,7 +1116,7 @@ export function CipherDetail({
           <div
             className={`grid grid-cols-1 gap-4 items-stretch ${
               cipher.passkeys.length > 0 && (canQuickEditRules || cipher.desktopRules.length > 0)
-                ? "xl:grid-cols-2"
+                ? "@min-[740px]/detail:grid-cols-2"
                 : ""
             }`}
           >

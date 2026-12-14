@@ -208,7 +208,7 @@ export function AuthView({
 
   return (
     <div className="lw-scroll flex h-full w-full justify-center overflow-y-auto bg-bg p-4 sm:p-6">
-      <div className="my-auto w-full max-w-md rounded-2xl border border-border bg-surface p-6 shadow-sm sm:p-7">
+      <div className="my-auto min-w-0 w-full max-w-md rounded-2xl border border-border bg-surface p-5 shadow-sm sm:p-8">
         <div className="mb-5 flex items-center gap-3">
           <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-fg shadow-xs">
             <ShieldCheck className="h-6 w-6" />
@@ -216,7 +216,7 @@ export function AuthView({
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="text-lg font-semibold tracking-tight text-fg">LiteWarden</h1>
-              <Badge variant="primary">纯 Rust 原生</Badge>
+              <Badge variant="primary">{mode === "locked" ? "已锁定" : "登录"}</Badge>
             </div>
             <p className="text-xs text-fg-muted">
               {mode === "locked"
@@ -229,7 +229,7 @@ export function AuthView({
         {mode === "locked" ? (
           <form onSubmit={handleUnlockSubmit} className="space-y-4">
             <div className="rounded-xl border border-border bg-surface-muted/60 px-3.5 py-3 text-xs">
-              <div className="font-medium text-fg">{savedEmail}</div>
+              <div className="break-all font-medium text-fg">{savedEmail}</div>
               <div className="mt-0.5 truncate text-fg-muted">{savedServerUrl}</div>
             </div>
 

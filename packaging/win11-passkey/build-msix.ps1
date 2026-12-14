@@ -96,12 +96,12 @@ $TauriConf = Get-Content (Join-Path $RepoRoot "src-tauri\tauri.conf.json") -Raw 
 $AppBaseVersion = [string]$TauriConf.version
 $ManifestPath = Join-Path $ScriptDir "AppxManifest.xml"
 $ManifestRaw = [System.IO.File]::ReadAllText($ManifestPath, [System.Text.UTF8Encoding]::new($false))
-if ($ManifestRaw -match 'Version="(\d+\.\d+\.\d+)\.(\d+)"') {
+if ($ManifestRaw -match '<Identity\b[^>]*\sVersion="(\d+\.\d+\.\d+)\.(\d+)"') {
   $CurBase = $Matches[1]
   $CurRev = [int]$Matches[2]
   $NextRev = if ($Build) { if ($CurBase -eq $AppBaseVersion) { $CurRev + 1 } else { 0 } } else { if ($CurBase -eq $AppBaseVersion) { $CurRev } else { 0 } }
   $NextMsixVer = "$AppBaseVersion.$NextRev"
-  $ManifestRaw = $ManifestRaw -replace 'Version="\d+\.\d+\.\d+\.\d+"', "Version=`"$NextMsixVer`""
+  $ManifestRaw = $ManifestRaw -replace '(?<=<Identity\b[^>]*\s)Version="\d+\.\d+\.\d+\.\d+"', "Version=`"$NextMsixVer`""
   [System.IO.File]::WriteAllText($ManifestPath, $ManifestRaw, [System.Text.UTF8Encoding]::new($false))
   Write-Host "MSIX Version: $NextMsixVer" -ForegroundColor Cyan
 }

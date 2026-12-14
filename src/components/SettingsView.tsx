@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { getVersion } from "@tauri-apps/api/app";
+import { subscribe } from "@/lib/events";
 import { listen } from "@tauri-apps/api/event";
 import {
   Check,
@@ -212,39 +213,24 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
       })
       .catch(() => {});
 
-    let unlistenSettings: (() => void) | undefined;
-    let unlistenPin: (() => void) | undefined;
-    let unlistenSecurity: (() => void) | undefined;
-    let unlistenWh: (() => void) | undefined;
-    void listen<AutoTypeSettingsDto>("autotype-settings-changed", (event) => {
-      setAutoTypeSettings(event.payload);
-      setSeqDraft(event.payload.defaultSequence);
-    }).then((fn) => {
-      unlistenSettings = fn;
-    });
-    void listen<PinStatusDto>("pin-status-changed", (event) => {
-      setPinStatus(event.payload);
-    }).then((fn) => {
-      unlistenPin = fn;
-    });
-    void listen<SecuritySettingsDto>("security-settings-changed", (event) => {
-      setSecuritySettings(event.payload);
-      setLockMinsInput(String(event.payload.autoLockMinutes));
-      setClipSecsInput(String(event.payload.clipboardClearSecs));
-    }).then((fn) => {
-      unlistenSecurity = fn;
-    });
-    void listen<WinHelloStatusDto>("winhello-status-changed", (event) => {
-      setWinHello(event.payload);
-    }).then((fn) => {
-      unlistenWh = fn;
-    });
-    return () => {
-      if (unlistenSettings) unlistenSettings();
-      if (unlistenPin) unlistenPin();
-      if (unlistenSecurity) unlistenSecurity();
-      if (unlistenWh) unlistenWh();
-    };
+    const unsubscribe = [
+      subscribe<AutoTypeSettingsDto>("autotype-settings-changed", (event) => {
+        setAutoTypeSettings(event.payload);
+        setSeqDraft(event.payload.defaultSequence);
+      }),
+      subscribe<PinStatusDto>("pin-status-changed", (event) => {
+        setPinStatus(event.payload);
+      }),
+      subscribe<SecuritySettingsDto>("security-settings-changed", (event) => {
+        setSecuritySettings(event.payload);
+        setLockMinsInput(String(event.payload.autoLockMinutes));
+        setClipSecsInput(String(event.payload.clipboardClearSecs));
+      }),
+      subscribe<WinHelloStatusDto>("winhello-status-changed", (event) => {
+        setWinHello(event.payload);
+      }),
+    ];
+    return () => unsubscribe.forEach((off) => off());
   }, []);
 
   const updateSecurityOption = async (patch: Partial<SecuritySettingsDto>) => {
@@ -474,11 +460,11 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const currentNav = settingsNav.find((n) => n.id === activeTab) ?? settingsNav[0];
 
   return (
-    <div className="flex h-full flex-col overflow-hidden md:flex-row">
+    <div className="flex h-full flex-col overflow-hidden @min-[840px]/tools:flex-row">
       {/* 左侧二级分类导航（窄屏转为顶部紧凑横向栏） */}
-      <aside className="shrink-0 border-b border-border/70 bg-surface/40 p-3 md:w-48 md:border-b-0 md:border-r md:p-4">
-        <div className="mb-2 hidden px-2 text-xs font-semibold text-fg-muted md:block">设置</div>
-        <nav className="flex gap-1 overflow-x-auto md:flex-col md:overflow-visible">
+      <aside className="shrink-0 border-b border-border/70 bg-surface/40 p-3 @min-[840px]/tools:w-48 @min-[840px]/tools:border-b-0 @min-[840px]/tools:border-r @min-[840px]/tools:p-4">
+        <div className="mb-2 hidden px-2 text-xs font-semibold text-fg-muted @min-[840px]/tools:block">设置</div>
+        <nav className="lw-scroll flex gap-1 overflow-x-auto @min-[840px]/tools:flex-col @min-[840px]/tools:overflow-visible">
           {settingsNav.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -502,11 +488,11 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
       </aside>
 
       {/* 右侧聚焦内容区 */}
-      <div className="lw-scroll flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
-        <div className="mx-auto max-w-2xl space-y-5">
+      <div className="@container/settings lw-scroll min-h-0 min-w-0 flex-1 overflow-y-auto p-4 @min-[620px]/tools:p-6">
+        <div className="mx-auto max-w-3xl space-y-5">
           <div className="border-b border-border/60 pb-3">
             <h2 className="text-base font-semibold text-fg">{currentNav.label}</h2>
-            <p className="mt-0.5 text-xs text-fg-muted">{currentNav.desc}</p>
+            <p className="mt-1 text-[13px] leading-5 text-fg-muted">{currentNav.desc}</p>
           </div>
 
           {activeTab === "general" && (
@@ -514,7 +500,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               {/* 外观设置：三态主题控制 */}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3">
           <div className="text-xs font-medium text-fg">外观配色</div>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2 @min-[560px]/settings:grid-cols-3">
             {(
               [
                 {
@@ -697,7 +683,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                   )}
                 </button>
               </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2 @min-[560px]/settings:grid-cols-2">
                 <div className="relative">
                   <Input
                     type={showNewPin ? "text" : "password"}
@@ -985,7 +971,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
           </div>
 
           {/* 自动锁定策略 & 剪贴板密码自动清空 */}
-          <div className="grid grid-cols-1 gap-3 pt-0.5 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 pt-0.5 @min-[560px]/settings:grid-cols-2">
             <div className="space-y-1.5">
               <label htmlFor="auto-lock-mode" className="block font-medium text-fg-muted">
                 自动锁定策略
@@ -1157,7 +1143,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
           {/* 输入节奏与默认序列 */}
           <div className="space-y-3 rounded-lg border border-border bg-surface-muted/40 p-3">
             <div className="font-medium text-fg">输入节奏与默认序列</div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 @min-[560px]/settings:grid-cols-2">
               <div className="space-y-1">
                 <label htmlFor="tab-delay-ms" className="block text-[11px] text-fg-muted">
                   Tab 切换输入框后等待（毫秒）
@@ -1393,7 +1379,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 {passkeyStatus.statusLabel}
               </Badge>
             </div>
-            <div className="grid grid-cols-1 gap-1.5 rounded-lg bg-surface-muted/50 p-3 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-1.5 rounded-lg bg-surface-muted/50 p-3 @min-[560px]/settings:grid-cols-3">
               <div>
                 <div className="text-[11px] text-fg-subtle">已同步通行密钥</div>
                 <div className="mt-0.5 font-mono font-medium text-fg">
@@ -1857,7 +1843,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             }}
             className="space-y-3"
           >
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 @min-[560px]/settings:grid-cols-3">
               {(
                 [
                   ["encryptedJson", "加密 JSON（推荐）", "密码保护，丢失文件也不泄露"],
@@ -1896,7 +1882,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               </div>
             )}
 
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2.5 @min-[560px]/settings:grid-cols-2">
               <div className="space-y-1">
                 <label className="text-[11px] text-fg-muted">验证当前主密码 *</label>
                 <Input
@@ -2035,7 +2021,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 )}
               </div>
 
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 items-center">
+              <div className="grid grid-cols-1 gap-2 @min-[560px]/settings:grid-cols-2 items-center">
                 <label className="flex items-center gap-1.5 text-[11px] text-fg-muted cursor-pointer select-none">
                   <input
                     type="checkbox"

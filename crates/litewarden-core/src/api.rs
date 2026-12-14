@@ -119,7 +119,10 @@ impl BitwardenClient {
             reqwest::header::HeaderValue::from_static("8"),
         );
 
-        let http = Client::builder()
+        let builder = Client::builder();
+        #[cfg(target_os = "android")]
+        let builder = builder.connect_timeout(std::time::Duration::from_secs(6));
+        let http = builder
             .user_agent("LiteWarden/0.1.0")
             .default_headers(headers)
             .danger_accept_invalid_certs(accept_invalid_certs)
@@ -375,13 +378,18 @@ impl BitwardenClient {
 
     /// 4. 全量同步密文库（只读）
     pub async fn sync(&self, access_token: &str) -> CoreResult<RawSyncResponse> {
+        Ok(self.sync_with_json(access_token).await?.0)
+    }
+
+    /// 移动端直接缓存已解析验证的密文响应，避免对全库重新序列化。
+    pub async fn sync_with_json(&self, access_token: &str) -> CoreResult<(RawSyncResponse, String)> {
         let url = format!("{}/sync", self.endpoints.api_url);
         let resp = self
             .send_with_retry(|| self.http.get(&url).bearer_auth(access_token))
             .await?;
 
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = resp.text().await?;
         if !status.is_success() {
             return Err(CoreError::ApiError {
                 status: status.as_u16(),
@@ -389,7 +397,7 @@ impl BitwardenClient {
             });
         }
 
-        Ok(serde_json::from_str(&body_text)?)
+        Ok((serde_json::from_str(&body_text)?, body_text))
     }
 
     /// 5. 新建个人条目（POST /api/ciphers）

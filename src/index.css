@@ -3,21 +3,21 @@
 :root {
   color-scheme: light dark;
 
-  --bg: light-dark(#f8fafc, #0b1120);
-  --surface: light-dark(#ffffff, #111827);
-  --surface-muted: light-dark(#f1f5f9, #1e293b);
+  --bg: light-dark(#f5f7fb, #10141d);
+  --surface: light-dark(#ffffff, #181e29);
+  --surface-muted: light-dark(#eef2f8, #222b39);
   --surface-hover: light-dark(#e2e8f0, #263349);
-  --border: light-dark(#e2e8f0, #1f2937);
+  --border: light-dark(#dfe5ee, #303948);
   --border-strong: light-dark(#cbd5e1, #334155);
 
   --fg: light-dark(#0f172a, #f1f5f9);
   --fg-muted: light-dark(#475569, #94a3b8);
-  --fg-subtle: light-dark(#64748b, #64748b);
+  --fg-subtle: light-dark(#596b82, #9aaac0);
 
   --primary: light-dark(#2563eb, #3b82f6);
   --primary-hover: light-dark(#1d4ed8, #2563eb);
   --primary-fg: #ffffff;
-  --primary-soft: light-dark(#eff6ff, #172554);
+  --primary-soft: light-dark(#e5efff, #203557);
 
   --danger: light-dark(#dc2626, #ef4444);
   --danger-soft: light-dark(#fef2f2, #450a0a);
@@ -105,5 +105,24 @@ input[type="password"]::-ms-clear {
 
   .lw-scroll::-webkit-scrollbar-track {
     background: var(--scrollbar-track);
+  }
+}
+
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  input[type="search"]::-webkit-search-cancel-button {
+    display: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition-duration: 0s !important;
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+    }
   }
 }
