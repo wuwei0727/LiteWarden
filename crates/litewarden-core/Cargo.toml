@@ -32,5 +32,9 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["derive"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# 移动端同步时允许服务器压缩全量密码库响应。
+reqwest = { version = "0.12", default-features = false, features = ["gzip"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

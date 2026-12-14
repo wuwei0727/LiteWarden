@@ -563,10 +563,10 @@ export function CipherEditor({
   };
 
   return (
-    <form onSubmit={handleSubmit} className="flex h-full flex-col overflow-hidden">
-      {/* 顶部操作栏（与三栏统一 h-13 齐平） */}
-      <div className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-4 sm:px-5">
-        <div className="flex items-center gap-2 min-w-0">
+    <form onSubmit={handleSubmit} className="@container/editor flex h-full flex-col overflow-hidden">
+      {/* 顶部操作栏 */}
+      <div className="flex min-h-15 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h2 className="truncate text-sm font-semibold text-fg">
             {isEdit ? `编辑条目 · ${initialCipher.name}` : "新建密码库条目"}
           </h2>
@@ -599,7 +599,7 @@ export function CipherEditor({
             </div>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-2">
           <Button type="button" variant="ghost" size="sm" onClick={onCancel} disabled={saving}>
             取消
           </Button>
@@ -615,7 +615,7 @@ export function CipherEditor({
       </div>
 
       {/* 表单主体 */}
-      <div className="lw-scroll flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
+      <div className="lw-scroll mx-auto w-full max-w-5xl flex-1 space-y-4 overflow-y-auto p-4 @min-[580px]/editor:p-6">
         {error && (
           <div
             role="alert"
@@ -636,8 +636,8 @@ export function CipherEditor({
 
         {/* 基础信息 */}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <div className="space-y-1 sm:col-span-2">
+          <div className="grid grid-cols-1 gap-3 @min-[580px]/editor:grid-cols-3">
+            <div className="space-y-1 @min-[580px]/editor:col-span-2">
               <label className="block font-medium text-fg-muted">条目名称 *</label>
               <Input
                 required
@@ -694,7 +694,7 @@ export function CipherEditor({
               卡片详情
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 @min-[580px]/editor:grid-cols-2">
               <div className="space-y-1">
                 <label className="block font-medium text-fg-muted">持卡人姓名</label>
                 <Input
@@ -747,7 +747,7 @@ export function CipherEditor({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 @min-[580px]/editor:grid-cols-3">
               <div className="space-y-1">
                 <label className="block font-medium text-fg-muted">到期月份</label>
                 <select
@@ -809,7 +809,7 @@ export function CipherEditor({
                 个人信息与联系方式
               </div>
 
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 @min-[580px]/editor:grid-cols-4">
                 <div className="space-y-1">
                   <label className="block font-medium text-fg-muted">称谓</label>
                   <Input
@@ -848,7 +848,7 @@ export function CipherEditor({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 @min-[580px]/editor:grid-cols-2">
                 <div className="space-y-1">
                   <label className="block font-medium text-fg-muted">邮箱</label>
                   <Input
@@ -894,7 +894,7 @@ export function CipherEditor({
 
             <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
               <div className="font-medium text-fg">证件号码</div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 @min-[580px]/editor:grid-cols-3">
                 <div className="space-y-1">
                   <label className="block font-medium text-fg-muted">身份证 / 社保号</label>
                   <Input
@@ -930,7 +930,7 @@ export function CipherEditor({
 
             <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
               <div className="font-medium text-fg">联系地址</div>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 @min-[580px]/editor:grid-cols-4">
                 <div className="space-y-1">
                   <label className="block font-medium text-fg-muted">国家 / 地区</label>
                   <Input
@@ -979,7 +979,7 @@ export function CipherEditor({
                     onChange={(e) => setIdAddress1(e.target.value)}
                   />
                 </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-2 @min-[580px]/editor:grid-cols-2">
                   <Input
                     autoComplete="off"
                     placeholder="详细地址 2（楼栋/单元，可选）"
@@ -1428,7 +1428,7 @@ export function CipherEditor({
           {fields.length > 0 && (
             <div className="space-y-2">
               {fields.map((field, idx) => (
-                <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                <div key={idx} className="grid grid-cols-1 gap-2 @min-[580px]/editor:grid-cols-12">
                   <Input
                     placeholder="字段名（如 工号）"
                     value={field.name}
@@ -1439,7 +1439,7 @@ export function CipherEditor({
                         ),
                       )
                     }
-                    className="sm:col-span-4"
+                    className="@min-[580px]/editor:col-span-4"
                   />
                   <Input
                     type={field.fieldType === 1 ? "password" : "text"}
@@ -1452,9 +1452,9 @@ export function CipherEditor({
                         ),
                       )
                     }
-                    className="font-mono sm:col-span-5"
+                    className="font-mono @min-[580px]/editor:col-span-5"
                   />
-                  <div className="flex items-center gap-1 sm:col-span-3">
+                  <div className="flex items-center gap-1 @min-[580px]/editor:col-span-3">
                     <select
                       value={field.fieldType}
                       onChange={(e) =>

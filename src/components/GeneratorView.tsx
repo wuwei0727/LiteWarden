@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -34,7 +34,7 @@ export interface GeneratorHistoryItem {
 }
 
 interface GeneratorViewProps {
-  onCopy: (text: string, label: string, isSecret: boolean) => Promise<void>;
+  onCopy: (text: string, label: string, isSecret: boolean) => Promise<boolean>;
   history: GeneratorHistoryItem[];
   onAddHistory: (item: GeneratorHistoryItem) => void;
   onClearHistory: () => void;
@@ -205,6 +205,7 @@ export function GeneratorView({
   );
   const [pinOpts, setPinOpts] = useState<PinOptions>(initialPrefs.pin);
 
+  const generation = useRef(0);
   const [generated, setGenerated] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -251,50 +252,42 @@ export function GeneratorView({
   };
 
   const regenerate = async (targetMode: GeneratorMode = mode, recordHistory = true) => {
+    const request = ++generation.current;
     setErrorMsg(null);
-    if (targetMode === "duckduckgo") {
-      if (!ddgConfig.configured) {
-        setGenerated("");
-        return;
-      }
-      setBusy(true);
-      try {
-        const alias = await api.duckduckgoGenerateAlias();
-        setGenerated(alias);
-        if (recordHistory) pushHistory("duckduckgo", alias);
-      } catch (err) {
-        setErrorMsg(typeof err === "string" ? err : String(err));
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-
+    setGenerated("");
+    if (targetMode === "duckduckgo" && !ddgConfig.configured) return;
+    setBusy(true);
     try {
-      let result = "";
+      let result: string;
       if (targetMode === "password") {
         result = await api.generatePassword(passwordOpts);
       } else if (targetMode === "passphrase") {
         result = await api.generatePassphrase(passphraseOpts);
-      } else {
+      } else if (targetMode === "pin") {
         result = await api.generatePin(pinOpts);
+      } else {
+        result = await api.duckduckgoGenerateAlias();
       }
+      if (request !== generation.current) return;
       setGenerated(result);
       if (recordHistory) pushHistory(targetMode, result);
     } catch (err) {
-      setErrorMsg(typeof err === "string" ? err : String(err));
+      if (request === generation.current) setErrorMsg(String(err));
+    } finally {
+      if (request === generation.current) setBusy(false);
     }
   };
 
-  // 本地三种模式参数变更时自动重新生成
+  // 切换模式或调整参数后，忽略上一次异步生成的结果。
   useEffect(() => {
     if (mode !== "duckduckgo") {
       void regenerate(mode, false);
     } else {
+      setBusy(false);
       setErrorMsg(null);
       setGenerated("");
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => { ++generation.current; };
   }, [mode, passwordOpts, passphraseOpts, pinOpts]);
 
   const handleCopy = async (val: string, itemMode: GeneratorMode, id = "main") => {
@@ -307,7 +300,7 @@ export function GeneratorView({
           : itemMode === "pin"
             ? "PIN 码"
             : "随机密码";
-    await onCopy(val, label, itemMode !== "duckduckgo");
+    if (!(await onCopy(val, label, itemMode !== "duckduckgo"))) return;
     setCopiedId(id);
     window.setTimeout(() => {
       setCopiedId((prev) => (prev === id ? null : prev));
@@ -318,12 +311,12 @@ export function GeneratorView({
   const strength = getStrengthMeta(entropyBits);
 
   return (
-    <div className="lw-scroll h-full overflow-y-auto p-4 sm:p-6">
+    <div className="lw-scroll h-full overflow-y-auto p-4 @min-[620px]/tools:p-6">
       <div className="mx-auto max-w-5xl space-y-5">
         {/* 标题与模式切换 */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary-soft text-primary">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary-soft text-primary">
               <Wand2 className="h-5 w-5" />
             </div>
             <div>
@@ -334,7 +327,7 @@ export function GeneratorView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1 rounded-xl border border-border bg-surface p-1">
+          <div className="grid w-full grid-cols-2 gap-1 rounded-xl border border-border bg-surface p-1 @min-[500px]/tools:flex @min-[500px]/tools:w-auto">
             {(
               [
                 ["password", "随机密码", KeyRound],
@@ -349,7 +342,7 @@ export function GeneratorView({
                   key={key}
                   type="button"
                   onClick={() => setMode(key)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                     active
                       ? "bg-primary text-white shadow-xs"
                       : "text-fg-muted hover:bg-surface-muted hover:text-fg"
@@ -364,9 +357,9 @@ export function GeneratorView({
         </div>
 
         {/* 主内容双栏布局 */}
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <div className="grid grid-cols-1 gap-5 @min-[900px]/tools:grid-cols-12">
           {/* 左侧：结果预览 + 参数设置 */}
-          <div className="space-y-4 lg:col-span-7">
+          <div className="space-y-4 @min-[900px]/tools:col-span-7">
             {/* 结果卡片 */}
             <div className="rounded-xl border border-border bg-surface p-4 space-y-3">
               <div className="min-h-[54px] break-all rounded-lg bg-surface-muted px-3.5 py-3 font-mono text-base font-medium tracking-wide flex items-center">
@@ -379,7 +372,7 @@ export function GeneratorView({
                       : "请先在下方绑定 DuckDuckGo 邮箱账号或 API Token"}
                   </span>
                 ) : (
-                  <span className="text-xs text-fg-muted">正在生成...</span>
+                  <span className="text-xs text-fg-muted">{errorMsg ? "生成失败，请重试" : "正在生成..."}</span>
                 )}
               </div>
 
@@ -407,7 +400,7 @@ export function GeneratorView({
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={busy || (mode === "duckduckgo" && !ddgConfig.configured)}
+                  disabled={busy || (mode === "duckduckgo" && (ddgBusy || !ddgConfig.configured))}
                   onClick={() => void regenerate(mode, true)}
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
@@ -524,7 +517,7 @@ export function GeneratorView({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-2.5 @min-[620px]/tools:grid-cols-2">
                   {(
                     [
                       ["uppercase", "包含大写字母 (A-Z)"],
@@ -605,7 +598,7 @@ export function GeneratorView({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-2.5 @min-[620px]/tools:grid-cols-2">
                   <label className="flex items-center justify-between rounded-lg border border-border bg-surface-muted/40 px-3 py-2 text-xs text-fg cursor-pointer select-none">
                     <span>单词首字母大写</span>
                     <input
@@ -761,11 +754,12 @@ export function GeneratorView({
                         />
                         <Button
                           size="sm"
-                          disabled={ddgBusy || !ddgTokenInput.trim()}
+                          disabled={busy || ddgBusy || !ddgTokenInput.trim()}
                           onClick={async () => {
                             setDdgBusy(true);
                             setDdgNotice(null);
                             setErrorMsg(null);
+                            const request = ++generation.current;
                             try {
                               const cfg = await api.duckduckgoSaveToken(
                                 ddgTokenInput,
@@ -773,12 +767,14 @@ export function GeneratorView({
                               );
                               setDdgConfig(cfg);
                               setDdgTokenInput("");
+                              if (request !== generation.current) return;
                               setDdgNotice("Token 已保存，正在生成转发邮箱...");
                               const alias = await api.duckduckgoGenerateAlias();
+                              if (request !== generation.current) return;
                               setGenerated(alias);
                               pushHistory("duckduckgo", alias);
                             } catch (err) {
-                              setErrorMsg(typeof err === "string" ? err : String(err));
+                              if (request === generation.current) setErrorMsg(String(err));
                             } finally {
                               setDdgBusy(false);
                             }
@@ -797,7 +793,7 @@ export function GeneratorView({
           </div>
 
           {/* 右侧：生成历史记录 */}
-          <div className="lg:col-span-5">
+          <div className="@min-[900px]/tools:col-span-5">
             <div className="rounded-xl border border-border bg-surface p-4 space-y-3 h-full flex flex-col">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
