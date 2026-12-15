@@ -256,6 +256,7 @@ const FILL_ACTIONS = [
 export function QuickAccessWindow() {
   const [ctx, setCtx] = useState<QuickAccessContextDto | null>(null);
   const [query, setQuery] = useState("");
+  const [typeFilter, setTypeFilter] = useState<"all" | 1 | 3 | 4 | 2>("all");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [copyTotpAfter, setCopyTotpAfter] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -424,9 +425,11 @@ export function QuickAccessWindow() {
     }> = [];
 
     if (!q) {
+      const seen = new Set<string>();
       for (const r of ctx.ranked) {
         const cipher = cipherMap.get(r.cipherId);
-        if (!cipher) continue;
+        if (!cipher || cipher.deleted) continue;
+        seen.add(cipher.id);
         list.push({
           cipher,
           reason: r.reason ?? null,
@@ -435,12 +438,35 @@ export function QuickAccessWindow() {
           searchScore: 0,
         });
       }
-      return list;
+      // 把卡片、身份、安全笔记等非登录条目也追加进默认列表（收藏优先），方便不搜索时直接切换浏览
+      const extraCiphers = ctx.ciphers
+        .filter((c) => !c.deleted && !seen.has(c.id))
+        .sort(
+          (a, b) =>
+            Number(b.favorite) - Number(a.favorite) ||
+            a.cipherType - b.cipherType ||
+            a.name.localeCompare(b.name),
+        );
+      for (const cipher of extraCiphers) {
+        list.push({
+          cipher,
+          reason: null,
+          score: 0,
+          primaryHost: extractPrimaryHost(cipher.uris),
+          searchScore: 0,
+        });
+      }
+      return typeFilter === "all"
+        ? list
+        : list.filter((item) => item.cipher.cipherType === typeFilter);
     }
+
+    const qCompact = q.replace(/[\s-]+/g, "");
 
     // 有搜索词时：覆盖全部未删除条目（登录、卡片、身份、安全笔记）
     for (const cipher of ctx.ciphers) {
       if (cipher.deleted) continue;
+      if (typeFilter !== "all" && cipher.cipherType !== typeFilter) continue;
       const rankedMeta = rankScoreById.get(cipher.id);
       const primaryHost = extractPrimaryHost(cipher.uris);
       const nameScore = fuzzyMatchScore(q, cipher.name) * 1.3;
@@ -450,11 +476,18 @@ export function QuickAccessWindow() {
         (best, u) => Math.max(best, fuzzyMatchScore(q, u)),
         0,
       );
-      const cardDigits = cipher.card?.number?.replace(/\s+/g, "") ?? "";
+      const cardDigits = cipher.card?.number?.replace(/[\s-]+/g, "") ?? "";
+      const cardExpShort =
+        cipher.card?.expMonth && cipher.card?.expYear
+          ? `${cipher.card.expMonth.trim().padStart(2, "0")}/${cipher.card.expYear.trim().slice(-2)}`
+          : "";
       const cardText = [
         cipher.card?.cardholderName,
         cipher.card?.brand,
+        cipher.card?.number,
+        cardDigits,
         cardDigits.slice(-4),
+        cardExpShort,
       ]
         .filter(Boolean)
         .join(" ");
@@ -477,6 +510,12 @@ export function QuickAccessWindow() {
               ? (cipher.notes ?? "")
               : "";
       const extraScore = extraText ? fuzzyMatchScore(q, extraText) * 1.1 : 0;
+      const compactCardScore =
+        qCompact && cardDigits
+          ? cardDigits.includes(qCompact)
+            ? 260
+            : fuzzyMatchScore(qCompact, cardDigits) * 1.15
+          : 0;
       const comboScore = fuzzyMatchScore(
         q,
         `${cipher.name} ${cipher.username ?? ""} ${primaryHost ?? ""} ${extraText}`,
@@ -487,6 +526,7 @@ export function QuickAccessWindow() {
         hostScore,
         uriScore,
         extraScore,
+        compactCardScore,
         comboScore,
       );
       if (bestSearch <= 0) continue;
@@ -510,7 +550,7 @@ export function QuickAccessWindow() {
     }
 
     return list;
-  }, [ctx, query]);
+  }, [ctx, query, typeFilter]);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -833,29 +873,35 @@ export function QuickAccessWindow() {
     }
     return (
       <div
-        className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border/70 bg-surface-muted/80 px-2.5 py-1 text-xs leading-none"
+        className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border border-border/80 bg-surface/85 px-2.5 text-xs shadow-2xs"
         title={`${target.exeName || "未知应用"}${targetHost ? ` · ${targetHost}` : target.title ? ` · ${target.title}` : ""}`}
       >
         {target.appIconDataUrl ? (
           <img
             src={target.appIconDataUrl}
             alt=""
-            className="h-4 w-4 shrink-0 rounded-sm object-contain"
+            className="h-3.5 w-3.5 shrink-0 rounded-sm object-contain"
           />
         ) : (
-          <Monitor className="h-4 w-4 shrink-0 text-primary" />
+          <Monitor className="h-3.5 w-3.5 shrink-0 text-primary" />
         )}
         {(!compact || !targetHost) && (
-          <span className="max-w-[140px] truncate font-mono text-[11px] leading-normal text-fg-muted">
+          <span className="max-w-[140px] truncate font-mono text-[11px] font-medium text-fg/90">
             {target.exeName || "应用"}
           </span>
         )}
         {targetHost ? (
-          <span className="max-w-[150px] truncate font-medium text-[11px] leading-normal text-success">
-            {targetHost}
-          </span>
+          <>
+            {!compact && <span className="text-[10px] text-fg-subtle/60">·</span>}
+            <span className="max-w-[160px] truncate text-[11px] font-medium text-success">
+              {targetHost}
+            </span>
+          </>
         ) : target.isBrowser ? (
-          <span className="text-[11px] leading-normal text-fg-subtle">浏览器</span>
+          <>
+            <span className="text-[10px] text-fg-subtle/60">·</span>
+            <span className="text-[11px] text-fg-subtle">浏览器</span>
+          </>
         ) : null}
       </div>
     );
@@ -871,9 +917,9 @@ export function QuickAccessWindow() {
             : "当前：已钉住，失焦不关闭（点击恢复失焦自动关闭）"
         }
         onClick={() => void toggleHideOnBlur()}
-        className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
+        className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer ${
           ctx && !ctx.hideOnBlur
-            ? "bg-primary-soft text-primary"
+            ? "bg-primary-soft text-primary ring-1 ring-inset ring-primary/30"
             : "text-fg-subtle hover:bg-surface-hover hover:text-fg"
         }`}
       >
@@ -887,7 +933,7 @@ export function QuickAccessWindow() {
         type="button"
         aria-label="关闭快捷浮窗"
         onClick={() => void api.hideQuickAccess(true)}
-        className="rounded-lg p-1.5 text-fg-subtle hover:bg-surface-hover hover:text-fg cursor-pointer"
+        className="flex h-6 w-6 items-center justify-center rounded-md text-fg-subtle transition-colors hover:bg-danger/15 hover:text-danger cursor-pointer"
       >
         <X className="h-3.5 w-3.5" />
       </button>
@@ -913,10 +959,14 @@ export function QuickAccessWindow() {
       {/* 全状态统一的顶部拖动标题条：抓手 + 目标窗口胶囊 + 钉住/关闭 */}
       <div
         onMouseDown={handleWindowDragMouseDown}
-        className="flex h-8 shrink-0 cursor-grab active:cursor-grabbing select-none items-center justify-between gap-2 border-b border-border/70 bg-surface-muted/35 px-3 text-xs"
+        className={`flex shrink-0 cursor-grab active:cursor-grabbing select-none items-center justify-between gap-2 bg-surface-muted/30 px-3.5 text-xs ${
+          ctx?.status === "locked" || ctx?.status === "logged_out"
+            ? "h-9 border-b border-border/70"
+            : "pt-2.5 pb-1.5"
+        }`}
       >
         <div className="pointer-events-none flex min-w-0 items-center gap-2">
-          <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
+          <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-subtle/75" />
           {renderTargetPill(winWidth < 700)}
         </div>
         {renderWindowControls()}
@@ -1052,37 +1102,42 @@ export function QuickAccessWindow() {
         </div>
       ) : (
         <>
-          {/* 精简搜索栏（空白区也支持拖动窗口） */}
+          {/* 一体化顶部搜索与分类过滤区（空白区支持拖动窗口） */}
           <div
             onMouseDown={handleWindowDragMouseDown}
-            className="shrink-0 border-b border-border/70 px-3.5 py-2 select-none"
+            className="shrink-0 border-b border-border/70 bg-surface-muted/30 px-3.5 pb-2.5 pt-0.5 select-none"
           >
             <div className="flex min-w-0 items-center gap-2">
-              <Search className="h-4 w-4 shrink-0 text-fg-subtle" />
-              <input
-                ref={searchRef}
-                type="text"
-                value={query}
-                onChange={(e) => {
-                  setQuery(e.target.value);
-                  if (quickSaveOpen) setQuickSaveOpen(false);
-                }}
-                placeholder={isSmall ? "搜索条目或缩写..." : "搜索条目、账号或缩写（如 gh、qqm）..."}
-                className="min-w-0 flex-1 bg-transparent text-sm text-fg placeholder:text-fg-subtle focus:outline-none"
-              />
-              {query && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuery("");
-                    searchRef.current?.focus();
+              <div className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/80 bg-surface/85 px-3 shadow-2xs transition-all focus-within:border-primary/60 focus-within:bg-surface focus-within:ring-2 focus-within:ring-primary/15">
+                <Search className="h-4 w-4 shrink-0 text-fg-subtle" />
+                <input
+                  ref={searchRef}
+                  type="text"
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    if (quickSaveOpen) setQuickSaveOpen(false);
                   }}
-                  aria-label="清空搜索词"
-                  className="rounded p-0.5 text-fg-subtle hover:bg-surface-hover hover:text-fg cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
+                  placeholder={
+                    isSmall ? "搜索条目或缩写..." : "搜索条目、账号或缩写（如 gh、qqm）..."
+                  }
+                  className="min-w-0 flex-1 bg-transparent text-sm text-fg placeholder:text-fg-subtle/80 focus:outline-none focus-visible:outline-none"
+                />
+                {busy && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />}
+                {query && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery("");
+                      searchRef.current?.focus();
+                    }}
+                    aria-label="清空搜索词"
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-fg-subtle transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
               <Button
                 type="button"
                 size="sm"
@@ -1098,7 +1153,11 @@ export function QuickAccessWindow() {
                   setNotice(null);
                   setQuickSaveOpen(true);
                 }}
-                className="h-7 shrink-0 gap-1 rounded-lg bg-surface-muted/60 px-2.5 text-xs hover:bg-surface-muted"
+                className={`h-9 shrink-0 gap-1.5 rounded-xl px-3 text-xs font-medium transition-colors ${
+                  quickSaveOpen
+                    ? "border border-border-strong bg-surface-muted text-fg hover:bg-surface-hover"
+                    : "border border-border/80 bg-surface/85 text-fg shadow-2xs hover:border-primary/40 hover:bg-primary-soft/60 hover:text-primary"
+                }`}
               >
                 {quickSaveOpen ? (
                   <>
@@ -1112,8 +1171,52 @@ export function QuickAccessWindow() {
                   </>
                 )}
               </Button>
-              {busy && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />}
             </div>
+            {!quickSaveOpen && (
+              <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                {(
+                  [
+                    ["all", "全部"],
+                    [1, "登录"],
+                    [3, "卡片"],
+                    [4, "身份"],
+                    [2, "笔记"],
+                  ] as const
+                ).map(([tVal, label]) => {
+                  const allCiphers = ctx?.ciphers ?? [];
+                  const count =
+                    tVal === "all"
+                      ? allCiphers.filter((c) => !c.deleted).length
+                      : allCiphers.filter((c) => !c.deleted && c.cipherType === tVal).length;
+                  if (tVal !== "all" && count === 0) return null;
+                  const active = typeFilter === tVal;
+                  return (
+                    <button
+                      key={String(tVal)}
+                      type="button"
+                      onClick={() => {
+                        setTypeFilter(tVal);
+                        setSelectedIndex(0);
+                      }}
+                      className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[11px] transition-all cursor-pointer ${
+                        active
+                          ? "bg-primary/15 font-medium text-primary ring-1 ring-inset ring-primary/30"
+                          : "text-fg-muted hover:bg-surface/70 hover:text-fg"
+                      }`}
+                    >
+                      <span>{label}</span>
+                      <span
+                        className={`tabular-nums text-[10px] ${
+                          active ? "text-primary/85" : "text-fg-subtle"
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* 提示或错误条 */}
@@ -1176,7 +1279,7 @@ export function QuickAccessWindow() {
               >
                 {orderedItems.length === 0 ? (
                   <div className="flex h-full flex-col items-center justify-center text-xs text-fg-subtle">
-                    没有匹配的登录条目
+                    没有匹配的条目
                   </div>
                 ) : (
                   orderedItems.slice(0, 60).map((entry, idx) => {
