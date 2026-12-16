@@ -439,7 +439,19 @@ export interface HotkeyStatusDto {
   shortcut: string;
 }
 
+export interface BrowserPopupSettings {
+  enabled: boolean;
+  username: boolean;
+  password: boolean;
+  showLocked: boolean;
+  autoTotp: boolean;
+  delayMs: number;
+  maxRows: number;
+  excludedHosts: string[];
+}
+
 export interface AutoTypeSettingsDto {
+  browserPopup: BrowserPopupSettings;
   hideOnBlur: boolean;
   clearBeforeType: boolean;
   tabDelayMs: number;
@@ -453,7 +465,21 @@ export interface SecuritySettingsDto {
   clipboardClearSecs: number;
 }
 
+export interface RegistrationReview {
+  name: string;
+  uri: string;
+  username: string;
+  password: string;
+  email: string;
+  serverUrl: string;
+  folders: VaultFolder[];
+  partial: boolean;
+}
+
 export interface QuickAccessContextDto {
+  targetGeneration: number;
+  targetPending: boolean;
+  registrations?: [string, string][];
   status: "logged_out" | "locked" | "unlocked";
   email?: string | null;
   serverUrl?: string | null;
@@ -580,12 +606,15 @@ export const api = {
   setGlobalHotkey: (shortcut: string) => invoke<HotkeyStatusDto>("set_global_hotkey", { shortcut }),
   getAutoTypeSettings: () => invoke<AutoTypeSettingsDto>("get_autotype_settings"),
   setAutoTypeSettings: (opts: {
+    browserPopup?: BrowserPopupSettings;
     hideOnBlur?: boolean;
     clearBeforeType?: boolean;
     tabDelayMs?: number;
     charDelayMs?: number;
     defaultSequence?: string;
   }) => invoke<AutoTypeSettingsDto>("set_autotype_settings", opts),
+  registrationDraft: (id: string, remove = false) =>
+    invoke<RegistrationReview | null>("registration_draft", { id, remove }),
   getQuickAccessContext: () => invoke<QuickAccessContextDto>("get_quick_access_context"),
   openQuickAccessPreview: () => invoke<void>("open_quick_access_preview"),
   hideQuickAccess: (restoreFocus = true) =>
@@ -597,12 +626,14 @@ export const api = {
   probeCursorWindow: () => invoke<TargetWindowInfo | null>("probe_cursor_window"),
   waitForDragProbe: () => invoke<TargetWindowInfo | null>("wait_for_drag_probe"),
   executeQuickFill: (
+    targetGeneration: number,
     cipherId: string,
     mode: string,
     copyTotpAfter = true,
     clearBeforeType = true,
   ) =>
     invoke<QuickFillResultDto>("execute_quick_fill", {
+      targetGeneration,
       cipherId,
       mode,
       copyTotpAfter,

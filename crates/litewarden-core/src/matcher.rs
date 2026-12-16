@@ -555,6 +555,50 @@ fn iter_cipher_uri_entries(cipher: &VaultCipher) -> Vec<(&str, Option<u8>)> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PopupPortMatch {
+    Same,
+    Different,
+}
+
+/// 仅默认和主域名规则允许同一 HTTPS 主机跨端口。优先采用条目中同端口的 URI。
+pub fn browser_popup_match(cipher: &VaultCipher, page: &Url) -> Option<PopupPortMatch> {
+    if cipher.deleted || cipher.cipher_type != 1 || page.scheme() != "https"
+        || !page.username().is_empty() || page.password().is_some()
+    {
+        return None;
+    }
+    let mut fallback = None;
+    for (raw, rule) in iter_cipher_uri_entries(cipher) {
+        let Ok(saved) = Url::parse(raw.trim()) else { continue };
+        if saved.scheme() != "https" || saved.host() != page.host()
+            || !saved.username().is_empty() || saved.password().is_some()
+        {
+            continue;
+        }
+        if saved.port() != page.port() {
+            if matches!(rule, None | Some(0)) {
+                fallback = Some(PopupPortMatch::Different);
+            }
+            continue;
+        }
+        let allowed = match rule {
+            None | Some(0 | 1) => true,
+            Some(2) => page.as_str().starts_with(saved.as_str()),
+            Some(3) => page == &saved,
+            _ => false,
+        };
+        if allowed {
+            return Some(PopupPortMatch::Same);
+        }
+    }
+    fallback
+}
+
+pub fn matches_browser_popup(cipher: &VaultCipher, page: &Url) -> bool {
+    browser_popup_match(cipher, page).is_some()
+}
+
 /// 若条目包含网页 URI 且全部设置了严格/禁止匹配（非默认/主域名），在浏览器已读到 URL 却未命中时不再做模糊启发式推荐
 fn has_only_strict_web_uris(cipher: &VaultCipher) -> bool {
     let mut web_count = 0usize;
@@ -677,6 +721,55 @@ fn match_browser_url_against_cipher(cipher: &VaultCipher, browser_url: &str) -> 
     if best > 0 { Some(best) } else { None }
 }
 
+fn title_score(title: &str, name: &str, brands: &[String], browser: bool) -> u32 {
+    if title.is_empty() {
+        return 0;
+    }
+    if name.chars().count() >= 2 {
+        if title == name {
+            return 480;
+        }
+        if contains_token_safe(title, name) {
+            return 380;
+        }
+        if !browser && title.chars().count() >= 2 && contains_token_safe(name, title) {
+            return 350;
+        }
+    }
+    if brands.iter().any(|brand| contains_token_safe(title, brand)) { 320 } else { 0 }
+}
+
+/// 标题仅用于推荐排序，不作为网页来源。只对默认或主域名规则的 HTTPS 登录条目启用。
+pub fn popup_title_score(cipher: &VaultCipher, clean_title_lower: &str) -> Option<u32> {
+    if clean_title_lower.is_empty() || cipher.deleted || cipher.cipher_type != 1 {
+        return None;
+    }
+    let mut has_site = false;
+    let mut brands = Vec::new();
+    for (raw, rule) in iter_cipher_uri_entries(cipher) {
+        let raw = raw.trim();
+        if is_non_web_uri(raw) {
+            continue;
+        }
+        // 混合规则也不能用标题绕过用户设置的严格或禁止匹配。
+        if !matches!(rule, None | Some(0)) {
+            return None;
+        }
+        let Ok(url) = Url::parse(raw) else { continue };
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            continue;
+        }
+        has_site = true;
+        if url.domain().is_some_and(|d| d.contains('.'))
+            && let Some(brand) = extract_domain_brand(raw)
+        {
+            brands.push(brand);
+        }
+    }
+    let score = title_score(clean_title_lower, &cipher.name.trim().to_ascii_lowercase(), &brands, true);
+    (has_site && score > 0).then_some(score)
+}
+
 /// 启发式智能匹配：融合进程名、PE 产品名/描述、中英文别名、清洗后的窗口标题、URI 主域名与账号邮箱域名
 fn heuristic_match(cipher: &VaultCipher, target: &TargetWindowInfo) -> Option<u32> {
     let effective_title = if target.is_browser {
@@ -777,28 +870,7 @@ fn heuristic_match(cipher: &VaultCipher, target: &TargetWindowInfo) -> Option<u3
         }
     }
 
-    // 2. 清洗后的窗口标题匹配条目名称
-    if !title_lower.is_empty() && !name_lower.is_empty() && name_chars >= 2 {
-        if title_lower == name_lower {
-            best = best.max(480);
-        } else if contains_token_safe(&title_lower, &name_lower) {
-            best = best.max(380);
-        } else if !target.is_browser
-            && title_lower.chars().count() >= 2
-            && contains_token_safe(&name_lower, &title_lower)
-        {
-            best = best.max(350);
-        }
-    }
-
-    // 3. 清洗后的窗口标题命中条目 URI 域名主干（如 "登录QQ邮箱" 命中 mail.qq.com 的 "qq"）
-    if !title_lower.is_empty() {
-        for brand in &uri_brands {
-            if contains_token_safe(&title_lower, brand) {
-                best = best.max(320);
-            }
-        }
-    }
+    best = best.max(title_score(&title_lower, &name_lower, &uri_brands, target.is_browser));
 
     if best > 0 { Some(best) } else { None }
 }

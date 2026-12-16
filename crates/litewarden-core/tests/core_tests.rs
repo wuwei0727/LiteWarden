@@ -275,7 +275,9 @@ fn test_full_sync_decrypt_with_passkeys_and_sqlite_cache() {
     };
     let raw_json = serde_json::to_string(&raw_sync).unwrap();
     assert!(!raw_json.contains("S3cur3P@ss!"), "落盘 JSON 绝不能含明文密码");
+    assert!(!store.has_account().unwrap());
     store.save_account(&meta, Some(&raw_json)).unwrap();
+    assert!(store.has_account().unwrap());
 
     let (loaded_meta, loaded_raw_json) = store.load_account().unwrap().unwrap();
     let parsed_sync: RawSyncResponse =
@@ -1104,6 +1106,59 @@ fn test_uri_match_types_multi_port_starts_with_exact_regex_and_never() {
         card: None,
         identity: None,
     };
+
+    // 自动弹窗的站点边界比快捷搜索严格，弱匹配必须留在手动路径。
+    let page = url::Url::parse("https://corp.example.com/admin/login").unwrap();
+    for (uri, rule, expected) in [
+        ("https://corp.example.com:443", None, true),
+        ("https://corp.example.com/admin", Some(2), true),
+        ("https://corp.example.com/admin/Login", Some(3), false),
+        ("https://corp.example.com/admin/login", Some(3), true),
+        ("https://corp.example.com/other", Some(2), false),
+        ("https://corp.example.com", Some(5), false),
+        ("https://corp.example.com", Some(4), false),
+        ("https://corp.example.com:8443", Some(0), true),
+        ("https://corp.example.com:8443/other", None, true),
+        ("https://corp.example.com:8443", Some(1), false),
+        ("https://corp.example.com:8443", Some(2), false),
+        ("https://corp.example.com:8443/admin/login", Some(3), false),
+        ("https://corp.example.com:8443", Some(5), false),
+        ("https://other.example.com:8443", None, false),
+        ("http://corp.example.com:8443", None, false),
+        ("https://example.com", None, false),
+        ("https://corp.example.com.evil.example", None, false),
+        ("https://other@corp.example.com", None, false),
+        ("http://corp.example.com", None, false),
+    ] {
+        let item = make_web_cipher("popup", "corp.example.com", uri, rule);
+        assert_eq!(litewarden_core::matcher::matches_browser_popup(&item, &page), expected, "{uri}");
+    }
+
+    use litewarden_core::matcher::{browser_popup_match, PopupPortMatch};
+    let alt = url::Url::parse("https://corp.example.com:8443/login").unwrap();
+    let mut multi = make_web_cipher("multi", "multi", alt.as_str(), None);
+    assert_eq!(browser_popup_match(&multi, &page), Some(PopupPortMatch::Different));
+    let same = make_web_cipher("default", "default", page.as_str(), None);
+    assert_eq!(browser_popup_match(&same, &alt), Some(PopupPortMatch::Different));
+    multi.uri_entries.extend(same.uri_entries);
+    assert_eq!(browser_popup_match(&multi, &page), Some(PopupPortMatch::Same));
+
+    use litewarden_core::matcher::{popup_title_score, strip_browser_title_suffix};
+    let title = strip_browser_title_suffix("Login - BV - Google Chrome").to_ascii_lowercase();
+    let mut smart = make_web_cipher("smart", "BV", "https://panel.example.org/login", None);
+    assert_eq!(popup_title_score(&smart, &title), Some(380));
+    assert_eq!(popup_title_score(&smart, "bv"), Some(480));
+    assert_eq!(popup_title_score(&smart, "example login"), Some(320));
+    assert_eq!(popup_title_score(&smart, "abvcd"), None);
+    for rule in 1..=5 {
+        let strict = make_web_cipher("strict", "BV", "https://portal.example.net", Some(rule));
+        assert_eq!(popup_title_score(&strict, "bv"), None);
+        smart.uri_entries.extend(strict.uri_entries);
+        assert_eq!(popup_title_score(&smart, "bv"), None);
+        smart.uri_entries.pop();
+    }
+    smart.deleted = true;
+    assert_eq!(popup_title_score(&smart, "bv"), None);
 
     let nas_5000 = make_web_cipher("nas", "内网群晖", "http://192.168.1.10:5000", Some(1));
     let router_8080 = make_web_cipher("router", "内网后台", "http://192.168.1.10:8080", Some(1));

@@ -98,6 +98,15 @@ impl VaultStore {
         Ok(())
     }
 
+    /// 锁定时只判断是否有可解锁的账号，无需读取整份同步缓存。
+    pub fn has_account(&self) -> CoreResult<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM account_state WHERE id = 1)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn load_account(&self) -> CoreResult<Option<(StoredAccountMeta, Option<String>)>> {
         let row = self
             .conn

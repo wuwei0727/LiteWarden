@@ -14,18 +14,22 @@ const QuickAccessWindow = lazy(() =>
   import("./components/QuickAccessWindow").then((m) => ({ default: m.QuickAccessWindow })),
 );
 
-let isQuickAccess = false;
+const LoginSave = lazy(() => import("./components/LoginSave"));
+const AutofillPopup = lazy(() => import("./components/AutofillPopup"));
+
+let windowLabel = "main";
 try {
-  isQuickAccess = getCurrentWebviewWindow().label === "quick-access";
+  windowLabel = getCurrentWebviewWindow().label;
 } catch {
-  isQuickAccess = false;
+  // 普通浏览器预览使用主窗口。
 }
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ErrorBoundary>
       <Suspense fallback={<div className="h-screen w-screen bg-bg" />}>
-        {isQuickAccess ? <QuickAccessWindow /> : <App />}
+        {windowLabel === "login-save" ? <LoginSave /> : windowLabel === "autofill-popup" ? <AutofillPopup /> :
+          windowLabel === "quick-access" ? <QuickAccessWindow /> : <App />}
       </Suspense>
     </ErrorBoundary>
   </StrictMode>,

@@ -27,7 +27,7 @@ use windows::core::{PCWSTR, PWSTR, w};
 
 use super::{browser_url, pe_meta};
 
-fn get_window_title(hwnd: HWND) -> String {
+pub(super) fn get_window_title(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
         if len <= 0 {
@@ -44,7 +44,7 @@ fn get_window_title(hwnd: HWND) -> String {
     }
 }
 
-fn query_process_image(pid: u32) -> Option<(String, String)> {
+pub(super) fn query_process_image(pid: u32) -> Option<(String, String)> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = vec![0u16; 1024];
@@ -100,7 +100,7 @@ pub fn is_current_process_elevated() -> bool {
     unsafe { is_token_elevated(GetCurrentProcess()).unwrap_or(false) }
 }
 
-fn is_target_elevated_above_self(target_pid: u32) -> bool {
+pub(super) fn is_target_elevated_above_self(target_pid: u32) -> bool {
     if is_current_process_elevated() {
         return false;
     }

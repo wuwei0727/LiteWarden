@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD},
@@ -36,18 +36,113 @@ use zeroize::Zeroizing;
 #[cfg(windows)]
 use crate::platform::windows::{dpapi, win_hello};
 
+// 只属于当前解锁会话，不进快照、数据库、生成历史或诊断日志。
+pub struct RegistrationDraft {
+    pub id: String,
+    pub site: String,
+    pub username: String,
+    pub password: zeroize::Zeroizing<String>,
+    pub partial: bool,
+    pub edit: Option<RegistrationEdit>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationEdit {
+    pub name: String,
+    pub username: String,
+    pub password: String,
+    pub uri: String,
+    pub folder_id: Option<String>,
+}
+
+impl Drop for RegistrationEdit {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
 pub struct UnlockedSession {
+    pub session_id: Uuid,
+    pub registrations: Vec<RegistrationDraft>,
     pub meta: StoredAccountMeta,
     pub user_key: SymmetricKey,
     pub access_token: Option<String>,
     pub snapshot: VaultSnapshot,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BrowserPopupSettings {
+    pub enabled: bool,
+    pub username: bool,
+    pub password: bool,
+    pub show_locked: bool,
+    pub auto_totp: bool,
+    pub delay_ms: u64,
+    pub max_rows: usize,
+    pub excluded_hosts: Vec<String>,
+}
+
+impl Default for BrowserPopupSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            username: true,
+            password: true,
+            show_locked: false,
+            auto_totp: true,
+            delay_ms: 150,
+            max_rows: 5,
+            excluded_hosts: Vec::new(),
+        }
+    }
+}
+
+impl BrowserPopupSettings {
+    fn normalized(mut self) -> Self {
+        self.delay_ms = self.delay_ms.clamp(80, 800);
+        self.max_rows = self.max_rows.clamp(1, 8);
+        self.excluded_hosts = self.excluded_hosts.iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+}
+
+#[derive(Default)]
+struct Capture {
+    generation: u64,
+    pending: bool,
+    target: Option<TargetWindowInfo>,
+    focus: isize,
+}
+
+impl Capture {
+    fn begin(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = true;
+        self.target = None;
+        self.focus = 0;
+        self.generation
+    }
+
+    fn finish(&mut self, generation: u64, target: Option<TargetWindowInfo>, focus: isize) -> bool {
+        if generation != self.generation { return false; }
+        self.pending = false;
+        self.focus = if target.is_some() { focus } else { 0 };
+        self.target = target;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+}
+
 pub struct AppState {
+    browser_popup: std::sync::RwLock<BrowserPopupSettings>,
     pub db_path: std::sync::RwLock<PathBuf>,
     pub session: Mutex<Option<UnlockedSession>>,
-    pub captured_target: std::sync::Mutex<Option<TargetWindowInfo>>,
-    pub captured_focus_hwnd: AtomicIsize,
+    capture: std::sync::Mutex<Capture>,
     pub session_pin: std::sync::Mutex<Option<PinProtectedPayload>>,
     pub hide_on_blur: AtomicBool,
     pub clear_before_type: AtomicBool,
@@ -80,10 +175,10 @@ impl AppState {
             .as_secs();
 
         let state = Self {
+            browser_popup: std::sync::RwLock::new(BrowserPopupSettings::default()),
             db_path: std::sync::RwLock::new(db_path),
             session: Mutex::new(None),
-            captured_target: std::sync::Mutex::new(None),
-            captured_focus_hwnd: AtomicIsize::new(0),
+            capture: std::sync::Mutex::default(),
             session_pin: std::sync::Mutex::new(None),
             hide_on_blur: AtomicBool::new(true),
             clear_before_type: AtomicBool::new(true),
@@ -125,6 +220,11 @@ impl AppState {
     pub fn reload_settings_from_store(&self) {
         let db_path = self.current_db_path();
         let store = VaultStore::open(&db_path).ok();
+        let popup = store.as_ref()
+            .and_then(|s| s.get_setting("browser_popup").ok().flatten())
+            .and_then(|v| serde_json::from_str::<BrowserPopupSettings>(&v).ok())
+            .unwrap_or_default().normalized();
+        *self.browser_popup.write().unwrap_or_else(|e| e.into_inner()) = popup;
         let hide_on_blur = store
             .as_ref()
             .and_then(|s| s.get_setting("quick_access_hide_on_blur").ok().flatten())
@@ -266,6 +366,18 @@ impl AppState {
 
     pub fn get_hide_on_blur(&self) -> bool {
         self.hide_on_blur.load(Ordering::SeqCst)
+    }
+
+    pub fn browser_popup(&self) -> BrowserPopupSettings {
+        self.browser_popup.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_browser_popup(&self, settings: BrowserPopupSettings) -> Result<(), String> {
+        let settings = settings.normalized();
+        let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+        self.open_store()?.set_setting("browser_popup", &json).map_err(|e| e.to_string())?;
+        *self.browser_popup.write().unwrap_or_else(|e| e.into_inner()) = settings;
+        Ok(())
     }
 
     pub fn set_hide_on_blur(&self, value: bool) -> Result<(), String> {
@@ -513,18 +625,28 @@ impl AppState {
             .unwrap_or(0);
         #[cfg(not(windows))]
         let focus = 0isize;
-        self.captured_focus_hwnd.store(focus, Ordering::SeqCst);
-        if let Ok(mut guard) = self.captured_target.lock() {
-            *guard = target;
-        }
+        let mut capture = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = capture.generation;
+        capture.finish(generation, target, focus);
     }
 
-    pub fn get_captured_focus_hwnd(&self) -> isize {
-        self.captured_focus_hwnd.load(Ordering::SeqCst)
+    #[cfg(windows)]
+    pub fn begin_capture(&self) -> u64 {
+        self.capture.lock().unwrap_or_else(|e| e.into_inner()).begin()
+    }
+
+    #[cfg(windows)]
+    pub fn finish_capture(&self, generation: u64, target: Option<TargetWindowInfo>, focus: isize) -> bool {
+        self.capture.lock().unwrap_or_else(|e| e.into_inner()).finish(generation, target, focus)
+    }
+
+    pub fn capture_snapshot(&self) -> (u64, bool, Option<TargetWindowInfo>, isize) {
+        let c = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        (c.generation, c.pending, c.target.clone(), c.focus)
     }
 
     pub fn get_captured_target(&self) -> Option<TargetWindowInfo> {
-        self.captured_target.lock().ok().and_then(|g| g.clone())
+        self.capture_snapshot().2
     }
 
     pub fn open_store(&self) -> Result<VaultStore, String> {
@@ -718,6 +840,8 @@ pub async fn perform_login(
 
             let mut guard = state.session.lock().await;
             *guard = Some(UnlockedSession {
+                session_id: Uuid::new_v4(),
+                registrations: Vec::new(),
                 meta,
                 user_key,
                 access_token: Some(token.access_token),
@@ -821,6 +945,8 @@ pub async fn perform_login_api_key(
 
     let mut guard = state.session.lock().await;
     *guard = Some(UnlockedSession {
+        session_id: Uuid::new_v4(),
+        registrations: Vec::new(),
         meta,
         user_key,
         access_token: Some(token.access_token),
@@ -873,6 +999,8 @@ pub async fn perform_unlock(
 
     let mut guard = state.session.lock().await;
     *guard = Some(UnlockedSession {
+        session_id: Uuid::new_v4(),
+        registrations: Vec::new(),
         meta,
         user_key,
         access_token: None,
@@ -1014,6 +1142,8 @@ pub async fn perform_unlock_with_pin(
 
     let mut guard = state.session.lock().await;
     *guard = Some(UnlockedSession {
+        session_id: Uuid::new_v4(),
+        registrations: Vec::new(),
         meta,
         user_key,
         access_token: None,
@@ -1148,6 +1278,8 @@ pub async fn perform_unlock_with_winhello(
 
         let mut guard = state.session.lock().await;
         *guard = Some(UnlockedSession {
+            session_id: Uuid::new_v4(),
+            registrations: Vec::new(),
             meta,
             user_key,
             access_token: None,
@@ -1298,6 +1430,7 @@ pub struct CipherMutationResultDto {
 }
 
 struct AuthedWriteCtx {
+    registration: Option<String>,
     client: BitwardenClient,
     meta: StoredAccountMeta,
     user_key: SymmetricKey,
@@ -1305,14 +1438,17 @@ struct AuthedWriteCtx {
 }
 
 async fn prepare_authed_write(state: &AppState) -> Result<AuthedWriteCtx, String> {
+    prepare_write_for_draft(state, None).await
+}
+
+async fn prepare_write_for_draft(state: &AppState, draft: Option<&str>) -> Result<AuthedWriteCtx, String> {
     let (mut meta, user_key, existing_access_token) = {
         let guard = state.session.lock().await;
         let session = guard.as_ref().ok_or_else(|| "密码库处于锁定状态".to_string())?;
-        (
-            session.meta.clone(),
-            session.user_key.clone(),
-            session.access_token.clone(),
-        )
+        if draft.is_some_and(|id| !session.registrations.iter().any(|r| r.id == id)) {
+            return Err("草稿已失效".into());
+        }
+        (session.meta.clone(), session.user_key.clone(), session.access_token.clone())
     };
 
     let endpoints = ServerEndpoints::from_input(&meta.server_url).map_err(|e| e.to_string())?;
@@ -1333,6 +1469,7 @@ async fn prepare_authed_write(state: &AppState) -> Result<AuthedWriteCtx, String
     };
 
     Ok(AuthedWriteCtx {
+        registration: draft.map(str::to_owned),
         client,
         meta,
         user_key,
@@ -1375,16 +1512,22 @@ async fn commit_raw_sync_mutation(
     new_meta.synced_at = Some(synced_at.clone());
 
     let raw_sync_json = serde_json::to_string(&raw_sync).map_err(|e| e.to_string())?;
+    let snapshot =
+        decrypt_sync_response(&raw_sync, &ctx.user_key, &new_meta.server_url, Some(synced_at))
+            .map_err(|e| e.to_string())?;
+
+    // 保存浮窗发起请求后可能发生锁库或切换账号，旧响应不能写回新会话。
+    let mut guard = state.session.lock().await;
+    if let Some(id) = &ctx.registration
+        && !guard.as_ref().is_some_and(|s| s.registrations.iter().any(|d| &d.id == id))
+    {
+        return Err("草稿已失效，请同步后检查保存结果".into());
+    }
     let store = state.open_store()?;
     store
         .save_account(&new_meta, Some(&raw_sync_json))
         .map_err(|e| e.to_string())?;
 
-    let snapshot =
-        decrypt_sync_response(&raw_sync, &ctx.user_key, &new_meta.server_url, Some(synced_at))
-            .map_err(|e| e.to_string())?;
-
-    let mut guard = state.session.lock().await;
     if let Some(session) = guard.as_mut() {
         session.meta = new_meta;
         session.access_token = Some(ctx.access_token);
@@ -1398,7 +1541,15 @@ pub async fn perform_create_cipher(
     state: &AppState,
     input: CipherWriteInput,
 ) -> Result<CipherMutationResultDto, String> {
-    let mut ctx = prepare_authed_write(state).await?;
+    create_for_draft(state, input, None).await
+}
+
+pub async fn create_for_draft(
+    state: &AppState,
+    input: CipherWriteInput,
+    draft: Option<&str>,
+) -> Result<CipherMutationResultDto, String> {
+    let mut ctx = prepare_write_for_draft(state, draft).await?;
     let payload = encrypt_cipher_for_create(&input, &ctx.user_key).map_err(|e| e.to_string())?;
 
     let created = match ctx.client.create_cipher(&ctx.access_token, &payload).await {
@@ -1530,12 +1681,22 @@ pub async fn perform_update_cipher(
     cipher_id: String,
     input: CipherWriteInput,
 ) -> Result<VaultSnapshot, String> {
-    let mut ctx = prepare_authed_write(state).await?;
+    update_for_draft(state, cipher_id, input, None).await
+}
+
+pub async fn update_for_draft(
+    state: &AppState,
+    cipher_id: String,
+    input: CipherWriteInput,
+    draft: Option<(&str, &str)>,
+) -> Result<VaultSnapshot, String> {
+    let mut ctx = prepare_write_for_draft(state, draft.map(|d| d.0)).await?;
     let mut raw_sync = load_cached_raw_sync(state)?;
 
     // 写回前先从云端拉取最新单条记录，确保 revisionDate、Passkey 与其他设备修改绝不被旧缓存覆盖
     let latest_existing = match fetch_latest_raw_cipher(&mut ctx, &cipher_id).await {
         Ok(c) => c,
+        Err(_) if draft.is_some() => return Err("无法核对最新条目，请同步后重试".into()),
         Err(_) => raw_sync
             .ciphers
             .iter()
@@ -1544,8 +1705,24 @@ pub async fn perform_update_cipher(
             .ok_or_else(|| "找不到要修改的条目，请先同步刷新".to_string())?,
     };
 
-    let encrypted = encrypt_cipher_for_update(&latest_existing, &input, &ctx.user_key)
+    if let Some((_, revision)) = draft {
+        if latest_existing.revision_date.as_deref() != Some(revision)
+            || latest_existing.deleted_date.is_some() || latest_existing.organization_id.is_some()
+            || latest_existing.cipher_type != 1 {
+            return Err("条目已变化，请同步后再试".into());
+        }
+    }
+    let mut encrypted = encrypt_cipher_for_update(&latest_existing, &input, &ctx.user_key)
         .map_err(|e| e.to_string())?;
+    if draft.is_some() {
+        // 浮窗更新只替换密码、名称和分组，其余密文和未知字段原样保留。
+        let password = encrypted.login.take().and_then(|l| l.password).ok_or("密码不能为空")?;
+        encrypted.login = latest_existing.login;
+        encrypted.login.as_mut().ok_or("登录信息已变化")?.password = Some(password);
+        encrypted.fields = latest_existing.fields;
+        encrypted.notes = latest_existing.notes;
+        encrypted.favorite = latest_existing.favorite;
+    }
     let req_body = build_cipher_update_request(&encrypted);
 
     let updated = match ctx
@@ -2260,4 +2437,24 @@ pub async fn create_passkey_for_plugin(
     }
 
     Ok((response, cred_bytes))
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn late_probes_cannot_replace_a_newer_hotkey_target() {
+        let mut capture = Capture::default();
+        let pinned = capture.generation;
+        let first = capture.begin();
+        let latest = capture.begin();
+        assert!(!capture.finish(pinned, None, 0));
+        assert!(!capture.finish(first, None, 0));
+        assert!(capture.pending);
+        assert!(capture.finish(latest, None, 123));
+        assert!(!capture.pending);
+        assert_eq!(capture.focus, 0);
+        assert!(!capture.finish(latest, None, 0));
+    }
 }

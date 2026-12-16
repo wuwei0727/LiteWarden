@@ -1,6 +1,8 @@
 mod clipboard;
 mod diag_log;
 mod platform;
+#[cfg(windows)]
+mod quick_hotkey;
 mod state;
 
 use std::collections::HashMap;
@@ -93,7 +95,7 @@ fn present_quick_access_window(
             let handle_for_main = app_for_top.clone();
             let _ = app_for_top.run_on_main_thread(move || {
                 if let Some(win) = handle_for_main.get_webview_window("quick-access") {
-                    if win.is_visible().unwrap_or(false) {
+                    if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
                         if let Ok(hwnd) = win.hwnd() {
                             platform::windows::window_probe::promote_window_topmost(hwnd.0 as isize);
                         }
@@ -899,6 +901,7 @@ struct HotkeyStatusDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AutoTypeSettingsDto {
+    browser_popup: state::BrowserPopupSettings,
     hide_on_blur: bool,
     clear_before_type: bool,
     tab_delay_ms: u64,
@@ -970,6 +973,9 @@ fn spawn_silent_sync_if_stale(app: tauri::AppHandle, min_stale_secs: i64) {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct QuickAccessContextDto {
+    target_generation: u64,
+    target_pending: bool,
+    registrations: Vec<(String, String)>,
     status: String,
     email: Option<String>,
     server_url: Option<String>,
@@ -1061,15 +1067,24 @@ async fn login_vault_api_key(
     perform_login_api_key(&state, req).await
 }
 
+fn finish_vault_unlock(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    platform::windows::browser_popup::finish_unlock(window);
+    #[cfg(not(windows))]
+    let _ = window;
+    let _ = app.emit("vault-unlocked", ());
+}
+
 #[tauri::command]
 async fn unlock_vault(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     master_password: String,
 ) -> Result<litewarden_core::models::VaultSnapshot, String> {
     state.touch_activity();
     let res = perform_unlock(&state, master_password).await?;
-    let _ = app.emit("vault-unlocked", ());
+    finish_vault_unlock(&app, &window);
     spawn_silent_sync_if_stale(app.clone(), 120);
     Ok(res)
 }
@@ -1077,6 +1092,7 @@ async fn unlock_vault(
 #[tauri::command]
 async fn unlock_vault_with_pin(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     pin: String,
 ) -> Result<litewarden_core::models::VaultSnapshot, String> {
@@ -1084,7 +1100,7 @@ async fn unlock_vault_with_pin(
     let res = perform_unlock_with_pin(&state, pin).await;
     let _ = app.emit("pin-status-changed", state.get_pin_status());
     if res.is_ok() {
-        let _ = app.emit("vault-unlocked", ());
+        finish_vault_unlock(&app, &window);
         spawn_silent_sync_if_stale(app.clone(), 120);
     }
     res
@@ -1140,7 +1156,7 @@ async fn unlock_vault_with_winhello(
         0isize
     };
     let res = perform_unlock_with_winhello(&state, parent_hwnd).await?;
-    let _ = app.emit("vault-unlocked", ());
+    finish_vault_unlock(&app, &window);
     spawn_silent_sync_if_stale(app.clone(), 120);
     Ok(res)
 }
@@ -1399,18 +1415,31 @@ async fn delete_folder(
     Ok(snapshot)
 }
 
+fn clear_quick_access(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    platform::windows::browser_popup::cancel_unlock();
+    if let Some(qa) = app.get_webview_window("quick-access") {
+        let _ = qa.hide();
+        let _ = app.emit_to("quick-access", "vault-locked", ());
+    }
+    let _ = app.emit_to("login-save", "vault-locked", ());
+}
+
 #[tauri::command]
-async fn lock_vault(state: State<'_, AppState>) -> Result<(), String> {
+async fn lock_vault(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let mut guard = state.session.lock().await;
     *guard = None; // SymmetricKey 触发 ZeroizeOnDrop，自动擦除内存密钥
+    drop(guard);
+    clear_quick_access(&app);
     Ok(())
 }
 
 #[tauri::command]
-async fn logout_vault(state: State<'_, AppState>) -> Result<(), String> {
+async fn logout_vault(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let mut guard = state.session.lock().await;
     *guard = None;
     drop(guard);
+    clear_quick_access(&app);
 
     let _ = state.clear_pin();
     let _ = state.clear_winhello();
@@ -1676,29 +1705,21 @@ fn get_totp(secret: String) -> Result<TotpCode, String> {
 }
 
 #[tauri::command]
-async fn scan_screen_totp_qr(app: tauri::AppHandle) -> Result<String, String> {
+async fn scan_screen_totp_qr(window: tauri::WebviewWindow) -> Result<String, String> {
     #[cfg(windows)]
     {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.hide();
+        if !matches!(window.label(), "main" | "quick-access") {
+            return Err("请在条目编辑器中使用截屏识别".into());
         }
-        // 等待 Win11 DWM 窗口淡出动画完全结束，避免半透明残影遮挡浏览器二维码
-        tokio::time::sleep(std::time::Duration::from_millis(360)).await;
-        let res = tokio::task::spawn_blocking(
-            platform::windows::qr_scan::capture_virtual_screen_totp_qr,
-        )
+        tokio::task::spawn_blocking(move || {
+            platform::windows::qr_scan::capture_virtual_screen_totp_qr(window.app_handle())
+        })
         .await
-        .map_err(|e| format!("截屏扫码任务异常: {e}"))?;
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-        }
-        res
+        .map_err(|e| format!("截屏扫码任务异常: {e}"))?
     }
     #[cfg(not(windows))]
     {
-        let _ = app;
+        let _ = window;
         Err("当前平台暂不支持截屏识别二维码".into())
     }
 }
@@ -2478,6 +2499,7 @@ fn set_global_hotkey(
 #[tauri::command]
 fn get_autotype_settings(state: State<'_, AppState>) -> AutoTypeSettingsDto {
     AutoTypeSettingsDto {
+        browser_popup: state.browser_popup(),
         hide_on_blur: state.get_hide_on_blur(),
         clear_before_type: state.get_clear_before_type(),
         tab_delay_ms: state.get_tab_delay_ms(),
@@ -2490,12 +2512,18 @@ fn get_autotype_settings(state: State<'_, AppState>) -> AutoTypeSettingsDto {
 fn set_autotype_settings(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    browser_popup: Option<state::BrowserPopupSettings>,
     hide_on_blur: Option<bool>,
     clear_before_type: Option<bool>,
     tab_delay_ms: Option<u64>,
     char_delay_ms: Option<u64>,
     default_sequence: Option<String>,
 ) -> Result<AutoTypeSettingsDto, String> {
+    if let Some(v) = browser_popup {
+        state.set_browser_popup(v)?;
+        #[cfg(windows)]
+        platform::windows::browser_popup::settings_changed();
+    }
     if let Some(v) = hide_on_blur {
         state.set_hide_on_blur(v)?;
     }
@@ -2516,11 +2544,57 @@ fn set_autotype_settings(
     Ok(dto)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RegistrationReview {
+    name: String,
+    uri: String,
+    username: String,
+    password: String,
+    partial: bool,
+    email: String,
+    server_url: String,
+    folders: Vec<litewarden_core::models::VaultFolder>,
+}
+
+#[tauri::command]
+async fn registration_draft(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    remove: bool,
+) -> Result<Option<RegistrationReview>, String> {
+    if window.label() != "quick-access" {
+        return Err("仅限快捷浮窗查看注册草稿".into());
+    }
+    let mut guard = state.session.lock().await;
+    let session = guard.as_mut().ok_or("密码库已锁定")?;
+    let Some(index) = session.registrations.iter().position(|r| r.id == id) else {
+        return Ok(None);
+    };
+    if remove {
+        session.registrations.remove(index);
+        return Ok(None);
+    }
+    let draft = &session.registrations[index];
+    let edit = draft.edit.as_ref();
+    Ok(Some(RegistrationReview {
+        name: edit.map_or_else(|| draft.site.clone(), |e| e.name.clone()),
+        uri: edit.map_or_else(|| format!("https://{}", draft.site), |e| e.uri.clone()),
+        username: edit.map_or_else(|| draft.username.clone(), |e| e.username.clone()),
+        password: edit.map_or_else(|| draft.password.to_string(), |e| e.password.clone()),
+        partial: draft.partial,
+        email: session.meta.email.clone(),
+        server_url: session.meta.server_url.clone(),
+        folders: session.snapshot.folders.clone(),
+    }))
+}
+
 #[tauri::command]
 async fn get_quick_access_context(
     state: State<'_, AppState>,
 ) -> Result<QuickAccessContextDto, String> {
-    let target = state.get_captured_target();
+    let (target_generation, target_pending, target, _) = state.capture_snapshot();
     let hotkey = get_hotkey_status();
     let hide_on_blur = state.get_hide_on_blur();
     let clear_before_type = state.get_clear_before_type();
@@ -2560,6 +2634,8 @@ async fn get_quick_access_context(
             &usage_scores,
         );
         return Ok(QuickAccessContextDto {
+            target_generation, target_pending,
+            registrations: session.registrations.iter().rev().map(|r| (r.id.clone(), r.site.clone())).collect(),
             status: "unlocked".into(),
             email: Some(session.meta.email.clone()),
             server_url: Some(session.meta.server_url.clone()),
@@ -2581,6 +2657,8 @@ async fn get_quick_access_context(
     let store = state.open_store()?;
     if let Some((meta, _)) = store.load_account().map_err(|e| e.to_string())? {
         return Ok(QuickAccessContextDto {
+            target_generation, target_pending,
+            registrations: vec![],
             status: "locked".into(),
             email: Some(meta.email),
             server_url: Some(meta.server_url),
@@ -2599,6 +2677,8 @@ async fn get_quick_access_context(
     }
 
     Ok(QuickAccessContextDto {
+        target_generation, target_pending,
+        registrations: vec![],
         status: "logged_out".into(),
         email: None,
         server_url: None,
@@ -2741,9 +2821,13 @@ async fn execute_quick_fill(
     mode: String,
     copy_totp_after: Option<bool>,
     clear_before_type: Option<bool>,
+    target_generation: u64,
 ) -> Result<QuickFillResultDto, String> {
-    let target = state
-        .get_captured_target()
+    let (generation, pending, target, focus_hwnd) = state.capture_snapshot();
+    if pending || target_generation != generation {
+        return Err("目标窗口识别中或已变化，请核对后再填充".into());
+    }
+    let target = target
         .ok_or_else(|| "未检测到目标外部窗口，请在需要填充的软件内按 Ctrl+Alt+Space 呼出".to_string())?;
 
     let (cipher, matched_seq) = {
@@ -2819,6 +2903,9 @@ async fn execute_quick_fill(
         steps = inject_clear_before_fields(steps);
     }
 
+    if state.capture_snapshot().0 != generation {
+        return Err("目标窗口已变化，请重新选择".into());
+    }
     // 先隐藏浮窗，再恢复焦点执行键入
     if let Some(qa) = app.get_webview_window("quick-access") {
         let _ = qa.hide();
@@ -2831,7 +2918,7 @@ async fn execute_quick_fill(
         let timing = platform::windows::autotype::AutoTypeTiming {
             char_delay_ms: state.get_char_delay_ms(),
             tab_delay_ms: state.get_tab_delay_ms(),
-            focus_hwnd: state.get_captured_focus_hwnd(),
+            focus_hwnd,
         };
         tokio::task::spawn_blocking(move || {
             platform::windows::autotype::execute_autotype(&target_clone, &steps, timing)
@@ -2901,6 +2988,12 @@ async fn execute_quick_fill(
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    platform::windows::browser_popup::cancel_unlock();
+    present_main_window(app);
+}
+
+fn present_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -3101,6 +3194,8 @@ pub fn run() {
                 let app_for_close = app.handle().clone();
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
+                        #[cfg(windows)]
+                        platform::windows::browser_popup::cancel_unlock();
                         if app_for_close.state::<AppState>().get_close_to_tray() {
                             api.prevent_close();
                             let _ = main_clone.hide();
@@ -3118,11 +3213,19 @@ pub fn run() {
                 let qa_clone = qa.clone();
                 let app_for_blur = app.handle().clone();
                 qa.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        // Alt+F4 与浮窗关闭按钮一致，保留当前会话内的新增草稿。
+                        api.prevent_close();
+                        let _ = qa_clone.hide();
+                        schedule_memory_trim(&app_for_blur);
+                        return;
+                    }
                     if let WindowEvent::Focused(false) = event {
                         if is_within_qa_open_grace_period() {
                             return;
                         }
                         if app_for_blur.state::<AppState>().get_hide_on_blur() {
+                            diag_log::info("quick-access", "快捷浮窗失焦，按设置收起");
                             let _ = qa_clone.hide();
                             schedule_memory_trim(&app_for_blur);
                         }
@@ -3160,6 +3263,8 @@ pub fn run() {
                     if let Some(main_win) = app.get_webview_window("main") {
                         let _ = main_win.hide();
                     }
+                } else {
+                    platform::windows::browser_popup::start(app.handle().clone());
                 }
             }
 
@@ -3175,31 +3280,7 @@ pub fn run() {
 
                 let app_handle = app.handle().clone();
                 platform::windows::hotkey::start_global_hotkey_listener(saved_hotkey, move || {
-                    let handle = app_handle.clone();
-                    let _ = app_handle.run_on_main_thread(move || {
-                        let Some(qa) = handle.get_webview_window("quick-access") else {
-                            return;
-                        };
-
-                        if qa.is_visible().unwrap_or(false) && qa.is_focused().unwrap_or(false) {
-                            let _ = qa.hide();
-                            let state = handle.state::<AppState>();
-                            if let Some(target) = state.get_captured_target() {
-                                platform::windows::window_probe::restore_foreground_window(
-                                    target.hwnd,
-                                );
-                            }
-                            return;
-                        }
-
-                        // 呼出浮窗前瞬间抓取前台窗口上下文
-                        let target = platform::windows::window_probe::capture_foreground_window();
-                        let state = handle.state::<AppState>();
-                        state.touch_activity();
-                        state.set_captured_target(target);
-
-                        present_quick_access_window(&handle, &qa, &state);
-                    });
+                    quick_hotkey::trigger(&app_handle);
                 });
 
                 // 启动 Windows 锁屏（Win+L）、系统睡眠/休眠与单实例唤醒监听
@@ -3248,10 +3329,12 @@ pub fn run() {
                         if state.get_hide_on_blur() {
                             continue;
                         }
+                        let (generation, pending, previous, _) = state.capture_snapshot();
+                        if pending { continue; }
                         if let Some(new_target) =
                             platform::windows::window_probe::capture_foreground_window()
                         {
-                            let changed = match state.get_captured_target() {
+                            let changed = match previous {
                                 Some(prev) => {
                                     prev.hwnd != new_target.hwnd
                                         || prev.title != new_target.title
@@ -3259,8 +3342,9 @@ pub fn run() {
                                 }
                                 None => true,
                             };
-                            if changed {
-                                state.set_captured_target(Some(new_target));
+                            if changed && unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize } == new_target.hwnd {
+                                let focus = platform::windows::window_probe::capture_focus_hwnd(new_target.hwnd).unwrap_or(0);
+                                if !state.finish_capture(generation, Some(new_target), focus) { continue; }
                                 let _ = qa.emit("quick-access-target-changed", ());
                             }
                         }
@@ -3394,6 +3478,11 @@ pub fn run() {
             set_global_hotkey,
             get_autotype_settings,
             set_autotype_settings,
+            #[cfg(windows)]
+            platform::windows::browser_popup::popup_action,
+            #[cfg(windows)]
+            platform::windows::browser_popup::save::login_save,
+            registration_draft,
             get_quick_access_context,
             open_quick_access_preview,
             hide_quick_access,

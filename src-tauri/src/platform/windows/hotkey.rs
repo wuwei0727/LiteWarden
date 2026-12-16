@@ -177,6 +177,14 @@ fn is_modifier_vk(vk: u32) -> bool {
 
 /// 低级键盘钩子：抢在输入法（TSF）与目标窗口之前拦截全局快捷键并吞掉按键，避免被输入法误判为中英文切换
 unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    if n_code >= 0 {
+        let kb = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
+        if kb.flags.0 & LLKHF_INJECTED.0 == 0
+            && super::browser_popup::handle_key(kb.vkCode, w_param.0 as u32)
+        {
+            return LRESULT(1);
+        }
+    }
     if n_code >= 0 && HOTKEY_REGISTERED.load(Ordering::Relaxed) {
         let target_vk = TARGET_VK.load(Ordering::Relaxed);
         let target_mods = TARGET_MODS.load(Ordering::Relaxed);
@@ -262,8 +270,9 @@ where
         let tid = GetCurrentThreadId();
         HOTKEY_THREAD_ID.store(tid, Ordering::SeqCst);
 
-        let _ = register_on_current_thread(&initial_shortcut);
+        let registered = register_on_current_thread(&initial_shortcut).unwrap_or(false);
         let ll_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok();
+        crate::diag_log::info("quick-access", &format!("全局快捷键注册={} 辅助监听={}", registered, ll_hook.is_some()));
         let mut last_trigger: Option<Instant> = None;
 
         let mut msg = MSG::default();
@@ -278,6 +287,8 @@ where
                     last_trigger = Some(Instant::now());
                     callback();
                 }
+                let source = if msg.message == WM_HOTKEY { "系统" } else { "辅助监听" };
+                crate::diag_log::info("quick-access", &format!("收到快捷键 来源={source} 去重={debounced}"));
             } else if msg.message == WM_REBIND_HOTKEY {
                 let pending = rebind_slot_lock().lock().ok().and_then(|mut g| g.take());
                 if let Some((new_shortcut, tx)) = pending {

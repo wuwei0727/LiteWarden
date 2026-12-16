@@ -1,6 +1,7 @@
 pub mod admin_task;
 pub mod autostart;
 pub mod autotype;
+pub mod browser_popup;
 pub mod browser_url;
 pub mod dpapi;
 pub mod hotkey;
