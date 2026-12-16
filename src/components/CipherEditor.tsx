@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import {
+  ArrowLeft,
   Check,
   ClipboardPaste,
   Copy,
@@ -12,7 +13,9 @@ import {
   Globe,
   ImagePlus,
   KeyRound,
+  Link2,
   Loader2,
+  Lock,
   Mail,
   Monitor,
   Plus,
@@ -90,6 +93,16 @@ function encodeRuleSegment(value: string): string {
     .replace(/&/g, "%26");
 }
 
+function targetLabel(uri: string) {
+  if (!uri) return "";
+  try {
+    const url = new URL(uri);
+    return url.protocol === "litewarden:" ? decodeURIComponent(url.pathname.slice(1)) : url.host;
+  } catch {
+    return "";
+  }
+}
+
 interface CipherEditorProps {
   mode: "create" | "edit";
   initialCipher?: VaultCipher | null;
@@ -97,6 +110,8 @@ interface CipherEditorProps {
   initialUsername?: string;
   initialPassword?: string;
   initialUris?: string[];
+  /** 仅快捷新增传入。空字符串表示暂时没有可关联的外部窗口。 */
+  quickTargetUri?: string;
   defaultCipherType?: number;
   defaultFolderId?: string | null;
   folders: VaultFolder[];
@@ -111,6 +126,7 @@ export function CipherEditor({
   initialUsername,
   initialPassword,
   initialUris,
+  quickTargetUri,
   defaultCipherType = 1,
   defaultFolderId = null,
   folders,
@@ -237,6 +253,68 @@ export function CipherEditor({
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const quickCreate = !isEdit && quickTargetUri !== undefined;
+  const [association, setAssociation] = useState({ uri: initialUris?.[0] ?? "", automatic: true });
+  const discardDialog = useRef<HTMLDialogElement>(null);
+  const dirty = quickCreate && (
+    !!initialPassword ||
+    name !== (initialName ?? "") || favorite || folderId !== "" || cipherType !== defaultCipherType ||
+    username !== (initialUsername ?? "") || password !== (initialPassword ?? "") ||
+    !!totpSecret || !!notes || fields.length > 0 ||
+    [cardholderName, cardBrand, cardNumber, cardExpMonth, cardExpYear, cardCode,
+      idTitle, idFirstName, idMiddleName, idLastName, idCompany, idUsername, idEmail,
+      idPhone, idSsn, idPassportNumber, idLicenseNumber, idCountry, idState, idCity,
+      idPostalCode, idAddress1, idAddress2, idAddress3].some(Boolean) ||
+    webUris.length !== Math.max(1, initialWebUris.length) ||
+    webUris.some((row, i) => row.uri !== (initialWebUris[i]?.uri ?? "") || row.matchType != null) ||
+    desktopRuleUris.length !== initialDesktopRuleUris.length ||
+    desktopRuleUris.some((uri, i) => uri !== initialDesktopRuleUris[i])
+  );
+
+  const requestCancel = useCallback(() => {
+    if (saving) return;
+    if (dirty) discardDialog.current?.showModal();
+    else onCancel();
+  }, [dirty, onCancel, saving]);
+
+  useEffect(() => {
+    if (!quickCreate) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented ||
+          discardDialog.current?.open || generatorTarget || ruleModalOpen || draggingProbe) return;
+      event.preventDefault();
+      if (!event.repeat) requestCancel();
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [quickCreate, generatorTarget, ruleModalOpen, draggingProbe, requestCancel]);
+
+  const linked = webUris.some((r) => r.uri === association.uri) || desktopRuleUris.includes(association.uri)
+    ? association.uri : "";
+  const relink = () => {
+    if (!quickTargetUri || linked === quickTargetUri) return;
+    // 仅替换原来自动带入的那一条。用户已经改写或额外添加的地址和规则保留。
+    const desktop = quickTargetUri.startsWith("litewarden://");
+    const replace = association.automatic ? linked : "";
+    const previous = replace ? webUris.findIndex((r) => r.uri === linked) : -1;
+    const web = webUris.filter((_, i) => i !== previous);
+    const rules = desktopRuleUris.filter((uri) => uri !== replace);
+    const existing = desktop ? rules.includes(quickTargetUri) : web.some((r) => r.uri === quickTargetUri);
+    if (!existing && desktop) {
+      rules.unshift(quickTargetUri);
+    } else if (!existing) {
+      const row = {
+        uri: quickTargetUri,
+        matchType: webUris[previous]?.matchType ?? (hasExplicitPort(quickTargetUri) ? 1 : null),
+      };
+      if (web.length === 1 && !web[0].uri && web[0].matchType == null) web[0] = row;
+      else web.unshift(row);
+    }
+    setWebUris(web.length ? web : [{ uri: "", matchType: null }]);
+    setDesktopRuleUris(rules);
+    setAssociation({ uri: quickTargetUri, automatic: !existing });
+  };
 
   // 原生 Win32 跨窗口拖拽识窗：按住不放拖到任意桌面软件或浏览器窗口松手即可识别
   const startDragProbe = async () => {
@@ -453,6 +531,7 @@ export function CipherEditor({
   };
 
   const handleTotpInputPaste = async (e: ClipboardEvent<HTMLInputElement>) => {
+    if (qrBusy) return;
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of Array.from(items)) {
@@ -469,6 +548,7 @@ export function CipherEditor({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (qrBusy) return;
     setError(null);
     if (!name.trim()) {
       setError("请填写条目名称");
@@ -564,6 +644,50 @@ export function CipherEditor({
 
   return (
     <form onSubmit={handleSubmit} className="@container/editor flex h-full flex-col overflow-hidden">
+      {quickCreate && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-border bg-surface-muted/40 px-3 py-1.5 text-xs">
+          {cipherType === 1 ? (
+            <>
+              <Lock className="size-3.5 shrink-0 text-primary" />
+              <span className="min-w-0 flex-1 truncate font-medium" title={targetLabel(linked)}>
+                {linked ? `已锁定 · ${targetLabel(linked)}` :
+                  webUris.some((r) => r.uri) || desktopRuleUris.length ? "已手动设置关联" : "未关联网站或应用"}
+              </span>
+              {quickTargetUri && quickTargetUri !== linked && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={saving || draggingProbe}
+                  onClick={relink}
+                  title={`关联到 ${targetLabel(quickTargetUri)}，保留其他字段`}
+                  className="h-7 min-w-0 max-w-[48%] gap-1 px-2 text-primary"
+                >
+                  <Link2 className="size-3.5 shrink-0" />
+                  <span className="truncate">
+                    {quickTargetUri.startsWith("litewarden://") ? "关联当前应用" : "关联当前网站"}
+                    <span className="hidden @min-[520px]/editor:inline"> · {targetLabel(quickTargetUri)}</span>
+                  </span>
+                </Button>
+              )}
+            </>
+          ) : <span className="flex-1 text-fg-muted">新建条目</span>}
+          <Button size="sm" variant="ghost" disabled={saving} onClick={requestCancel} className="h-7 shrink-0 gap-1 px-2">
+            <ArrowLeft className="size-3.5" />返回
+          </Button>
+          <dialog
+            ref={discardDialog}
+            aria-labelledby="discard-title"
+            className="m-auto w-[min(340px,90vw)] rounded-xl border border-border bg-surface p-5 text-fg shadow-xl backdrop:bg-black/40"
+          >
+            <h3 id="discard-title" className="text-sm font-semibold">放弃这份草稿？</h3>
+            <p className="mt-2 leading-5 text-fg-muted">放弃后无法恢复。临时离开可以直接隐藏浮窗，下次打开继续填写。</p>
+            <div className="mt-4 flex justify-end gap-2">
+              <Button size="sm" variant="secondary" onClick={() => discardDialog.current?.close()}>继续编辑</Button>
+              <Button size="sm" variant="danger" onClick={onCancel}>放弃草稿</Button>
+            </div>
+          </dialog>
+        </div>
+      )}
       {/* 顶部操作栏 */}
       <div className="flex min-h-15 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -600,10 +724,10 @@ export function CipherEditor({
           )}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-2">
-          <Button type="button" variant="ghost" size="sm" onClick={onCancel} disabled={saving}>
+          <Button type="button" variant="ghost" size="sm" onClick={requestCancel} disabled={saving}>
             取消
           </Button>
-          <Button type="submit" size="sm" disabled={saving || !name.trim()}>
+          <Button type="submit" size="sm" disabled={saving || qrBusy || !name.trim()}>
             {saving ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
@@ -1109,14 +1233,14 @@ export function CipherEditor({
                       disabled={qrBusy}
                       onClick={handleScanScreenQr}
                       className="h-6 px-2 text-[11px]"
-                      title="暂时隐藏当前窗口并截取屏幕，自动识别网页上的 TOTP 二维码"
+                      title="截屏时临时隐藏 LiteWarden 窗口，识别网页上的 TOTP 二维码"
                     >
                       {qrBusy ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
                       ) : (
                         <ScanLine className="h-3 w-3" />
                       )}
-                      截屏识别
+                      {qrBusy ? "识别中…" : "截屏识别"}
                     </Button>
                     <Button
                       type="button"
@@ -1147,6 +1271,7 @@ export function CipherEditor({
                 <Input
                   autoComplete="off"
                   placeholder="Base32 密钥、otpauth:// 链接，或直接 Ctrl+V 粘贴二维码截图"
+                  readOnly={qrBusy}
                   value={totpSecret}
                   onChange={(e) => setTotpSecret(e.target.value)}
                   onPaste={handleTotpInputPaste}

@@ -71,6 +71,10 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   );
   const [hotkey, setHotkey] = useState<HotkeyStatusDto | null>(null);
   const [autoTypeSettings, setAutoTypeSettings] = useState<AutoTypeSettingsDto>({
+    browserPopup: {
+      enabled: true, username: true, password: true, showLocked: false, autoTotp: true,
+      delayMs: 150, maxRows: 5, excludedHosts: [],
+    },
     hideOnBlur: true,
     clearBeforeType: true,
     tabDelayMs: 90,
@@ -78,6 +82,26 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
     defaultSequence: "{USERNAME}{TAB}{PASSWORD}",
   });
   const [seqDraft, setSeqDraft] = useState("{USERNAME}{TAB}{PASSWORD}");
+  const [excludedSite, setExcludedSite] = useState("");
+  const [popupError, setPopupError] = useState("");
+  const popup = autoTypeSettings.browserPopup;
+  const changePopup = (patch: Partial<typeof popup>) => {
+    setPopupError("");
+    void updateAutoTypeOption({ browserPopup: { ...popup, ...patch } });
+  };
+  const excludeSite = () => {
+    try {
+      const raw = excludedSite.trim();
+      const url = new URL(raw.includes("://") ? raw : "https://" + raw);
+      if (!url.hostname || url.hostname.includes("*") || !["https:", "http:"].includes(url.protocol)) {
+        throw new Error();
+      }
+      changePopup({ excludedHosts: [...new Set([...popup.excludedHosts, url.hostname])] });
+      setExcludedSite("");
+    } catch {
+      setPopupError("请输入完整域名，例如 login.example.com");
+    }
+  };
   const [seqSavedTip, setSeqSavedTip] = useState(false);
   const [recordingHotkey, setRecordingHotkey] = useState(false);
   const [hotkeyMessage, setHotkeyMessage] = useState<string | null>(null);
@@ -347,8 +371,8 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
         setSeqSavedTip(true);
         window.setTimeout(() => setSeqSavedTip(false), 1600);
       }
-    } catch {
-      // 忽略异常
+    } catch (err) {
+      if (patch.browserPopup) setPopupError(String(err));
     }
   };
 
@@ -1067,6 +1091,63 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
 
         {activeTab === "autofill" && (
           <div className="space-y-4">
+            <section className="space-y-3 rounded-xl border border-border bg-surface p-4 text-xs">
+              <label className="flex cursor-pointer items-center justify-between gap-3 font-medium">
+                <span className="flex items-center gap-1.5">
+                  <KeyRound className="size-4 text-primary" />浏览器账号建议
+                  <Badge>Chrome · Edge</Badge>
+                </span>
+                <input type="checkbox" className="size-4 accent-primary" checked={popup.enabled}
+                  onChange={(e) => changePopup({ enabled: e.target.checked })} />
+              </label>
+              <p className="leading-relaxed text-fg-muted">
+                在 Windows 上点击登录框，显示匹配的 HTTPS 账号。默认和主域名规则允许同一主机的不同端口，同端口优先。智能推荐依据网页标题，可能来自其他域名，请核对填入网站。点选账号直接填入，不自动提交。
+                无法确认页面来源时，请使用快捷键手动选择。
+              </p>
+              {popup.enabled && (
+                <div className="space-y-3 rounded-lg border border-border bg-surface-muted/40 p-3">
+                  <div className="flex flex-wrap gap-x-5 gap-y-2">
+                    {([["username", "账号框建议"], ["password", "密码框建议及密码填入"],
+                      ["autoTotp", "登录后自动填入同站验证器动态码（90 秒内）"],
+                      ["showLocked", "锁定时显示解锁入口"]] as const).map(([key, label]) => (
+                      <label key={key} className="flex cursor-pointer items-center gap-2">
+                        <input type="checkbox" className="size-3.5 accent-primary" checked={popup[key]}
+                          onChange={(e) => changePopup({ [key]: e.target.checked })} />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <label className="flex items-center gap-2">弹出延迟
+                      <select className="rounded border bg-surface p-1" value={popup.delayMs}
+                        onChange={(e) => changePopup({ delayMs: Number(e.target.value) })}>
+                        {[80, 150, 250, 400, 600, 800].map((ms) => <option key={ms} value={ms}>{ms} 毫秒</option>)}
+                      </select>
+                    </label>
+                    <label className="flex items-center gap-2">展开可见
+                      <select className="rounded border bg-surface p-1" value={popup.maxRows}
+                        onChange={(e) => changePopup({ maxRows: Number(e.target.value) })}>
+                        {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => <option key={n} value={n}>{n} 个账号</option>)}
+                      </select>
+                    </label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input className="h-8 min-w-0 flex-1 text-xs" placeholder="排除网站，例如 login.example.com"
+                      aria-label="排除网站" value={excludedSite} onChange={(e) => setExcludedSite(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); excludeSite(); } }} />
+                    <Button type="button" size="sm" variant="outline" disabled={!excludedSite.trim()} onClick={excludeSite}>排除</Button>
+                  </div>
+                  {popup.excludedHosts.map((host) => (
+                    <div key={host} className="flex items-center justify-between gap-2">
+                      <span className="truncate">{host}</span>
+                      <button type="button" className="shrink-0 text-primary" onClick={() =>
+                        changePopup({ excludedHosts: popup.excludedHosts.filter((h) => h !== host) })}>取消排除</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {popupError && <p role="alert" className="text-danger">{popupError}</p>}
+            </section>
             {/* Windows 全局自动填充（Auto-Type）与拖拽识窗 */}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
           <div className="flex items-center justify-between gap-2">
@@ -2292,7 +2373,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 <div>
                   <div className="font-medium text-fg">详细调试日志（排错模式）</div>
                   <div className="text-[11px] text-fg-muted">
-                    平时建议关闭；复现偶发问题时可临时开启以记录更细的排查轨迹。
+                    开启后，浏览器账号建议日志会记录可识别的网站和嵌入页域名及端口，不含路径和表单内容。排查后建议关闭。
                   </div>
                 </div>
                 <input

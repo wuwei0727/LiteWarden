@@ -8,7 +8,9 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { fuzzyMatchScore } from "@/lib/loginSearch";
+import { subscribe } from "@/lib/events";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
   AlertTriangle,
@@ -47,6 +49,7 @@ import {
   type AutoTypeSettingsDto,
   type MatchReason,
   type QuickAccessContextDto,
+  type VaultFolder,
   type TotpCode,
   type VaultCipher,
 } from "@/lib/tauri";
@@ -88,14 +91,18 @@ function buildQuickSavePreset(target: QuickAccessContextDto["target"]): {
   if (rawUrl) {
     try {
       const u = new URL(rawUrl.includes("://") ? rawUrl : `https://${rawUrl}`);
-      const host = u.hostname ? u.hostname.replace(/^www\./, "") : rawUrl;
+      if (!["http:", "https:"].includes(u.protocol) || !u.hostname || u.username || u.password) {
+        return { name: target.title, uri: "" };
+      }
+      const host = u.hostname.replace(/^www\./, "");
       return { name: host, uri: u.toString() };
     } catch {
-      return { name: rawUrl, uri: rawUrl };
+      return { name: target.title, uri: "" };
     }
   }
   const exe = target.exeName?.trim() || "";
   const title = target.title?.trim() || "";
+  if (target.isBrowser) return { name: title, uri: "" };
   if (exe) {
     const baseName = exe.replace(/\.exe$/i, "");
     const friendly = title && title.length <= 36 ? title : baseName;
@@ -140,31 +147,6 @@ function getQuickEntrySubtitle(cipher: VaultCipher): string {
     );
   }
   return cipher.username || "无用户名";
-}
-
-/** 轻量模糊子序列打分：支持连续命中、词首加权与缩写子序列（如 gh -> GitHub，qqm -> qq邮箱 · mail.qq.com） */
-function fuzzyMatchScore(query: string, target: string): number {
-  if (!query || !target) return 0;
-  const q = query.toLowerCase();
-  const t = target.toLowerCase();
-  const directIdx = t.indexOf(q);
-  if (directIdx === 0) return 1000;
-  if (directIdx > 0) return 800 - Math.min(directIdx * 4, 200);
-
-  let qi = 0;
-  let score = 0;
-  let consecutive = 0;
-  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
-    if (t[ti] === q[qi]) {
-      consecutive += 1;
-      const boundary = ti === 0 || /[\s._\-/@:]/.test(t[ti - 1]);
-      score += 18 + consecutive * 6 + (boundary ? 20 : 0);
-      qi += 1;
-    } else {
-      consecutive = 0;
-    }
-  }
-  return qi === q.length ? score : 0;
 }
 
 /** 搜索词高亮：优先高亮连续子串，其次高亮模糊子序列命中的字符 */
@@ -272,8 +254,21 @@ export function QuickAccessWindow() {
   const [showUnlockPwd, setShowUnlockPwd] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
 
-  // 快速保存模式（复用主界面 CipherEditor 新增条目，自动关联当前目标窗口）
-  const [quickSaveOpen, setQuickSaveOpen] = useState(false);
+  // 只在点击新增时捕获初始目标。草稿正文留在同一个 CipherEditor 中。
+  const [reviewId, setReviewId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{
+    name: string;
+    uri: string;
+    registrationId?: string;
+    username?: string;
+    password?: string;
+    partial?: boolean;
+    folders?: VaultFolder[];
+    email: QuickAccessContextDto["email"];
+    serverUrl: QuickAccessContextDto["serverUrl"];
+  } | null>(null);
+  const contextRequest = useRef(0);
+  const opening = useRef(false);
   const [editingCipher, setEditingCipher] = useState<VaultCipher | null>(null);
 
   // 响应式宽度、极小窗钻取、填充模式菜单与偏好气泡
@@ -329,16 +324,23 @@ export function QuickAccessWindow() {
   const unlockRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
 
-  const loadContext = useCallback(async () => {
-    setError(null);
+  const loadContext = useCallback(async (reason: "open" | "target" | "saved" = "open", savedId?: string) => {
+    const request = ++contextRequest.current;
+    if (reason !== "target") setError(null);
     try {
       const next = await api.getQuickAccessContext();
+      if (request !== contextRequest.current) return;
       setCtx(next);
+      setDraft((prev) =>
+        next.status === "unlocked" && prev?.email === next.email && prev?.serverUrl === next.serverUrl
+          ? prev : null,
+      );
+      setSelectedIndex(savedId ? Math.max(0, next.ranked.findIndex((r) => r.cipherId === savedId)) : 0);
+      if (!opening.current && reason === "target" && next.status === "unlocked") return;
+      opening.current = false;
       setUnlockMethod(next.pinEnabled ? "pin" : "master");
       setUnlockSecret("");
       setQuery("");
-      setSelectedIndex(0);
-      setQuickSaveOpen(false);
       setEditingCipher(null);
       setNarrowDetailOpen(false);
       setPrefsOpen(false);
@@ -350,51 +352,82 @@ export function QuickAccessWindow() {
         }
       }, 20);
     } catch (err) {
-      setError(typeof err === "string" ? err : String(err));
+      if (request === contextRequest.current && reason !== "target") setError(String(err));
     }
   }, []);
 
   useEffect(() => {
+    const off = [
+      subscribe("quick-access-opened", () => {
+        opening.current = true;
+        setCtx(prev => prev && { ...prev, target: null, targetPending: true });
+        void loadContext();
+      }),
+      subscribe("registration-saved", () => {
+        void getCurrentWebviewWindow().isVisible().then(visible => { if (visible) void loadContext("target"); });
+      }),
+      subscribe<string>("registration-review", ({ payload }) => setReviewId(payload)),
+      subscribe("quick-access-target-changed", () => void loadContext("target")),
+      subscribe("vault-locked", () => {
+        ++contextRequest.current;
+        opening.current = false;
+        setReviewId(null);
+        setDraft(null);
+        setEditingCipher(null);
+        setCtx(null);
+        setLiveTotp(null);
+        setUnlockSecret("");
+        setQuery("");
+        setNotice(null);
+        setError(null);
+      }),
+      subscribe<AutoTypeSettingsDto>("autotype-settings-changed", ({ payload }) => {
+        setCtx((prev) =>
+          prev ? { ...prev, hideOnBlur: payload.hideOnBlur, clearBeforeType: payload.clearBeforeType } : prev,
+        );
+      }),
+    ];
     void loadContext();
-    let unlistenOpen: (() => void) | undefined;
-    let unlistenTarget: (() => void) | undefined;
-    let unlistenSettings: (() => void) | undefined;
-    void listen("quick-access-opened", () => {
-      void loadContext();
-    }).then((fn) => {
-      unlistenOpen = fn;
-    });
-    void listen("quick-access-target-changed", () => {
-      // 钉住态切到新外部软件时无感刷新目标与推荐，不抢焦点也不清搜索词
-      void api
-        .getQuickAccessContext()
-        .then((next) => {
-          setCtx(next);
-          setSelectedIndex(0);
-        })
-        .catch(() => {});
-    }).then((fn) => {
-      unlistenTarget = fn;
-    });
-    void listen<AutoTypeSettingsDto>("autotype-settings-changed", (event) => {
-      setCtx((prev) =>
-        prev
-          ? {
-              ...prev,
-              hideOnBlur: event.payload.hideOnBlur,
-              clearBeforeType: event.payload.clearBeforeType,
-            }
-          : prev,
-      );
-    }).then((fn) => {
-      unlistenSettings = fn;
-    });
     return () => {
-      if (unlistenOpen) unlistenOpen();
-      if (unlistenTarget) unlistenTarget();
-      if (unlistenSettings) unlistenSettings();
+      ++contextRequest.current;
+      off.forEach((unsubscribe) => unsubscribe());
     };
   }, [loadContext]);
+
+  useEffect(() => {
+    if (!reviewId || ctx?.status !== "unlocked" || !ctx.registrations?.some(([id]) => id === reviewId)) return;
+    if (draft || editingCipher) {
+      setError("已有编辑内容，请先处理。注册草稿已保留在快捷浮窗。");
+      setReviewId(null);
+      return;
+    }
+    let cancelled = false;
+    void api.registrationDraft(reviewId).then((review) => {
+      if (cancelled) return;
+      if (review && review.email === ctx.email && review.serverUrl === ctx.serverUrl) {
+        setDraft({ ...review, registrationId: reviewId });
+        setError(null);
+      }
+      setReviewId(null);
+    }).catch((error) => {
+      if (!cancelled) { setError(String(error)); setReviewId(null); }
+    });
+    return () => { cancelled = true; };
+  }, [ctx, reviewId, draft, editingCipher]);
+
+  const finishDraft = async (savedId?: string) => {
+    if (draft?.registrationId) {
+      try {
+        await api.registrationDraft(draft.registrationId, true);
+      } catch (error) {
+        setError(String(error));
+        return;
+      }
+    }
+    setDraft(null);
+    if (savedId || draft?.registrationId) void loadContext("saved", savedId);
+    else window.setTimeout(() => searchRef.current?.focus(), 20);
+  };
 
   const showTempNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -613,7 +646,7 @@ export function QuickAccessWindow() {
 
   const runFill = useCallback(
     async (mode: FillMode) => {
-      if (!activeItem || busy) return;
+      if (!activeItem || busy || ctx?.targetPending) return;
       if (activeItem.cipher.cipherType !== 1) {
         showTempNotice("卡片、身份与笔记仅支持右侧复制，不支持自动键入");
         return;
@@ -628,6 +661,7 @@ export function QuickAccessWindow() {
       setError(null);
       try {
         await api.executeQuickFill(
+          ctx.targetGeneration,
           activeItem.cipher.id,
           mode,
           copyTotpAfter,
@@ -645,6 +679,8 @@ export function QuickAccessWindow() {
       copyTotpAfter,
       ctx?.clearBeforeType,
       ctx?.hotkeyLabel,
+      ctx?.targetGeneration,
+      ctx?.targetPending,
       ctx?.target,
       showTempNotice,
     ],
@@ -726,22 +762,18 @@ export function QuickAccessWindow() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (draft) return; // 新增时由编辑器处理 Esc，其他按键交给表单。
       if (e.key === "Escape") {
         e.preventDefault();
         if (editingCipher) {
           setEditingCipher(null);
           return;
         }
-        if (quickSaveOpen) {
-          setQuickSaveOpen(false);
-          window.setTimeout(() => searchRef.current?.focus(), 20);
-          return;
-        }
         void api.hideQuickAccess(true);
         return;
       }
 
-      if (ctx?.status !== "unlocked" || quickSaveOpen || editingCipher) return;
+      if (ctx?.status !== "unlocked" || editingCipher) return;
 
       if (
         e.key === "Enter" &&
@@ -814,6 +846,8 @@ export function QuickAccessWindow() {
     activeCipher?.username,
     copyField,
     ctx?.status,
+    draft,
+    editingCipher,
     liveTotp?.code,
     orderedItems.length,
     runBindTarget,
@@ -867,7 +901,7 @@ export function QuickAccessWindow() {
     if (!target) {
       return (
         <span className="truncate text-[11px] text-fg-subtle">
-          按 {ctx?.hotkeyLabel || "Ctrl + Alt + Space"} 捕获窗口
+          {ctx?.targetPending ? "正在识别目标窗口…" : `按 ${ctx?.hotkeyLabel || "Ctrl + Alt + Space"} 捕获窗口`}
         </span>
       );
     }
@@ -967,13 +1001,15 @@ export function QuickAccessWindow() {
       >
         <div className="pointer-events-none flex min-w-0 items-center gap-2">
           <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-subtle/75" />
-          {renderTargetPill(winWidth < 700)}
+          {draft ? (
+            <span className="truncate text-fg-muted">临时草稿 · 隐藏后保留，锁库后清除</span>
+          ) : renderTargetPill(winWidth < 700)}
         </div>
         {renderWindowControls()}
       </div>
 
       {/* UIPI 管理员提权窗口提醒 */}
-      {target?.isElevated && (
+      {!draft && target?.isElevated && (
         <div className="flex items-center justify-between gap-2 border-b border-amber/30 bg-amber-soft px-3.5 py-1.5 text-xs text-amber">
           <div className="flex min-w-0 items-center gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -1004,7 +1040,9 @@ export function QuickAccessWindow() {
       )}
 
       {/* 主体：锁定态 / 未登录态 / 已解锁 */}
-      {ctx?.status === "locked" ? (
+      {!ctx ? (
+        <div className="m-auto text-xs text-fg-muted">{error || "正在读取密码库…"}</div>
+      ) : ctx.status === "locked" ? (
         <div className="flex flex-1 flex-col items-center justify-center p-6">
           <form onSubmit={handleQuickUnlock} className="w-full max-w-sm space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -1103,76 +1141,55 @@ export function QuickAccessWindow() {
       ) : (
         <>
           {/* 一体化顶部搜索与分类过滤区（空白区支持拖动窗口） */}
-          <div
-            onMouseDown={handleWindowDragMouseDown}
-            className="shrink-0 border-b border-border/70 bg-surface-muted/30 px-3.5 pb-2.5 pt-0.5 select-none"
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <div className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/80 bg-surface/85 px-3 shadow-2xs transition-all focus-within:border-primary/60 focus-within:bg-surface focus-within:ring-2 focus-within:ring-primary/15">
-                <Search className="h-4 w-4 shrink-0 text-fg-subtle" />
-                <input
-                  ref={searchRef}
-                  type="text"
-                  value={query}
-                  onChange={(e) => {
-                    setQuery(e.target.value);
-                    if (quickSaveOpen) setQuickSaveOpen(false);
+          {!draft && (
+            <div
+              onMouseDown={handleWindowDragMouseDown}
+              className="shrink-0 border-b border-border/70 bg-surface-muted/30 px-3.5 pb-2.5 pt-0.5 select-none"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <div className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/80 bg-surface/85 px-3 shadow-2xs transition-all focus-within:border-primary/60 focus-within:bg-surface focus-within:ring-2 focus-within:ring-primary/15">
+                  <Search className="h-4 w-4 shrink-0 text-fg-subtle" />
+                  <input
+                    ref={searchRef}
+                    type="text"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder={
+                      isSmall ? "搜索条目或缩写..." : "搜索条目、账号或缩写（如 gh、qqm）..."
+                    }
+                    className="min-w-0 flex-1 bg-transparent text-sm text-fg placeholder:text-fg-subtle/80 focus:outline-none focus-visible:outline-none"
+                  />
+                  {busy && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />}
+                  {query && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuery("");
+                        searchRef.current?.focus();
+                      }}
+                      aria-label="清空搜索词"
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-fg-subtle transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setEditingCipher(null);
+                    setError(null);
+                    setNotice(null);
+                    setDraft({ ...buildQuickSavePreset(ctx.target), email: ctx.email, serverUrl: ctx.serverUrl });
                   }}
-                  placeholder={
-                    isSmall ? "搜索条目或缩写..." : "搜索条目、账号或缩写（如 gh、qqm）..."
-                  }
-                  className="min-w-0 flex-1 bg-transparent text-sm text-fg placeholder:text-fg-subtle/80 focus:outline-none focus-visible:outline-none"
-                />
-                {busy && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />}
-                {query && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQuery("");
-                      searchRef.current?.focus();
-                    }}
-                    aria-label="清空搜索词"
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-fg-subtle transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
+                  className="h-9 shrink-0 gap-1.5 rounded-xl border border-border/80 bg-surface/85 px-3 text-xs font-medium text-fg shadow-2xs transition-colors hover:border-primary/40 hover:bg-primary-soft/60 hover:text-primary"
+                >
+                  <Plus className="h-3.5 w-3.5 text-primary" />
+                  新增
+                </Button>
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant={quickSaveOpen ? "secondary" : "ghost"}
-                onClick={() => {
-                  if (quickSaveOpen) {
-                    setQuickSaveOpen(false);
-                    window.setTimeout(() => searchRef.current?.focus(), 20);
-                    return;
-                  }
-                  setEditingCipher(null);
-                  setError(null);
-                  setNotice(null);
-                  setQuickSaveOpen(true);
-                }}
-                className={`h-9 shrink-0 gap-1.5 rounded-xl px-3 text-xs font-medium transition-colors ${
-                  quickSaveOpen
-                    ? "border border-border-strong bg-surface-muted text-fg hover:bg-surface-hover"
-                    : "border border-border/80 bg-surface/85 text-fg shadow-2xs hover:border-primary/40 hover:bg-primary-soft/60 hover:text-primary"
-                }`}
-              >
-                {quickSaveOpen ? (
-                  <>
-                    <ArrowLeft className="h-3.5 w-3.5" />
-                    返回
-                  </>
-                ) : (
-                  <>
-                    <Plus className="h-3.5 w-3.5 text-primary" />
-                    新增
-                  </>
-                )}
-              </Button>
-            </div>
-            {!quickSaveOpen && (
               <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">
                 {(
                   [
@@ -1216,8 +1233,27 @@ export function QuickAccessWindow() {
                   );
                 })}
               </div>
-            )}
-          </div>
+            </div>
+          )}
+
+          {!draft && !editingCipher && !!ctx.registrations?.length && (
+            <div className="flex shrink-0 items-center gap-2 border-b bg-primary-soft px-3 py-1.5 text-xs">
+              <span className="shrink-0">注册草稿 · 锁库后清除</span>
+              <div className="lw-scroll flex min-w-0 gap-2 overflow-x-auto">
+                {ctx.registrations.map(([id, site]) => (
+                  <div key={id} className="flex shrink-0 rounded-md bg-surface">
+                    <button className="px-2 py-1 hover:underline" onClick={() => void invoke("login_save", { request: { id, op: "open" } }).catch(() => setReviewId(id))}>保存 {site}</button>
+                    <button className="border-l px-2 hover:underline" onClick={() => setReviewId(id)}>详情</button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {draft?.registrationId && (
+            <div className="shrink-0 border-b bg-primary-soft px-3 py-1.5 text-xs">
+              {draft.partial ? "网页未完整填入，请核对两次密码。" : "注册草稿尚未保存。"} 请确认注册成功、账号和网址无误后保存。
+            </div>
+          )}
 
           {/* 提示或错误条 */}
           {(error || notice) && (
@@ -1232,40 +1268,24 @@ export function QuickAccessWindow() {
             </div>
           )}
 
-          {quickSaveOpen ? (
-            (() => {
-              const preset = buildQuickSavePreset(ctx?.target ?? null);
-              return (
-                <div className="min-h-0 flex-1 overflow-hidden bg-surface-muted/15">
-                  <CipherEditor
-                    key={`quick-create-${preset.uri}-${preset.name}`}
-                    mode="create"
-                    initialName={preset.name}
-                    initialUris={preset.uri ? [preset.uri] : []}
-                    defaultCipherType={1}
-                    folders={[]}
-                    onSaved={async (savedId, _snap, msg) => {
-                      setQuickSaveOpen(false);
-                      setQuery("");
-                      try {
-                        const refreshed = await api.getQuickAccessContext();
-                        setCtx(refreshed);
-                        const idx = refreshed.ranked.findIndex((r) => r.cipherId === savedId);
-                        setSelectedIndex(idx >= 0 ? idx : 0);
-                        showTempNotice(msg);
-                      } catch (err) {
-                        setError(typeof err === "string" ? err : String(err));
-                      }
-                      window.setTimeout(() => searchRef.current?.focus(), 20);
-                    }}
-                    onCancel={() => {
-                      setQuickSaveOpen(false);
-                      window.setTimeout(() => searchRef.current?.focus(), 20);
-                    }}
-                  />
-                </div>
-              );
-            })()
+          {draft ? (
+            <div className="min-h-0 flex-1 overflow-hidden bg-surface-muted/15">
+              <CipherEditor
+                mode="create"
+                initialName={draft.name}
+                initialUsername={draft.username}
+                initialPassword={draft.password}
+                initialUris={draft.uri ? [draft.uri] : []}
+                quickTargetUri={draft.registrationId ? draft.uri : buildQuickSavePreset(ctx.target).uri}
+                folders={draft.folders ?? []}
+                onSaved={(savedId, _snap, msg) => {
+                  setQuery("");
+                  showTempNotice(msg);
+                  void finishDraft(savedId);
+                }}
+                onCancel={() => void finishDraft()}
+              />
+            </div>
           ) : (
           <>
           {/* 主体：极小窗 (<560px) 为纯净列表（点 › 钻入详情）；双栏 (>=560px) 左列表 + 右去框详情 */}
@@ -1378,7 +1398,7 @@ export function QuickAccessWindow() {
                           {selected && !isSmall && entry.cipher.cipherType === 1 && (
                             <button
                               type="button"
-                              disabled={busy || target?.isElevated}
+                              disabled={busy || ctx.targetPending || target?.isElevated}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 void runFill(listFillMode);
@@ -1552,7 +1572,7 @@ export function QuickAccessWindow() {
                     key={mode}
                     size="sm"
                     variant={mode === listFillMode ? "default" : "outline"}
-                    disabled={busy || target?.isElevated || activeCipher?.cipherType !== 1}
+                    disabled={busy || ctx.targetPending || target?.isElevated || activeCipher?.cipherType !== 1}
                     title={`${FILL_MODE_LABELS[mode]} (${shortcut})`}
                     aria-pressed={mode === listFillMode}
                     onClick={() => {

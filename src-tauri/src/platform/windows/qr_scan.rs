@@ -1,3 +1,5 @@
+mod capture_windows;
+
 use std::ffi::c_void;
 use std::path::PathBuf;
 
@@ -174,7 +176,8 @@ pub fn decode_totp_qr_from_luma(width: usize, height: usize, luma: &[u8]) -> Res
 }
 
 /// 截取当前虚拟桌面（支持多显示器）并识别屏幕上的 TOTP 二维码
-pub fn capture_virtual_screen_totp_qr() -> Result<String, String> {
+pub fn capture_virtual_screen_totp_qr(app: &tauri::AppHandle) -> Result<String, String> {
+    let hidden = capture_windows::hide_for_capture(app)?;
     unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -202,6 +205,9 @@ pub fn capture_virtual_screen_totp_qr() -> Result<String, String> {
 
         let old_obj = SelectObject(hdc_mem, hbm);
         let blt_ok = BitBlt(hdc_mem, 0, 0, vw, vh, hdc_screen, vx, vy, SRCCOPY | CAPTUREBLT).is_ok();
+        // 像素已复制到内存，立即恢复窗口，不等耗时的多轮二维码解码。
+        drop(hidden);
+        let _ = SelectObject(hdc_mem, old_obj);
 
         let mut bgra = vec![0u8; (vw as usize) * (vh as usize) * 4];
         let mut bi = BITMAPINFO::default();
@@ -226,7 +232,6 @@ pub fn capture_virtual_screen_totp_qr() -> Result<String, String> {
             0
         };
 
-        let _ = SelectObject(hdc_mem, old_obj);
         let _ = DeleteObject(hbm);
         let _ = DeleteDC(hdc_mem);
         let _ = ReleaseDC(None, hdc_screen);
