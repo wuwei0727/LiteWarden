@@ -3,6 +3,63 @@ use crate::state::RegistrationDraft;
 use litewarden_core::password_gen::{PasswordOptions, generate_password};
 use zeroize::Zeroizing;
 
+#[derive(Clone, Serialize)]
+pub(super) struct Accounts {
+    pub kind: &'static str,
+    pub values: Vec<(String, usize)>,
+}
+
+pub(super) fn valid(kind: &str, value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 254
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    if kind == "email" {
+        value.split_once('@').is_some_and(|(name, host)| {
+            !name.is_empty()
+                && !host.contains('@')
+                && host.contains('.')
+                && host.split('.').all(|part| !part.is_empty())
+        })
+    } else {
+        value.len() <= 64
+            && value.chars().any(char::is_alphabetic)
+            && value
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._-".contains(c))
+    }
+}
+
+impl Accounts {
+    pub fn ranked<'a>(
+        kind: &'static str,
+        names: impl Iterator<Item = &'a str>,
+        limit: usize,
+    ) -> Self {
+        let mut counts = std::collections::BTreeMap::new();
+        for value in names.map(str::trim).filter(|v| valid(kind, v)) {
+            let key = if kind == "email" {
+                value.to_ascii_lowercase()
+            } else {
+                value.to_owned()
+            };
+            counts.entry(key).or_insert((value, 0usize)).1 += 1;
+        }
+        let mut values: Vec<_> = counts.into_values().collect();
+        values.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        Self {
+            kind,
+            values: values
+                .into_iter()
+                .take(limit.min(5))
+                .map(|(v, count)| (v.to_owned(), count))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Signup {
     pub settings_open: bool,
@@ -95,6 +152,28 @@ impl Popup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank_distinct_accounts_by_vault_frequency() {
+        let names = [
+            "a@example.org",
+            "Bob",
+            "12222",
+            "b@test.io",
+            "B@test.io",
+            "x@@test.io",
+            "Bob",
+            "Amy",
+        ];
+        assert_eq!(
+            Accounts::ranked("email", names.into_iter(), 5).values,
+            [("b@test.io".into(), 2), ("a@example.org".into(), 1)]
+        );
+        assert_eq!(
+            Accounts::ranked("name", names.into_iter(), 1).values,
+            [("Bob".into(), 2)]
+        );
+    }
 
     #[test]
     fn retry_reuses_the_draft_and_never_falls_back_to_another_site() {

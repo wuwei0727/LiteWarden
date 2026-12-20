@@ -162,6 +162,52 @@ fn purpose(
     Ok(Purpose::Login)
 }
 
+// 显示密码后浏览器会移除保护标记。只接受名称明确、相邻且唯一的注册组合。
+#[derive(PartialEq, Eq)]
+enum Label {
+    Password,
+    Confirm,
+    Existing,
+    Other,
+}
+
+fn label(name: &str) -> Label {
+    match compact(name).as_str() {
+        "密码" | "新密码" | "设置密码" | "password" | "newpassword" | "createpassword" => {
+            Label::Password
+        }
+        "确认" | "确认密码" | "确认新密码" | "重复密码" | "再次输入密码" | "confirm"
+        | "confirmpassword" | "confirmnewpassword" | "repeatpassword" | "retypepassword" => {
+            Label::Confirm
+        }
+        s if change(s) || current(s) => Label::Existing,
+        _ => Label::Other,
+    }
+}
+
+fn field_label(input: &IUIAutomationElement) -> Label {
+    label(
+        &unsafe { input.CurrentName() }
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
+
+pub(super) fn revealed_candidate(input: &IUIAutomationElement) -> bool {
+    matches!(field_label(input), Label::Password | Label::Confirm)
+}
+
+fn revealed_pair(labels: &[Label]) -> Option<usize> {
+    let mut candidates = labels
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| **l != Label::Other);
+    match (candidates.next(), candidates.next(), candidates.next()) {
+        (Some((a, Label::Password)), Some((b, Label::Confirm)), None) if b == a + 1 => Some(a),
+        _ => None,
+    }
+}
+
 pub(super) fn eligible(input: &IUIAutomationElement) -> bool {
     unsafe {
         let hint = compact(&input_hint(input));
@@ -215,7 +261,73 @@ impl Registration {
     }
 }
 
+fn account_type(hint: &str) -> Option<&'static str> {
+    if has(
+        hint,
+        &[
+            "confirm",
+            "firstname",
+            "lastname",
+            "search",
+            "验证码",
+            "搜索",
+            "确认",
+            "密码",
+            "password",
+            "otp",
+            "phone",
+            "手机",
+        ],
+    ) {
+        None
+    } else if email_hint(hint) {
+        Some("email")
+    } else if has(
+        hint,
+        &[
+            "username",
+            "loginname",
+            "userid",
+            "用户名",
+            "登录名",
+            "账号",
+            "帐号",
+            "account",
+        ],
+    ) {
+        Some("name")
+    } else {
+        None
+    }
+}
+
 impl Target {
+    pub(in super::super) fn signup_account(&self, uia: &IUIAutomation) -> Option<&'static str> {
+        if self.kind != Field::Username || protected_field(&self.field) {
+            return None;
+        }
+        let kind = account_type(&compact(&input_hint(&self.field)))?;
+        let context = self.registration_context();
+        if change(&context) || recovery(&context) {
+            return None;
+        }
+        if signup(&context) {
+            return Some(kind);
+        }
+        // 有些单页应用的地址和标题不含注册标记，检查同表单的新密码或确认框。
+        let edits = self.form_edits(uia)?;
+        let passwords: Vec<_> = edits
+            .iter()
+            .filter(|e| protected_field(e))
+            .map(|e| compact(&input_hint(e)))
+            .collect();
+        match passwords.as_slice() {
+            [first] if registration_hint(&context, first, None) => Some(kind),
+            [first, second] if registration_hint(&context, first, Some(second)) => Some(kind),
+            _ => None,
+        }
+    }
+
     pub(in super::super) fn same_registration_field(
         &self,
         uia: &IUIAutomation,
@@ -254,7 +366,9 @@ impl Target {
         {
             return None;
         }
-        if !self.same_documents(uia, &focused) || !protected_field(&focused) {
+        if !self.same_documents(uia, &focused)
+            || !(protected_field(&focused) || (r.confirm.is_some() && revealed_candidate(&focused)))
+        {
             return None;
         }
         self.rect = unsafe { focused.CurrentBoundingRectangle().ok()? };
@@ -309,7 +423,12 @@ impl Target {
         uia: &IUIAutomation,
     ) -> Result<Option<Registration>, &'static str> {
         let edits = self.form_edits(uia).ok_or("无法检查注册表单")?;
-        let passwords: Vec<_> = edits.iter().filter(|e| protected_field(e)).collect();
+        let mut passwords: Vec<_> = edits.iter().filter(|e| protected_field(e)).collect();
+        if passwords.is_empty() {
+            let labels: Vec<_> = edits.iter().map(field_label).collect();
+            let i = revealed_pair(&labels).ok_or("未找到明确相邻的明文密码和确认框")?;
+            passwords.extend([&edits[i], &edits[i + 1]]);
+        }
         let [first, rest @ ..] = passwords.as_slice() else {
             return Err("当前表单未找到可见的受保护密码框");
         };
@@ -320,7 +439,7 @@ impl Target {
         let context = self.registration_context();
         let a = compact(&input_hint(first));
         let b = second.map(|e| compact(&input_hint(e)));
-        // 填入后占位文字可能消失。仅复用已验证的同一组受保护控件。
+        // 填入后占位文字可能消失。仅复用已验证的同一组控件。
         let known = self
             .registration
             .as_ref()
@@ -362,40 +481,29 @@ impl Target {
         }))
     }
 
-    // 只在用户点选生成密码时读取明确标为邮箱或账号的普通输入框。
+    pub(in super::super) fn contains_account(&self, uia: &IUIAutomation, account: &Target) -> bool {
+        self.hwnd == account.hwnd
+            && self.page == account.page
+            && self.input_page == account.input_page
+            && self.same_documents(uia, &account.field)
+            && self.form_edits(uia).is_some_and(|edits| {
+                edits.iter().any(|e| same(uia, e, &self.field))
+                    && edits.iter().any(|e| same(uia, e, &account.field))
+            })
+    }
+
+    // 只在用户主动填入或保存时读取明确标为邮箱或账号的普通输入框。
     pub(in super::super) fn registration_username(&self, uia: &IUIAutomation) -> String {
         let mut best = None;
         for input in self.form_edits(uia).unwrap_or_default() {
-            if protected_field(&input) {
+            if protected_field(&input) || field_label(&input) != Label::Other {
                 continue;
             }
             let hint = compact(&input_hint(&input));
-            if has(
-                &hint,
-                &[
-                    "confirm",
-                    "firstname",
-                    "lastname",
-                    "search",
-                    "验证码",
-                    "搜索",
-                    "确认",
-                    "密码",
-                    "password",
-                    "otp",
-                ],
-            ) {
-                continue;
-            }
-            let score = if has(&hint, &["email", "邮箱", "电子邮件"]) {
-                2
-            } else if has(
-                &hint,
-                &["username", "loginname", "用户名", "登录名", "账号", "帐号"],
-            ) {
-                1
-            } else {
-                continue;
+            let score = match account_type(&hint) {
+                Some("email") => 2,
+                Some(_) => 1,
+                None => continue,
             };
             if let Some(raw) = value_pattern(&input).and_then(|p| unsafe { p.CurrentValue().ok() })
             {
@@ -509,6 +617,50 @@ mod tests {
             true
         ));
         assert!(!accept_registration("", "edit", Some("oldpassword"), true));
+    }
+
+    #[test]
+    fn email_labels_reach_both_account_and_signup_detection() {
+        for label in [
+            "电子邮件",
+            "电子邮件地址",
+            "邮箱",
+            "邮件地址",
+            "E-mail",
+            "Email address",
+        ] {
+            let hint = format!("{label} _r_t_-control textbox");
+            assert_eq!(classify(false, &hint), Some(Field::Username));
+            assert_eq!(account_type(&compact(&hint)), Some("email"));
+        }
+        for label in ["电子邮件验证码", "搜索电子邮件", "确认电子邮件"] {
+            assert_eq!(classify(false, label), None);
+            assert_eq!(account_type(&compact(label)), None);
+        }
+    }
+
+    #[test]
+    fn account_labels_exclude_other_identity_fields() {
+        assert_eq!(account_type(&compact("Email address")), Some("email"));
+        assert_eq!(account_type(&compact("User name")), Some("name"));
+        assert_eq!(account_type("用户名"), Some("name"));
+        for label in ["firstname", "confirmemail", "手机号", "验证码", "password"] {
+            assert_eq!(account_type(label), None);
+        }
+    }
+
+    #[test]
+    fn revealed_registration_requires_one_adjacent_explicit_pair() {
+        let pair =
+            |names: &[&str]| revealed_pair(&names.iter().map(|s| label(s)).collect::<Vec<_>>());
+        assert_eq!(pair(&["邮箱", "密码", "确认"]), Some(1));
+        assert_eq!(pair(&["Password", "Confirm password"]), Some(0));
+        assert_eq!(pair(&["密码"]), None);
+        assert_eq!(pair(&["邮箱", "确认"]), None);
+        assert_eq!(pair(&["密码", "验证码", "确认"]), None);
+        assert_eq!(pair(&["密码", "密码", "确认"]), None);
+        assert_eq!(pair(&["旧密码", "确认"]), None);
+        assert_eq!(pair(&["当前密码", "新密码", "确认"]), None);
     }
 
     #[test]

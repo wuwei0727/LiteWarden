@@ -97,6 +97,7 @@ enum Message {
     Step(u32, bool),
     Generate(u32, litewarden_core::password_gen::PasswordOptions, bool),
     ApplySignup(u32),
+    Account(u32, String),
     RenewSignup(u32),
     Review(u32),
     ManualSave(u32),
@@ -140,6 +141,7 @@ pub fn popup_action(
     id: u32,
     index: Option<usize>,
     mode: Option<FillMode>,
+    account: Option<String>,
     options: Option<litewarden_core::password_gen::PasswordOptions>,
 ) {
     if window.label() != LABEL {
@@ -152,6 +154,7 @@ pub fn popup_action(
             options.is_some_and(|opts| post(Message::Generate(id, opts, index == Some(1))))
         }
         "renew-signup" => post(Message::RenewSignup(id)),
+        "account" => account.is_some_and(|v| post(Message::Account(id, v))),
         "apply-signup" => post(Message::ApplySignup(id)),
         "manual-save" => post(Message::ManualSave(id)),
         "review" => post(Message::Review(id)),
@@ -271,6 +274,7 @@ struct Suggestions {
     codes: Vec<Option<(String, u64)>>,
     waiting: Option<usize>,
     paired: bool,
+    accounts: Option<signup::Accounts>,
     rows: Vec<Row>,
     selected: Option<usize>,
 }
@@ -332,6 +336,7 @@ impl Popup {
             Field::Password if !settings.password => return Err("密码框建议已关闭"),
             _ => {}
         }
+        let mut accounts = None;
         let mut rows = Vec::new();
         let title = target.title_hint();
         let guard = state.session.try_lock().map_err(|_| "密码库正在使用")?;
@@ -353,6 +358,18 @@ impl Popup {
                 } else {
                     "register"
                 }
+            } else if let Some(kind) = target.signup_account(uia) {
+                accounts = Some(signup::Accounts::ranked(
+                    kind,
+                    session
+                        .snapshot
+                        .ciphers
+                        .iter()
+                        .filter(|c| !c.deleted && c.cipher_type == 1)
+                        .filter_map(|c| c.username.as_deref()),
+                    settings.max_rows,
+                ));
+                "username"
             } else {
                 let mut candidates: Vec<_> = session
                     .snapshot
@@ -420,6 +437,7 @@ impl Popup {
             generation: 0,
             codes: vec![],
             waiting: None,
+            accounts,
             paired: target.registration_pair(),
             rows,
             selected: None,
@@ -576,7 +594,9 @@ fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
     } else {
         0
     };
-    let base = if popup.data.mode == "totp" {
+    let base = if let Some(accounts) = popup.data.accounts.as_ref().filter(|_| !expanded) {
+        104 + 36 * accounts.values.len() as i32
+    } else if popup.data.mode == "totp" {
         42 + rows.min(4) * 54
     } else if popup.data.mode == "register" {
         if popup.signup.settings_open { 176 } else { 86 }
@@ -1030,11 +1050,16 @@ fn listen(
                     if p.target.registration.is_some() && p.data.mode != "locked" {
                         continue;
                     }
-                    if p.data.rows.is_empty() && p.data.mode != "locked" {
+                    let count = p
+                        .data
+                        .accounts
+                        .as_ref()
+                        .map_or(p.data.rows.len(), |a| a.values.len());
+                    if count == 0 && p.data.mode != "locked" {
                         post(Message::Expand(id));
                         continue;
                     }
-                    let n = p.data.rows.len().max(1);
+                    let n = count.max(1);
                     p.data.selected = Some(if down {
                         (p.data.selected.unwrap_or(n - 1) + 1) % n
                     } else {
@@ -1043,7 +1068,60 @@ fn listen(
                     let _ = window.emit_to(LABEL, EVENT, &p.data);
                 }
             }
+            Ok(Message::Account(id, value)) if current == Some(id) => {
+                let Some(p) = active.as_ref() else { continue };
+                let Some(a) = p.data.accounts.as_ref() else {
+                    continue;
+                };
+                if p.data.expanded || !signup::valid(a.kind, &value) {
+                    continue;
+                }
+                due = None;
+                let filled = p.validate(&state, &uia).is_ok()
+                    && p.target.signup_account(&uia) == Some(a.kind)
+                    && p.target
+                        .checked_input(&uia, Field::Username)
+                        .and_then(|input| input.write(&value))
+                        .is_some();
+                if filled {
+                    // 用户先生成密码、再选账号时，同步同一表单内尚未编辑的草稿。
+                    if let Some((old, draft_id)) = previous
+                        .iter()
+                        .rev()
+                        .find(|(old, _)| old.contains_account(&uia, &p.target))
+                    {
+                        let username = old.registration_username(&uia);
+                        if !username.is_empty()
+                            && let Ok(mut guard) = state.session.try_lock()
+                            && let Some(session) = guard.as_mut()
+                            && let Some(draft) = session
+                                .registrations
+                                .iter_mut()
+                                .find(|d| &d.id == draft_id && d.edit.is_none())
+                        {
+                            draft.username = username;
+                        }
+                    }
+                    state.touch_activity();
+                    if let Some(p) = close(&window, &mut active) {
+                        recent = Some((Instant::now(), p.target.into_filled_inputs(false)));
+                    }
+                } else {
+                    close(&window, &mut active);
+                    crate::diag_log::warn("browser-popup", "注册账号框已变化或不可写");
+                }
+            }
             Ok(Message::Choose(id, index, mode)) if current == Some(id) => {
+                if let Some(p) = active.as_ref().filter(|p| !p.data.expanded)
+                    && let Some(a) = &p.data.accounts
+                {
+                    if let Some((value, _)) =
+                        index.or(p.data.selected).and_then(|i| a.values.get(i))
+                    {
+                        post(Message::Account(id, value.clone()));
+                    }
+                    continue;
+                }
                 let Some(i) = active.as_ref().and_then(|p| p.data.chosen_index(index)) else {
                     continue;
                 };
@@ -1149,7 +1227,13 @@ fn listen(
                                 &format!(
                                     "#{serial} {} 已显示，模式={} 检测耗时={}ms",
                                     trace.summary(),
-                                    p.data.mode,
+                                    p.data.accounts.as_ref().map_or(p.data.mode, |a| {
+                                        if a.kind == "email" {
+                                            "signup-email"
+                                        } else {
+                                            "signup-name"
+                                        }
+                                    }),
                                     started.elapsed().as_millis()
                                 ),
                             );
@@ -1326,6 +1410,7 @@ mod tests {
             codes: vec![],
             waiting: None,
             paired: false,
+            accounts: None,
             rows: vec![row(Match::Direct), row(Match::OuterPage)],
             selected: None,
         };

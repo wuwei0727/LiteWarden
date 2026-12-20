@@ -24,6 +24,12 @@ pub(super) enum Field {
     Totp,
 }
 
+fn email_hint(hint: &str) -> bool {
+    ["email", "e-mail", "邮箱", "电子邮件", "邮件地址"]
+        .iter()
+        .any(|word| hint.contains(word))
+}
+
 fn classify(password: bool, hint: &str) -> Option<Field> {
     let hint = hint.to_lowercase();
     let contains = |list: &[&str]| list.iter().any(|s| hint.contains(s));
@@ -79,6 +85,7 @@ fn classify(password: bool, hint: &str) -> Option<Field> {
         (2..=12).contains(&prefix)
     });
     (account_number
+        || email_hint(&hint)
         || contains(&[
             "username",
             "user name",
@@ -87,8 +94,6 @@ fn classify(password: bool, hint: &str) -> Option<Field> {
             "userid",
             "user id",
             "login",
-            "email",
-            "e-mail",
             "phone",
             "mobile",
             "account",
@@ -99,8 +104,6 @@ fn classify(password: bool, hint: &str) -> Option<Field> {
             "账号",
             "帐号",
             "账户",
-            "邮箱",
-            "邮件地址",
             "手机号",
             "登录名",
         ]))
@@ -191,10 +194,40 @@ fn field_kind(element: &IUIAutomationElement) -> Result<Field, &'static str> {
     }
 }
 
+// 只取字段用途，不把其他 ARIA 属性拼入识别文本。
+fn semantic_hint(properties: &str) -> &str {
+    properties
+        .split(';')
+        .find_map(|part| {
+            let (key, value) = part.trim().split_once('=')?;
+            if !matches!(key, "autocomplete" | "type" | "inputtype" | "inputmode") {
+                return None;
+            }
+            match value.split_whitespace().last()? {
+                v @ ("email" | "username" | "new-password" | "current-password"
+                | "one-time-code" | "search") => Some(v),
+                _ => None,
+            }
+        })
+        .unwrap_or_default()
+}
+
 fn input_hint(element: &IUIAutomationElement) -> String {
     unsafe {
         format!(
-            "{} {} {} {}",
+            "{} {} {} {} {} {} {}",
+            element
+                .CurrentLabeledBy()
+                .and_then(|label| label.CurrentName())
+                .unwrap_or_default(),
+            element.CurrentLocalizedControlType().unwrap_or_default(),
+            semantic_hint(
+                &element
+                    .CurrentAriaProperties()
+                    .unwrap_or_default()
+                    .to_string()
+                    .to_ascii_lowercase()
+            ),
             element.CurrentName().unwrap_or_default(),
             element.CurrentAutomationId().unwrap_or_default(),
             element.CurrentHelpText().unwrap_or_default(),
@@ -465,7 +498,7 @@ impl Target {
             let usual_kind = field_kind(&field);
             let kind = usual_kind
                 .or_else(|error| {
-                    if protected_field(&field)
+                    if (protected_field(&field) || registration::revealed_candidate(&field))
                         && otp::hint(&input_hint(&field)) == otp::Hint::Other
                         && registration::eligible(&field)
                     {
@@ -938,6 +971,17 @@ mod tests {
         ] {
             assert_eq!(classify(password, label), None);
         }
+    }
+
+    #[test]
+    fn semantic_metadata_uses_only_explicit_field_purpose() {
+        assert_eq!(
+            semantic_hint("required=true;autocomplete=section-a email"),
+            "email"
+        );
+        assert_eq!(semantic_hint("type=text;inputmode=email"), "email");
+        assert_eq!(semantic_hint("autocomplete=list;description=email"), "");
+        assert_eq!(semantic_hint("autocomplete=one-time-code"), "one-time-code");
     }
 
     #[test]

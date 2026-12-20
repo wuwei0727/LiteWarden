@@ -199,7 +199,7 @@ export function GeneratorView({
   const regenerate = async (targetMode: GeneratorMode = mode, recordHistory = true) => {
     const request = ++generation.current;
     setErrorMsg(null);
-    setGenerated("");
+    if (targetMode !== "duckduckgo") setGenerated("");
     if (targetMode === "duckduckgo" && !ddgConfig.configured) return;
     setBusy(true);
     try {
@@ -312,8 +312,8 @@ export function GeneratorView({
                   <span>{renderHighlightedValue(generated, mode)}</span>
                 ) : mode === "duckduckgo" ? (
                   <span className="text-xs font-sans text-fg-muted">
-                    {ddgConfig.configured
-                      ? "点击下方「生成新转发邮箱」从 DuckDuckGo 申请一个私有 @duck.com 别名"
+                    {busy || ddgBusy ? "正在申请转发邮箱…" : ddgConfig.configured
+                      ? "生成 @duck.com 别名，邮件会转发到你的真实邮箱"
                       : "请先在下方绑定 DuckDuckGo 邮箱账号或 API Token"}
                   </span>
                 ) : (
@@ -349,7 +349,7 @@ export function GeneratorView({
                   onClick={() => void regenerate(mode, true)}
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
-                  {mode === "duckduckgo" ? "生成新转发邮箱" : "重新生成"}
+                  {mode === "duckduckgo" ? (busy || ddgBusy ? "生成中…" : errorMsg ? "重试生成" : "生成新转发邮箱") : "重新生成"}
                 </Button>
                 <Button
                   size="sm"
@@ -716,10 +716,11 @@ export function GeneratorView({
                               setDdgNotice("Token 已保存，正在生成转发邮箱...");
                               const alias = await api.duckduckgoGenerateAlias();
                               if (request !== generation.current) return;
+                              setDdgNotice(null);
                               setGenerated(alias);
                               pushHistory("duckduckgo", alias);
                             } catch (err) {
-                              if (request === generation.current) setErrorMsg(String(err));
+                              if (request === generation.current) { setDdgNotice(null); setErrorMsg(String(err)); }
                             } finally {
                               setDdgBusy(false);
                             }

@@ -281,18 +281,14 @@ pub fn normalize_ddg_token(raw: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
-fn format_reqwest_error(err: &reqwest::Error) -> String {
-    use std::error::Error;
-    let mut parts = vec![err.to_string()];
-    let mut source = err.source();
-    while let Some(s) = source {
-        let text = s.to_string();
-        if !parts.iter().any(|p| p == &text) {
-            parts.push(text);
-        }
-        source = s.source();
+fn alias_network_error(err: reqwest::Error) -> String {
+    if err.is_timeout() {
+        "请求超时，请稍后重试".into()
+    } else if err.is_connect() {
+        "无法连接 DuckDuckGo，请检查网络或代理后重试".into()
+    } else {
+        "未收到完整响应，请稍后重试".into()
     }
-    parts.join(" -> ")
 }
 
 /// 调用 DuckDuckGo Email Protection API 生成一条随机私有 @duck.com 转发别名
@@ -305,25 +301,17 @@ pub async fn duckduckgo_generate_alias(token: &str) -> Result<String, String> {
         .bearer_auth(&clean_token)
         .send()
         .await
-        .map_err(|e| format!("生成 DuckDuckGo 转发邮箱失败（请检查网络/代理）: {}", format_reqwest_error(&e)))?;
+        .map_err(alias_network_error)?;
 
     let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err("DuckDuckGo Token 已失效或无权限，请重新验证或更换 Token".into());
+    match status.as_u16() {
+        401 | 403 => return Err("请求被拒绝，请在生成器检查 DDG 授权".into()),
+        429 => return Err("请求过于频繁，请稍后重试".into()),
+        500..=599 => return Err("DuckDuckGo 暂时不可用，请稍后重试".into()),
+        _ if !status.is_success() => return Err(format!("生成失败，请稍后重试（HTTP {}）", status.as_u16())),
+        _ => {}
     }
-
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 DuckDuckGo 响应失败（HTTP {status}）: {e}"))?;
-
-    if !status.is_success() {
-        let msg = json
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("请求被拒绝");
-        return Err(format!("生成失败（HTTP {status}）：{msg}"));
-    }
+    let json: serde_json::Value = resp.json().await.map_err(|_| "转发邮箱响应异常，请稍后重试")?;
 
     let address = json
         .get("address")

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ChevronDown, ChevronUp, CornerDownLeft, KeyRound, LockKeyhole, Search, X } from "lucide-react";
+import { ChevronDown, ChevronUp, LoaderCircle, MailPlus, RefreshCw, CornerDownLeft, KeyRound, LockKeyhole, Search, X } from "lucide-react";
+import { api } from "@/lib/tauri";
 import { RegistrationSuggestion } from "./RegistrationSuggestion";
 import { fuzzyMatchScore, initials } from "@/lib/loginSearch";
 
@@ -26,6 +27,7 @@ interface Suggestions {
   generation: number;
   paired: boolean;
   expanded: boolean;
+  accounts: { kind: "email" | "name"; values: [string, number][] } | null;
   rows: Row[];
   selected: number | null;
 }
@@ -34,6 +36,74 @@ const labels = { username: "仅填账号", password: "仅填密码", both: "账�
 
 function action(id: number, action: string, index?: number, mode?: Mode) {
   void invoke("popup_action", { id, action, index, mode });
+}
+
+function randomName() {
+  const bytes = crypto.getRandomValues(new Uint8Array(7));
+  return "u" + Array.from(bytes, n => n.toString(36).padStart(2, "0")).join("");
+}
+
+function SignupAccount({ data }: { data: Suggestions }) {
+  const { kind, values } = data.accounts!;
+  const email = kind === "email";
+  const [name, setName] = useState(randomName);
+  const [preview, setPreview] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const fill = (account: string) => void invoke("popup_action", { id: data.id, action: "account", account });
+  async function alias() {
+    setBusy(true);
+    setError("");
+    try {
+      if (!(await api.duckduckgoGetConfig()).configured) {
+        setError("请先在生成器配置 DDG 邮箱");
+        return;
+      }
+      setPreview(await api.duckduckgoGenerateAlias());
+    } catch (err) {
+      setError(typeof err === "string" && err.length < 48 ? err : "生成失败，请重试");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <>
+    <header className="flex h-11 shrink-0 items-center gap-2 border-b px-2">
+      <div className="min-w-0 flex-1 pl-1">
+        <div className="font-semibold">注册{email ? "邮箱" : "用户名"}</div>
+        <div className="truncate text-[11px] text-fg-muted" title={data.destination || data.site}>{data.destination || data.site}</div>
+      </div>
+      <button className="text-[11px] text-primary-hover" onClick={() => action(data.id, "expand")}>搜索密码库</button>
+      <Close id={data.id} />
+    </header>
+    <div className="min-h-0 overflow-auto px-1">
+      {values.map(([v, count], i) => <button key={v} aria-pressed={data.selected === i} onClick={() => fill(v)}
+        className="flex h-9 w-full items-center gap-2 rounded-lg px-2 text-left hover:bg-surface-hover aria-pressed:bg-primary-soft">
+        <span className="flex-1 truncate" title={v}>{v}</span>
+        <span className="shrink-0 text-[11px] text-fg-muted" title="密码库中使用此账号的登录条目数">{count} 个条目</span>
+      </button>)}
+    </div>
+    <footer className="flex h-14 shrink-0 items-center gap-1 border-t bg-surface-muted/60 px-2 text-primary-hover">
+      {email ? <>
+        <button disabled={busy} onClick={() => preview ? fill(preview) : alias()}
+          className="flex h-12 min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 text-left hover:bg-surface-hover disabled:opacity-70">
+          {busy ? <LoaderCircle className="size-4 shrink-0 animate-spin" /> : <MailPlus className="size-4 shrink-0" />}
+          <span className="min-w-0 flex-1" aria-live="polite">
+            <span className="block truncate font-medium" title={preview}>
+              {busy ? "正在申请转发邮箱…" : preview || (error ? "重新尝试" : "生成 DuckDuckGo 转发邮箱")}
+            </span>
+            <span className={"block text-[10px] leading-3 " + (error ? "text-danger" : "text-fg-muted")}>
+              {error || (preview ? "点击填入此地址" : "隐藏真实邮箱，生成后可预览")}
+            </span>
+          </span>
+        </button>
+        {preview && <button title="生成另一个转发邮箱" disabled={busy} onClick={alias}
+          className="rounded-md p-2 hover:bg-surface-hover"><RefreshCw className="size-4" /></button>}
+      </> : <>
+        <button className="min-w-0 flex-1 truncate text-left" onClick={() => fill(name)}>随机 · {name}</button>
+        <button className="shrink-0 rounded-md px-1.5 py-1 hover:bg-surface-hover" onClick={() => setName(randomName())}>换一个</button>
+      </>}
+    </footer>
+  </>;
 }
 
 function modes(data: Suggestions, row?: Row): Mode[] {
@@ -259,7 +329,7 @@ export default function AutofillPopup() {
   return <main className="flex h-screen select-none flex-col overflow-hidden rounded-xl border border-border bg-surface text-xs text-fg [--primary-hover:light-dark(#1d4ed8,#93c5fd)]"
     onMouseDown={(e) => { if (!(e.target instanceof HTMLInputElement)) e.preventDefault(); }}
     onContextMenu={(e) => e.preventDefault()}>
-    {data.mode === "totp" ? <CodePanel data={data} /> : ["register", "registered", "partial", "refused"].includes(data.mode) ?
+    {data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? <CodePanel data={data} /> : ["register", "registered", "partial", "refused"].includes(data.mode) ?
       <RegistrationSuggestion key={data.id} {...data} site={data.destination || data.site} /> :
       data.expanded ? <SearchPanel key={data.id} data={data} /> : <Compact data={data} />}
   </main>;
