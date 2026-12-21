@@ -102,15 +102,42 @@ impl Signup {
 }
 
 impl Popup {
-    pub(super) fn apply_signup(&mut self, state: &AppState, uia: &IUIAutomation) -> Option<()> {
+    pub(super) fn apply_signup(
+        &mut self,
+        state: &AppState,
+        uia: &IUIAutomation,
+        source: Option<&(Target, String, uuid::Uuid)>,
+    ) -> Option<()> {
         self.validate(state, uia).ok()?;
         if self.target.registration.is_none() || !self.settings.password {
             return None;
         }
-        let username = self.target.registration_username(uia);
+        let mut username = self.target.registration_username(uia);
+        let selected = source.filter(|(old, _, _)| {
+            self.target.changing() && self.target.same_registration(uia, old)
+        });
         let first = self.target.registration_input(uia, false)?;
         let mut guard = state.session.try_lock().ok()?;
         let session = guard.as_mut()?;
+        if self.target.changing() {
+            let mut candidates = session.snapshot.ciphers.iter().filter(|c| {
+                !c.deleted
+                    && c.cipher_type == 1
+                    && self.target.match_kind(c, "") == Some(Match::Direct)
+                    && c.username.as_ref().is_some_and(|v| !v.is_empty())
+            });
+            let chosen = if let Some((_, id, _)) =
+                selected.filter(|(_, _, sid)| *sid == session.session_id)
+            {
+                candidates.find(|c| &c.id == id)
+            } else {
+                let first = candidates.next();
+                first.filter(|_| username.is_empty() && candidates.next().is_none())
+            };
+            if let Some(user) = chosen.and_then(|c| c.username.as_ref()) {
+                username.clone_from(user);
+            }
+        }
         let draft = self.signup.prepare(
             &mut session.registrations,
             site_label(&self.target.input_page),

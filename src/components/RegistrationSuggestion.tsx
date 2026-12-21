@@ -19,10 +19,11 @@ interface Props {
   mode: string;
   site: string;
   paired: boolean;
+  changing: boolean;
   generation: number;
 }
 
-export function RegistrationSuggestion({ id, mode, site, paired, generation }: Props) {
+export function RegistrationSuggestion({ id, mode, site, paired, changing, generation }: Props) {
   const [options, setOptions] = useState(defaults);
   const [open, setOpen] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -46,20 +47,20 @@ export function RegistrationSuggestion({ id, mode, site, paired, generation }: P
         <span className={mode === "registered" ? "text-success" : "text-amber"}>
           {mode === "registered" ? "已填入，待保存" : mode === "partial" ? "未填完整，请重填" : "未填入，已留草稿"}
         </span>
-        <button className="shrink-0 rounded-lg bg-primary px-2.5 py-1.5 text-primary-fg" onClick={() => send("review")}>保存登录信息</button>
+        <button className="shrink-0 rounded-lg bg-primary px-2.5 py-1.5 text-primary-fg" onClick={() => send("review")}>{changing ? "核对并更新" : "保存登录信息"}</button>
       </div>
       <div className="flex gap-3 text-xs text-primary-hover">
         <button onClick={() => send("apply-signup")}>{paired ? "重新填入两格" : "重新填入"}</button>
         <button onClick={() => send("renew-signup")}>换一个密码</button>
       </div>
-      <span className="truncate text-[10px] text-fg-muted">快捷浮窗可找回 · 锁库后清除</span>
+      <span className="truncate text-[10px] text-fg-muted">{changing ? "请在网站改密成功后再更新密码库" : "快捷浮窗可找回 · 锁库后清除"}</span>
     </div>;
   }
 
   return <>
     <div className="flex h-8 shrink-0 items-center gap-1 pl-3 pr-1">
       <bdi className="min-w-0 flex-1 truncate text-[11px] text-fg-muted" title={site}>{site}</bdi>
-      <button className="rounded px-1.5 py-1 text-[11px] text-primary-hover hover:bg-surface-hover" onClick={() => send("manual-save")}>手动保存</button>
+      {!changing && <button className="rounded px-1.5 py-1 text-[11px] text-primary-hover hover:bg-surface-hover" onClick={() => send("manual-save")}>手动保存</button>}
       <button title="重新生成" aria-label="重新生成" className="rounded-md p-1.5 hover:bg-surface-hover" onClick={() => setRevision((v) => v + 1)}>
         <RefreshCw key={generation} className="size-3.5 animate-[spin_300ms_ease-out_1]" />
       </button>
@@ -72,7 +73,7 @@ export function RegistrationSuggestion({ id, mode, site, paired, generation }: P
       className="mx-1.5 flex h-[46px] shrink-0 items-center gap-2 rounded-lg bg-primary-soft px-2 text-left hover:bg-surface-hover disabled:opacity-60">
       <KeyRound className="size-5 shrink-0 text-primary-hover" />
       <span className="min-w-0">
-        <span className="block truncate text-[13px] font-semibold">{error ? "生成失败，请重试" : "使用建议的密码"}</span>
+        <span className="block truncate text-[13px] font-semibold">{error ? "生成失败，请重试" : changing ? "生成并填入新密码" : "使用建议的密码"}</span>
         <span className="block truncate text-[11px] text-fg-muted">{options.length} 位 · {paired ? "同时填入确认密码" : "填入并创建草稿"}</span>
       </span>
     </button>

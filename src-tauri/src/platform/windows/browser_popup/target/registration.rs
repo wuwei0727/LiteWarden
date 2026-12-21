@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(in super::super) struct Registration {
+    old: Option<IUIAutomationElement>,
     first: IUIAutomationElement,
     confirm: Option<IUIAutomationElement>,
 }
@@ -73,6 +74,26 @@ fn confirm(text: &str) -> bool {
             "再次输入",
         ],
     )
+}
+
+// 只接受明确的旧密码 → 新密码 → 可选确认框。不从框的数量推断改密。
+fn change_fields(labels: &[String]) -> bool {
+    let [old, new, rest @ ..] = labels else {
+        return false;
+    };
+    let is_old = |s: &str| current(s) || has(s, &["oldpassword", "原密码", "旧密码", "现有密码"]);
+    let is_new = |s: &str| has(s, &["newpassword", "新密码"]);
+    is_old(old)
+        && !confirm(old)
+        && !is_new(old)
+        && is_new(new)
+        && !confirm(new)
+        && !is_old(new)
+        && match rest {
+            [] => true,
+            [last] => !is_old(last) && (confirm(last) || is_new(last)),
+            _ => false,
+        }
 }
 
 fn registration_hint(context: &str, first: &str, second: Option<&str>) -> bool {
@@ -246,6 +267,14 @@ fn form(uia: &IUIAutomation, field: &IUIAutomationElement) -> Option<IUIAutomati
 }
 
 impl Registration {
+    fn same_old(&self, uia: &IUIAutomation, other: &Self) -> bool {
+        match (&self.old, &other.old) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same(uia, a, b),
+            _ => false,
+        }
+    }
+
     fn matches(
         &self,
         uia: &IUIAutomation,
@@ -302,6 +331,18 @@ fn account_type(hint: &str) -> Option<&'static str> {
 }
 
 impl Target {
+    pub(super) fn profile_contact(&self, uia: &IUIAutomation, k: Kind) -> bool {
+        let edits = self.form_edits(uia).unwrap_or_default();
+        let profile = edits
+            .iter()
+            .any(|e| identity_kind(e).is_some_and(|v| !matches!(v, Kind::Email | Kind::Phone)));
+        let context = self.registration_context();
+        if k == Kind::Phone && (signup(&context) || profile) {
+            return true;
+        }
+        profile && !edits.iter().any(protected_field) && !signup(&context)
+    }
+
     pub(in super::super) fn signup_account(&self, uia: &IUIAutomation) -> Option<&'static str> {
         if self.kind != Field::Username || protected_field(&self.field) {
             return None;
@@ -348,9 +389,9 @@ impl Target {
     pub(in super::super) fn same_registration(&self, uia: &IUIAutomation, old: &Target) -> bool {
         self.same_registration_field(uia, old)
             && self.registration.as_ref().is_some_and(|r| {
-                old.registration
-                    .as_ref()
-                    .is_some_and(|prev| prev.matches(uia, &r.first, r.confirm.as_ref()))
+                old.registration.as_ref().is_some_and(|prev| {
+                    prev.same_old(uia, r) && prev.matches(uia, &r.first, r.confirm.as_ref())
+                })
             })
     }
 
@@ -418,12 +459,49 @@ impl Target {
         )
     }
 
+    pub(in super::super) fn changing(&self) -> bool {
+        self.registration.as_ref().is_some_and(|r| r.old.is_some())
+    }
+
+    pub(in super::super) fn old_field(&self, uia: &IUIAutomation) -> bool {
+        self.registration
+            .as_ref()
+            .and_then(|r| r.old.as_ref())
+            .is_some_and(|e| same(uia, e, &self.field))
+    }
+
+    pub(in super::super) fn old_input(&self, uia: &IUIAutomation) -> Option<WritableInput> {
+        let actual = self.detect_registration(uia).ok()??;
+        if !self.old_field(uia)
+            || !same(uia, actual.old.as_ref()?, &self.field)
+            || !protected_field(&self.field)
+            || !self.current(uia)
+        {
+            return None;
+        }
+        WritableInput::for_element(&self.field)
+    }
+
     pub(super) fn detect_registration(
         &self,
         uia: &IUIAutomation,
     ) -> Result<Option<Registration>, &'static str> {
         let edits = self.form_edits(uia).ok_or("无法检查注册表单")?;
         let mut passwords: Vec<_> = edits.iter().filter(|e| protected_field(e)).collect();
+        let old = if passwords.len() >= 2
+            && change_fields(
+                &passwords
+                    .iter()
+                    .map(|p| compact(&input_hint(p)))
+                    .collect::<Vec<_>>(),
+            ) {
+            if !eligible(passwords[0]) {
+                return Err("旧密码框不可写");
+            }
+            Some(passwords.remove(0).clone())
+        } else {
+            None
+        };
         if passwords.is_empty() {
             let labels: Vec<_> = edits.iter().map(field_label).collect();
             let i = revealed_pair(&labels).ok_or("未找到明确相邻的明文密码和确认框")?;
@@ -447,13 +525,15 @@ impl Target {
         if self.registration_pair() && second.is_none() {
             return Err("原注册密码框不完整，请隐藏明文并确保两格可见");
         }
-        if !passwords.iter().any(|p| same(uia, p, &self.field)) {
+        if !old.as_ref().is_some_and(|e| same(uia, e, &self.field))
+            && !passwords.iter().any(|p| same(uia, p, &self.field))
+        {
             return Err("焦点不在当前表单密码框内");
         }
         let account = edits
             .windows(2)
             .any(|pair| same(uia, &pair[1], first) && field_kind(&pair[0]) == Ok(Field::Username));
-        if purpose(&context, &a, b.as_deref(), account, known)? == Purpose::Login {
+        if old.is_none() && purpose(&context, &a, b.as_deref(), account, known)? == Purpose::Login {
             return Ok(None);
         }
         if !passwords.iter().all(|p| eligible(p)) {
@@ -476,6 +556,7 @@ impl Target {
             }
         }
         Ok(Some(Registration {
+            old,
             first: (*first).clone(),
             confirm: second.cloned(),
         }))
@@ -526,7 +607,10 @@ impl Target {
     ) -> Option<WritableInput> {
         let expected = self.registration.as_ref()?;
         let actual = self.detect_registration(uia).ok()??;
-        if !expected.matches(uia, &actual.first, actual.confirm.as_ref()) {
+        if self.old_field(uia)
+            || !expected.same_old(uia, &actual)
+            || !expected.matches(uia, &actual.first, actual.confirm.as_ref())
+        {
             return None;
         }
         let input = if second {
@@ -590,6 +674,22 @@ mod tests {
         }
         assert!(purpose("", "currentpassword", Some("newpassword"), true, false).is_err());
         assert!(purpose("", "password", Some("password"), true, false).is_err());
+    }
+
+    #[test]
+    fn changes_require_explicit_roles_in_order() {
+        let check =
+            |names: &[&str]| change_fields(&names.iter().map(|s| compact(s)).collect::<Vec<_>>());
+        assert!(check(&[
+            "Current Password",
+            "New Password",
+            "Confirm new password"
+        ]));
+        assert!(check(&["原密码", "新密码", "确认"]));
+        assert!(check(&["旧密码", "新密码"]));
+        assert!(!check(&["密码", "新密码", "确认"]));
+        assert!(!check(&["旧密码", "确认新密码", "新密码"]));
+        assert!(!check(&["旧密码", "新密码", "当前密码"]));
     }
 
     #[test]

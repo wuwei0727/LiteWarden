@@ -444,6 +444,7 @@ export interface BrowserPopupSettings {
   username: boolean;
   password: boolean;
   showLocked: boolean;
+  followPassword: boolean;
   autoTotp: boolean;
   delayMs: number;
   maxRows: number;

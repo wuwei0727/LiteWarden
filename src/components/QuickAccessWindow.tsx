@@ -337,10 +337,11 @@ export function QuickAccessWindow() {
       );
       setSelectedIndex(savedId ? Math.max(0, next.ranked.findIndex((r) => r.cipherId === savedId)) : 0);
       if (!opening.current && reason === "target" && next.status === "unlocked") return;
+      const wasOpening = opening.current;
       opening.current = false;
       setUnlockMethod(next.pinEnabled ? "pin" : "master");
       setUnlockSecret("");
-      setQuery("");
+      if (!wasOpening) setQuery("");
       setEditingCipher(null);
       setNarrowDetailOpen(false);
       setPrefsOpen(false);
@@ -360,6 +361,8 @@ export function QuickAccessWindow() {
     const off = [
       subscribe("quick-access-opened", () => {
         opening.current = true;
+        setQuery("");
+        searchRef.current?.focus();
         setCtx(prev => prev && { ...prev, target: null, targetPending: true });
         void loadContext();
       }),
@@ -653,7 +656,7 @@ export function QuickAccessWindow() {
       }
       if (!ctx?.target) {
         setError(
-          `当前没有捕获到外部窗口，请先点进要填充的软件输入框，再按 ${ctx?.hotkeyLabel || "Ctrl + Alt + Space"} 呼出`,
+          `当前没有捕获到外部窗口，请先切换到目标窗口，再按 ${ctx?.hotkeyLabel || "Ctrl + Alt + Space"} 呼出`,
         );
         return;
       }

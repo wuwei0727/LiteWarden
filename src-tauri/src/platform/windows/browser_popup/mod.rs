@@ -1,8 +1,10 @@
+mod identity;
 mod layout;
 pub mod save;
 mod search;
 mod signup;
 mod target;
+pub(crate) use target::quick;
 mod totp;
 
 use layout::Layout;
@@ -256,9 +258,13 @@ struct Row {
     smart: bool,
     manual: bool,
     related: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<&'static str>,
     hosts: Vec<String>,
     #[serde(rename = "hasPassword")]
     has_password: bool,
+    #[serde(rename = "accountAction", skip_serializing_if = "Option::is_none")]
+    account_action: Option<&'static str>,
     name: String,
     username: String,
 }
@@ -274,6 +280,8 @@ struct Suggestions {
     codes: Vec<Option<(String, u64)>>,
     waiting: Option<usize>,
     paired: bool,
+    changing: bool,
+    field_label: Option<&'static str>,
     accounts: Option<signup::Accounts>,
     rows: Vec<Row>,
     selected: Option<usize>,
@@ -295,6 +303,7 @@ struct Popup {
     signup: signup::Signup,
     otp: totp::Request,
     opened: Instant,
+    focus_gap: Option<Instant>,
 }
 
 impl Popup {
@@ -321,7 +330,7 @@ impl Popup {
         {
             return Err("密码库已锁定且未开启锁定提示");
         }
-        let target = Target::capture(uia, hwnd, pid, trace, previous)?;
+        let mut target = Target::capture(uia, hwnd, pid, trace, previous)?;
         let host = target.page.host_str().ok_or("网页缺少域名")?;
         let input_host = target.input_page.host_str().ok_or("嵌入页缺少域名")?;
         if settings
@@ -332,17 +341,69 @@ impl Popup {
             return Err("站点在排除列表中");
         }
         match target.kind {
-            Field::Username if !settings.username => return Err("账号框建议已关闭"),
+            Field::Username | Field::Identity(_) if !settings.username => {
+                return Err("账号框建议已关闭");
+            }
             Field::Password if !settings.password => return Err("密码框建议已关闭"),
             _ => {}
+        }
+        if target.kind == Field::Password
+            && target.registration.is_none()
+            && settings.username
+            && let Err(reason) = target.pair_username(uia)
+        {
+            trace.pair_reason = Some(reason);
         }
         let mut accounts = None;
         let mut rows = Vec::new();
         let title = target.title_hint();
+        let usage = if matches!(target.kind, Field::Username | Field::Password)
+            && target.registration.is_none()
+        {
+            search::Usage::load(&state, &target)
+        } else {
+            search::Usage::default()
+        };
         let guard = state.session.try_lock().map_err(|_| "密码库正在使用")?;
         let mut signup = signup::Signup::default();
         let mode = if let Some(session) = guard.as_ref() {
-            if target.registration.is_some() {
+            if let Field::Identity(k) = target.kind {
+                rows.extend(
+                    session
+                        .snapshot
+                        .ciphers
+                        .iter()
+                        .filter(|c| c.cipher_type == 4 && !c.deleted)
+                        .filter_map(|c| {
+                            let value = k.value(c.identity.as_ref()?)?;
+                            let mut row = Row::from_cipher(c, Match::Manual, false);
+                            row.username = value;
+                            Some(row)
+                        }),
+                );
+                if rows.is_empty() {
+                    return Err("身份条目没有此字段");
+                }
+                "identity"
+            } else if target.old_field(uia) {
+                rows.extend(
+                    session
+                        .snapshot
+                        .ciphers
+                        .iter()
+                        .filter(|c| {
+                            !c.deleted
+                                && c.cipher_type == 1
+                                && c.password.as_ref().is_some_and(|s| !s.is_empty())
+                                && target.match_kind(c, &title) == Some(Match::Direct)
+                        })
+                        .map(|c| Row::from_cipher(c, Match::Direct, false)),
+                );
+                if rows.is_empty() {
+                    return Err("旧密码框无直接匹配的登录条目");
+                }
+                "old"
+            } else if target.registration.is_some() {
                 if let Some(draft) = previous
                     .iter()
                     .rev()
@@ -369,6 +430,27 @@ impl Popup {
                         .filter_map(|c| c.username.as_deref()),
                     settings.max_rows,
                 ));
+                if kind == "email"
+                    && let Some(a) = accounts.as_mut()
+                {
+                    for c in session
+                        .snapshot
+                        .ciphers
+                        .iter()
+                        .filter(|c| !c.deleted && c.cipher_type == 4)
+                    {
+                        if let Some(v) = c
+                            .identity
+                            .as_ref()
+                            .and_then(|v| v.email.as_deref())
+                            .map(str::trim)
+                            && signup::valid("email", v)
+                            && !a.values.iter().any(|(s, _)| s.eq_ignore_ascii_case(v))
+                        {
+                            a.values.push((v.to_owned(), 0));
+                        }
+                    }
+                }
                 "username"
             } else {
                 let mut candidates: Vec<_> = session
@@ -376,11 +458,19 @@ impl Popup {
                     .ciphers
                     .iter()
                     .filter(|c| match target.kind {
+                        Field::Identity(_) => false,
                         Field::Totp => c.has_totp,
                         Field::Username => c.username.as_ref().is_some_and(|s| !s.is_empty()),
                         Field::Password => c.password.as_ref().is_some_and(|s| !s.is_empty()),
                     })
-                    .filter_map(|c| target.match_kind(c, &title).map(|kind| (c, kind)))
+                    .filter(|c| c.cipher_type == 1 && !c.deleted)
+                    .filter_map(|c| {
+                        let kind = target.match_kind(c, &title).or_else(|| {
+                            (usage.label(&c.id).is_some() && search::learned_related(&target, c))
+                                .then_some(Match::Manual)
+                        })?;
+                        Some((c, kind))
+                    })
                     .filter(|(_, kind)| target.kind != Field::Totp || *kind == Match::Direct)
                     .collect();
                 trace.matches = Some(candidates.len());
@@ -388,7 +478,7 @@ impl Popup {
                     .iter()
                     .filter(|(_, kind)| matches!(kind, Match::Smart(_)))
                     .count();
-                candidates.sort_by_key(|(c, kind)| (*kind, !c.favorite));
+                candidates.sort_by_key(|(c, kind)| (usage.rank(&c.id), *kind, !c.favorite));
                 rows.extend(
                     candidates
                         .into_iter()
@@ -397,7 +487,13 @@ impl Popup {
                         } else {
                             settings.max_rows
                         })
-                        .map(|(c, kind)| Row::from_cipher(c, kind, false)),
+                        .map(|(c, kind)| {
+                            let mut row = Row::from_cipher(c, kind, false);
+                            row.set_account_action(target.paired_username.as_deref());
+                            row.usage = usage.label(&c.id);
+                            row.related = row.manual;
+                            row
+                        }),
                 );
                 if target.kind == Field::Totp {
                     if rows.is_empty() {
@@ -430,7 +526,7 @@ impl Popup {
             id,
             site: site_label(&target.page),
             destination: (target.page.origin() != target.input_page.origin()
-                || rows.iter().any(|row| row.smart))
+                || rows.iter().any(|row| row.smart || row.manual))
             .then(|| site_label(&target.input_page)),
             mode,
             expanded: false,
@@ -439,6 +535,12 @@ impl Popup {
             waiting: None,
             accounts,
             paired: target.registration_pair(),
+            changing: target.changing(),
+            field_label: if let Field::Identity(k) = target.kind {
+                Some(k.label())
+            } else {
+                None
+            },
             rows,
             selected: None,
         };
@@ -450,6 +552,7 @@ impl Popup {
             signup,
             otp: totp::Request::default(),
             opened: Instant::now(),
+            focus_gap: None,
         })
     }
 
@@ -480,16 +583,20 @@ impl Popup {
         uia: &IUIAutomation,
         index: usize,
         mode: Option<FillMode>,
-    ) -> Option<()> {
+    ) -> Result<(), &'static str> {
         let state = app.state::<AppState>();
         if self.data.mode == "locked" {
             // 打开解锁界面不写入浏览器。点击浮窗时浏览器可能已经失去焦点。
             if index != 0
                 || !self.settings.enabled
                 || self.settings != state.browser_popup()
-                || state.session.try_lock().ok()?.is_some()
+                || state
+                    .session
+                    .try_lock()
+                    .map_err(|_| "密码库正在使用")?
+                    .is_some()
             {
-                return None;
+                return Err("解锁请求状态已变化");
             }
             let mut pid = 0;
             unsafe {
@@ -508,54 +615,111 @@ impl Popup {
                 "browser-popup",
                 &format!("#{} 已请求显示解锁界面，主窗口聚焦={focused}", self.data.id),
             );
-            return Some(());
+            return Ok(());
         }
-        self.validate(&state, uia).ok()?;
-        let row = self.data.rows.get(index)?;
-        let (first, both) = fill_plan(self.data.mode, mode, row)?;
+        self.validate(&state, uia)?;
+        let row = self.data.rows.get(index).ok_or("条目索引无效")?;
+        if let Field::Identity(k) = self.target.kind {
+            let input = self
+                .target
+                .identity_input(uia, k)
+                .ok_or("身份字段复核失败")?;
+            let guard = state.session.try_lock().map_err(|_| "密码库正在使用")?;
+            let c = guard
+                .as_ref()
+                .ok_or("密码库已锁定")?
+                .snapshot
+                .ciphers
+                .iter()
+                .find(|c| c.id == row.cipher_id && c.cipher_type == 4 && !c.deleted)
+                .ok_or("身份条目已变化")?;
+            let value = c
+                .identity
+                .as_ref()
+                .and_then(|identity| k.value(identity))
+                .ok_or("身份字段缺失")?;
+            if value != row.username || value.contains('\0') || !self.target.current(uia) {
+                return Err("身份字段或焦点已变化");
+            }
+            input.write(&value).ok_or("浏览器拒绝写入身份字段")?;
+            drop(guard);
+            state.touch_activity();
+            return Ok(());
+        }
+        let (first, both) = if self.data.mode == "old" {
+            (Field::Password, false)
+        } else {
+            fill_plan(self.data.mode, mode, row).ok_or("条目与填充模式不兼容")?
+        };
         let write = |kind| {
-            let input = self.target.checked_input(uia, kind)?;
+            let input = if self.data.mode == "old" {
+                if kind != Field::Password {
+                    return Err("旧密码填充模式不匹配");
+                }
+                self.target.old_input(uia).ok_or("旧密码框复核失败")?
+            } else {
+                let written = (both && self.target.kind == Field::Password && kind == Field::Password)
+                    .then_some(row.username.as_str());
+                self.target.checked_login_input(uia, kind, written)?
+            };
             if self.settings != state.browser_popup() {
-                return None;
+                return Err("设置已变化");
             }
             let title = if row.smart {
                 self.target.title_hint()
             } else {
                 String::new()
             };
-            let guard = state.session.try_lock().ok()?;
-            let cipher = guard.as_ref()?.snapshot.ciphers.iter().find(|c| {
-                c.id == row.cipher_id
-                    && c.username.as_deref().unwrap_or_default() == row.username
-                    && c.name == row.name
-                    && !c.deleted
-                    && c.cipher_type == 1
-                    && (if row.manual {
-                        self.data.expanded
-                    } else {
-                        self.target.match_kind(c, &title) == Some(row.kind)
-                    })
-            })?;
-            let value = match kind {
-                Field::Username => cipher.username.as_deref()?,
-                Field::Password => cipher.password.as_deref()?,
-                Field::Totp => return None,
+            let guard = state.session.try_lock().map_err(|_| "密码库正在使用")?;
+            let cipher = guard
+                .as_ref()
+                .ok_or("密码库已锁定")?
+                .snapshot
+                .ciphers
+                .iter()
+                .find(|c| {
+                    c.id == row.cipher_id
+                        && c.username.as_deref().unwrap_or_default() == row.username
+                        && c.name == row.name
+                        && !c.deleted
+                        && c.cipher_type == 1
+                })
+                .ok_or("条目已删除或账号、名称已变化")?;
+            let allowed = if row.manual {
+                self.data.expanded
+                    || (row.usage.is_some()
+                        && row.related
+                        && search::learned_related(&self.target, cipher))
+            } else {
+                self.target.match_kind(cipher, &title) == Some(row.kind)
             };
-            if value.is_empty()
-                || value.contains('\0')
-                || unsafe { GetForegroundWindow() } != self.target.hwnd
-            {
-                return None;
+            if !allowed {
+                return Err("条目与网页的匹配关系已变化");
+            }
+            let value = match kind {
+                Field::Username => cipher.username.as_deref().ok_or("缺少账号")?,
+                Field::Password => cipher.password.as_deref().ok_or("缺少密码")?,
+                Field::Totp | Field::Identity(_) => return Err("非登录字段"),
+            };
+            if value.is_empty() || value.contains('\0') {
+                return Err("字段为空或包含无效字符");
+            }
+            if unsafe { GetForegroundWindow() } != self.target.hwnd {
+                return Err("写入前前台窗口已变化");
             }
             // 只向刚复核的元素写入，不模拟 Tab、Enter，也不触碰剪贴板。
-            input.write(value)
+            input.write(value).ok_or(if kind == Field::Username {
+                "浏览器拒绝写入账号"
+            } else {
+                "浏览器拒绝写入密码"
+            })
         };
         write(first)?;
         state.touch_activity();
         if both {
             write(Field::Password)?;
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -567,6 +731,9 @@ fn site_label(url: &tauri::Url) -> String {
 }
 
 fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
+    if quick::suppressed() {
+        return None;
+    }
     let rect = popup.target.rect;
     let monitor = window
         .monitor_from_point(rect.left as f64, rect.top as f64)
@@ -587,15 +754,17 @@ fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
     let expanded = popup.data.expanded;
     let rows = popup.settings.max_rows.min(popup.data.rows.len().max(1)) as i32;
     let host = popup.data.destination.as_ref().unwrap_or(&popup.data.site);
-    let extra = if popup.target.registration.is_some() {
+    let extra = if popup.target.registration.is_some() && !expanded {
         0
     } else if expanded || popup.data.destination.is_some() {
         12 + 16 * host.len().div_ceil(16) as i32
     } else {
         0
     };
-    let base = if let Some(accounts) = popup.data.accounts.as_ref().filter(|_| !expanded) {
-        104 + 36 * accounts.values.len() as i32
+    let base = if matches!(popup.data.mode, "identity" | "old") {
+        48 + 46 * rows.min(5)
+    } else if let Some(accounts) = popup.data.accounts.as_ref().filter(|_| !expanded) {
+        104 + 36 * accounts.values.len().min(5) as i32
     } else if popup.data.mode == "totp" {
         42 + rows.min(4) * 54
     } else if popup.data.mode == "register" {
@@ -611,32 +780,26 @@ fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
     };
     let height = scale(base + extra).min(area.size.height as i32);
     let min_height = if expanded { scale(150 + extra) } else { height };
-    let place = |w, h| popup.layout.position(work, w, h, scale(16), scale(224));
-    let initial = (min_height..=height)
-        .rev()
-        .step_by(scale(26).max(1) as usize)
-        .find_map(|h| place(width, h))
-        .or_else(|| place(width, min_height))
-        .or_else(|| {
-            // 主动展开时若没有足够空位，沿用折叠条的横坐标，保证搜索框和结果可操作。
-            if !expanded || height < min_height {
-                return None;
-            }
-            let mut r = RECT::default();
-            unsafe {
-                GetWindowRect(HWND(window.hwnd().ok()?.0), &mut r).ok()?;
-            }
-            let left = r.left.clamp(work.left, work.right - width);
-            let top = r.top.clamp(work.top, work.bottom - height);
-            Some(RECT {
-                left,
-                top,
-                right: left + width,
-                bottom: top + height,
-            })
-        })?;
-    window.emit_to(LABEL, EVENT, &popup.data).ok()?;
+    let gap = scale(8);
+    let place = |w, h| popup.layout.position(work, w, h, gap, scale(224));
     let hwnd = HWND(window.hwnd().ok()?.0);
+    let anchored = if expanded {
+        let mut previous = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut previous).ok()?;
+        }
+        popup.layout.grow(work, previous, scale(320), height, gap)
+    } else {
+        None
+    };
+    let initial = anchored.or_else(|| {
+        (min_height..=height)
+            .rev()
+            .step_by(scale(26).max(1) as usize)
+            .find_map(|h| place(width, h))
+            .or_else(|| place(width, min_height))
+    })?;
+    window.emit_to(LABEL, EVENT, &popup.data).ok()?;
     unsafe {
         // 无边框窗口仍可能保留系统边缘，按实际客户区校正缩放和偏移。
         let width = initial.right - initial.left;
@@ -657,7 +820,15 @@ fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
         GetWindowRect(hwnd, &mut outer).ok()?;
         let width = width + (outer.right - outer.left - client.right).max(0);
         let height = height + (outer.bottom - outer.top - client.bottom).max(0);
-        let placed = place(width, height).or_else(|| expanded.then_some(initial))?;
+        // previous 已是含窗口边框的实际宽度，不能再次加宽。
+        let placed = if anchored.is_some() {
+            popup
+                .layout
+                .grow(work, initial, initial.right - initial.left, height, gap)
+                .unwrap_or(initial)
+        } else {
+            place(width, height).unwrap_or(initial)
+        };
         let (x, y, width) = (placed.left, placed.top, placed.right - placed.left);
         let height = placed.bottom - placed.top;
         SetWindowPos(
@@ -751,6 +922,7 @@ impl Attempt {
         let field = match self.kind {
             Some(Field::Username) => "账号",
             Some(Field::Password) => "密码",
+            Some(Field::Identity(k)) => k.label(),
             Some(Field::Totp) => "动态码",
             None => "未识别",
         };
@@ -815,14 +987,14 @@ fn listen(
     window: WebviewWindow,
     rx: mpsc::Receiver<Message>,
 ) -> windows::core::Result<()> {
-    let uia: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+    let uia = super::browser_url::automation()?;
     let handler: IUIAutomationFocusChangedEventHandler = FocusEvents.into();
     let mut subscribed = false;
     let mut ready = false;
     let mut active: Option<Popup> = None;
     let mut follow: Option<totp::Follow> = None;
     let mut watch: Option<save::Watch> = None;
+    let mut change_source: Option<(Target, String, uuid::Uuid)> = None;
     let mut previous: Vec<(Target, String)> = Vec::new();
     let mut recent: Option<(Instant, FilledInputs)> = None;
     let mut due: Option<Instant> = None;
@@ -866,31 +1038,44 @@ fn listen(
             due = None;
             close(&window, &mut active);
         }
+        if follow
+            .as_ref()
+            .is_some_and(|f| !enabled || save::active() || !f.still_active())
+        {
+            follow = None;
+        }
         let wait = due
             .map(|t| t.saturating_duration_since(Instant::now()))
             .unwrap_or(if active.is_some() || save::active() {
                 Duration::from_millis(180)
-            } else if watch.is_some() {
+            } else if watch.is_some() || follow.is_some() {
                 Duration::from_millis(450)
             } else {
                 Duration::from_secs(3)
             });
         let current = active.as_ref().map(|p| p.data.id);
-        match rx.recv_timeout(wait) {
+        let message = rx.recv_timeout(wait);
+        if let Ok(Message::Expand(id) | Message::Choose(id, Some(_), _)) = &message
+            && current == Some(*id)
+            && let Some(p) = active.as_ref()
+            && let Err(reason) = p.prepare_click(&state, &uia)
+        {
+            crate::diag_log::warn("browser-popup", &format!("#{id} 点击取消：{reason}"));
+            close(&window, &mut active);
+            continue;
+        }
+        match message {
             Ok(Message::Ready) => ready = true,
             Ok(Message::DismissSave) => save::check_foreground(&app, true),
+            Ok(Message::Focus) if quick::suppressed() => {
+                due = None;
+                follow = None;
+                close(&window, &mut active);
+            }
             Ok(Message::Focus) if enabled && !save::active() => {
-                if let Some(p) = active.as_ref() {
-                    if p.keep_visible(&state, &uia, &window).is_ok() {
+                if let Some(p) = active.as_mut() {
+                    if p.poll_visibility(&state, &uia, &window).is_ok() {
                         due = None;
-                        ACTIVE_HWND.store(
-                            if p.data.expanded {
-                                0
-                            } else {
-                                p.target.hwnd.0 as isize
-                            },
-                            Ordering::Release,
-                        );
                         continue;
                     }
                     ACTIVE_HWND.store(0, Ordering::Release);
@@ -903,6 +1088,7 @@ fn listen(
                 }
                 follow = None;
                 previous.clear();
+                change_source = None;
                 recent = None;
                 due = None;
             }
@@ -940,7 +1126,9 @@ fn listen(
                 if p.data.mode != "register" && p.signup.draft_id.is_none() {
                     continue;
                 }
-                if p.apply_signup(&state, &uia).is_none() {
+                if p.apply_signup(&state, &uia, change_source.as_ref())
+                    .is_none()
+                {
                     crate::diag_log::warn("browser-popup", "注册表单或会话已变化，取消填入");
                     close(&window, &mut active);
                 } else {
@@ -958,7 +1146,8 @@ fn listen(
             }
             Ok(Message::ManualSave(id)) if current == Some(id) => {
                 let Some(p) = active.as_ref() else { continue };
-                if p.target.kind == Field::Totp
+                if matches!(p.target.kind, Field::Totp | Field::Identity(_))
+                    || p.data.mode == "old"
                     || p.data.mode == "locked"
                     || p.validate(&state, &uia).is_err()
                 {
@@ -1005,7 +1194,8 @@ fn listen(
             }
             Ok(Message::Expand(id)) if current == Some(id) => {
                 let Some(p) = active.as_mut() else { continue };
-                if p.target.kind == Field::Totp
+                if matches!(p.target.kind, Field::Totp | Field::Identity(_))
+                    || p.data.mode == "old"
                     || p.data.expanded
                     || p.data.mode == "locked"
                     || p.target.registration.is_some()
@@ -1014,13 +1204,28 @@ fn listen(
                 }
                 due = None;
                 serial = serial.wrapping_add(1);
+                let compact = p.data.clone();
                 p.data.id = serial;
-                if p.expand(&state, &uia, &window).is_none() {
+                if let Err(reason) = p.expand(&state, &uia, &window) {
                     crate::diag_log::warn(
                         "browser-popup",
-                        "展开失败，原登录框失效或搜索窗口无法获得焦点",
+                        &format!("#{serial} 展开失败：{reason}"),
                     );
-                    close(&window, &mut active);
+                    // 只在原页面仍有效时恢复紧凑浮窗，丢弃展开期间排队的点击。
+                    serial = serial.wrapping_add(1);
+                    p.data = compact;
+                    p.data.id = serial;
+                    if window.set_focusable(false).is_err()
+                        || p.validate(&state, &uia).is_err()
+                        || present(&window, p).is_none()
+                    {
+                        close(&window, &mut active);
+                    } else {
+                        crate::diag_log::debug(
+                            "browser-popup",
+                            &format!("#{serial} 已恢复紧凑建议"),
+                        );
+                    }
                 } else {
                     crate::diag_log::debug(
                         "browser-popup",
@@ -1030,8 +1235,8 @@ fn listen(
             }
             Ok(Message::Collapse(id)) if current == Some(id) => {
                 if active.as_ref().is_some_and(|p| p.data.expanded)
-                    && let Some(p) = close(&window, &mut active)
-                    && p.resume_browser(&uia)
+                    && let Some(mut p) = close(&window, &mut active)
+                    && p.resume_browser(&uia).is_ok()
                 {
                     due = Some(Instant::now());
                 }
@@ -1047,7 +1252,7 @@ fn listen(
             }
             Ok(Message::Step(id, down)) if current == Some(id) => {
                 if let Some(p) = active.as_mut() {
-                    if p.target.registration.is_some() && p.data.mode != "locked" {
+                    if p.target.registration.is_some() && !matches!(p.data.mode, "locked" | "old") {
                         continue;
                     }
                     let count = p
@@ -1081,6 +1286,7 @@ fn listen(
                     && p.target.signup_account(&uia) == Some(a.kind)
                     && p.target
                         .checked_input(&uia, Field::Username)
+                        .ok()
                         .and_then(|input| input.write(&value))
                         .is_some();
                 if filled {
@@ -1134,7 +1340,15 @@ fn listen(
                     continue;
                 }
                 follow = None;
-                if let Some(p) = close(&window, &mut active) {
+                // 选择消息可能晚于切换程序的焦点事件，隐藏搜索窗前确认它仍在前台。
+                if let Some(p) = active.as_ref().filter(|p| p.data.expanded)
+                    && let Err(reason) = p.keep_visible(&state, &uia, &window)
+                {
+                    log_close(p, reason);
+                    close(&window, &mut active);
+                    continue;
+                }
+                if let Some(mut p) = close(&window, &mut active) {
                     log_close(
                         &p,
                         if p.data.mode == "locked" {
@@ -1143,26 +1357,44 @@ fn listen(
                             "选择条目"
                         },
                     );
-                    if p.data.expanded && !p.resume_browser(&uia) {
+                    if p.data.expanded
+                        && let Err(reason) = p.resume_browser(&uia)
+                    {
                         crate::diag_log::warn(
                             "browser-popup",
-                            "原登录框已变化或未恢复焦点，取消填充",
+                            &format!("#{id} 恢复焦点失败：{reason}"),
                         );
                         continue;
                     }
-                    if p.choose(&app, &uia, i, mode).is_none() {
-                        let reason = if p.data.mode == "locked" {
-                            "解锁请求未执行，锁定状态或设置已变化、密码库忙或请求超时"
-                        } else {
-                            "目标已变化或控件拒绝填充，已停止"
-                        };
-                        crate::diag_log::warn("browser-popup", &format!("#{id} {reason}"));
+                    if let Err(reason) = p.choose(&app, &uia, i, mode) {
+                        crate::diag_log::warn(
+                            "browser-popup",
+                            &format!(
+                                "#{id} 填充失败，展开={} 模式={} 原因={reason}",
+                                p.data.expanded, p.data.mode
+                            ),
+                        );
                     } else if p.data.mode != "locked" {
-                        follow = totp::Follow::after_password(&p, i, mode, &state);
+                        if p.data.mode == "old" {
+                            change_source = state.session.try_lock().ok().and_then(|g| {
+                                Some((
+                                    p.target.clone(),
+                                    p.data.rows.get(i)?.cipher_id.clone(),
+                                    g.as_ref()?.session_id,
+                                ))
+                            });
+                        } else if p.data.mode != "identity" {
+                            p.remember_login(&state, i);
+                            follow = totp::Follow::after_fill(&p, i, mode, &state);
+                        }
                         crate::diag_log::info("browser-popup", &format!("#{id} 已完成填充"));
                         recent = Some((
                             Instant::now(),
-                            p.target.into_filled_inputs(p.data.mode == "both"),
+                            p.target.into_filled_inputs(
+                                p.data.mode == "both" || p.data.rows.get(i).is_some_and(|row| {
+                                    fill_plan(p.data.mode, mode, row).is_some_and(|(_, both)| both)
+                                }),
+                            ),
                         ));
                     }
                 }
@@ -1174,21 +1406,25 @@ fn listen(
                 );
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if quick::suppressed() {
+                    due = None;
+                    follow = None;
+                    close(&window, &mut active);
+                    continue;
+                }
                 if due.take().is_some() {
-                    if let Some(p) = active.as_ref() {
-                        if enabled && p.keep_visible(&state, &uia, &window).is_ok() {
-                            ACTIVE_HWND.store(
-                                if p.data.expanded {
-                                    0
-                                } else {
-                                    p.target.hwnd.0 as isize
-                                },
-                                Ordering::Release,
-                            );
+                    if let Some(p) = active.as_mut() {
+                        let visible = if enabled {
+                            p.poll_visibility(&state, &uia, &window)
+                        } else {
+                            Err("账号建议已关闭")
+                        };
+                        if let Err(reason) = visible {
+                            log_close(p, reason);
+                            close(&window, &mut active);
+                        } else {
                             continue;
                         }
-                        log_close(p, "焦点或目标已变化");
-                        close(&window, &mut active);
                     }
                     if !enabled {
                         continue;
@@ -1213,14 +1449,40 @@ fn listen(
                     let result = Popup::new(&app, &uia, serial, hwnd, pid, &mut trace, &previous)
                         .and_then(|mut p| {
                             p.validate(&state, &uia)?;
+                            if started.elapsed() > Duration::from_millis(1500) {
+                                return Err("识别超时，已丢弃过期建议");
+                            }
+                            if p.target.kind == Field::Password
+                                && let Some(mut pending) = follow.take_if(|f| f.password_pending())
+                            {
+                                match pending.fill_password(&p, &state, &uia) {
+                                    Ok(has_totp) => {
+                                        follow = has_totp.then_some(pending);
+                                        recent = Some((
+                                            Instant::now(),
+                                            p.target.into_filled_inputs(false),
+                                        ));
+                                        crate::diag_log::info(
+                                            "browser-popup",
+                                            &format!("#{serial} 分步登录已自动填入密码"),
+                                        );
+                                        return Ok(None);
+                                    }
+                                    Err(reason) => crate::diag_log::debug(
+                                        "browser-popup",
+                                        &format!("#{serial} 分步登录保留手动选择：{reason}"),
+                                    ),
+                                }
+                            }
                             if p.data.mode == "totp" {
                                 p.prepare_codes(&state, &mut follow)?;
                             }
                             present(&window, &p).ok_or("建议窗口定位或显示失败")?;
-                            Ok(p)
+                            Ok(Some(p))
                         });
                     match result {
-                        Ok(p) => {
+                        Ok(None) => continue,
+                        Ok(Some(p)) => {
                             diagnostics.last = None;
                             crate::diag_log::info(
                                 "browser-popup",
@@ -1243,8 +1505,8 @@ fn listen(
                             diagnostics.skipped(serial, &trace, reason, started.elapsed())
                         }
                     }
-                } else if let Some(p) = active.as_ref() {
-                    if let Err(reason) = p.keep_visible(&state, &uia, &window) {
+                } else if let Some(p) = active.as_mut() {
+                    if let Err(reason) = p.poll_visibility(&state, &uia, &window) {
                         if p.data.expanded && unsafe { GetForegroundWindow() } == p.target.hwnd {
                             due = Some(Instant::now() + Duration::from_millis(p.settings.delay_ms));
                         }
@@ -1391,8 +1653,10 @@ mod tests {
         let row = |kind: Match| Row {
             manual: false,
             related: false,
+            usage: None,
             hosts: vec![],
             has_password: true,
+            account_action: None,
             other_port: kind.other_port(),
             smart: matches!(kind, Match::Smart(_)),
             kind,
@@ -1410,6 +1674,8 @@ mod tests {
             codes: vec![],
             waiting: None,
             paired: false,
+            changing: false,
+            field_label: None,
             accounts: None,
             rows: vec![row(Match::Direct), row(Match::OuterPage)],
             selected: None,
@@ -1436,8 +1702,10 @@ mod tests {
             kind: Match::Direct,
             manual: false,
             related: false,
+            usage: None,
             hosts: vec![],
             has_password: true,
+            account_action: None,
             other_port: false,
             smart: false,
             name: "Example".into(),
@@ -1455,11 +1723,13 @@ mod tests {
         let state = AppState::new(path.clone());
         assert!(!state.browser_popup().show_locked);
         assert!(state.browser_popup().auto_totp);
+        assert!(state.browser_popup().follow_password);
         state
             .set_browser_popup(BrowserPopupSettings {
                 enabled: false,
                 delay_ms: 0,
                 max_rows: 99,
+                follow_password: false,
                 auto_totp: false,
                 excluded_hosts: vec![" Login.Example.org ".into()],
                 ..Default::default()
@@ -1468,6 +1738,7 @@ mod tests {
         let saved = AppState::new(path.clone()).browser_popup();
         assert!(!saved.enabled);
         assert!(!saved.auto_totp);
+        assert!(!saved.follow_password);
         assert_eq!((saved.delay_ms, saved.max_rows), (80, 8));
         assert_eq!(saved.excluded_hosts, ["login.example.org"]);
         std::fs::remove_file(path).unwrap();

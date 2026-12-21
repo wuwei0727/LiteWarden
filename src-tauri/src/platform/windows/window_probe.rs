@@ -19,8 +19,8 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, GA_ROOT, GUITHREADINFO, GetAncestor, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, SetWindowPos, ShowWindow,
+    GetWindowThreadProcessId, IsIconic, IsWindow,
+    SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
     WindowFromPoint,
 };
 use windows::core::{PCWSTR, PWSTR, w};
@@ -211,12 +211,6 @@ pub fn inspect_hwnd(hwnd: HWND) -> Option<TargetWindowInfo> {
     })
 }
 
-/// 抓取当前前台激活窗口
-pub fn capture_foreground_window() -> Option<TargetWindowInfo> {
-    let hwnd = unsafe { GetForegroundWindow() };
-    inspect_hwnd(hwnd)
-}
-
 /// 探测鼠标指针当前所在顶层窗口（用于拖拽准星识窗）
 pub fn probe_window_at_cursor() -> Option<TargetWindowInfo> {
     unsafe {
@@ -249,6 +243,13 @@ pub fn wait_for_drag_probe_window() -> Option<TargetWindowInfo> {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     None
+}
+
+/// 快捷窗不与外部程序共享输入队列，避免阻塞本进程的消息循环。
+pub fn request_foreground(raw: isize) {
+    if raw != 0 {
+        unsafe { let _ = SetForegroundWindow(HWND(raw as _)); }
+    }
 }
 
 /// 恢复或拉起目标窗口焦点（借助 AttachThreadInput 绕过 Windows 前台锁限制）
@@ -335,25 +336,6 @@ pub fn restore_focus_control(root_hwnd_raw: isize, focus_hwnd_raw: isize) {
         if attached {
             let _ = AttachThreadInput(cur_tid, target_tid, false);
         }
-    }
-}
-
-/// 将指定窗口显式提升至系统置顶层（HWND_TOPMOST）最前排
-pub fn promote_window_topmost(hwnd_raw: isize) {
-    if hwnd_raw == 0 {
-        return;
-    }
-    unsafe {
-        let hwnd = HWND(hwnd_raw as *mut _);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
     }
 }
 

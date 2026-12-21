@@ -3,11 +3,21 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
 };
-use windows::core::VARIANT;
+use windows::core::{Interface, VARIANT};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Descendants,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationValuePattern, TreeScope_Descendants,
     UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_ValuePatternId,
 };
+
+// 为每个 UIA 工作线程创建独立客户端，限制单次连接和跨进程调用等待。
+pub(super) fn automation() -> windows::core::Result<IUIAutomation> {
+    unsafe {
+        let client: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        client.SetConnectionTimeout(800)?;
+        client.SetTransactionTimeout(800)?;
+        client.cast()
+    }
+}
 
 fn looks_like_browser_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -58,8 +68,7 @@ pub fn read_browser_url(hwnd: HWND) -> Option<String> {
         let need_uninit = co_hr.is_ok();
 
         let result = (|| -> Option<String> {
-            let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let uia = automation().ok()?;
             let root = uia.ElementFromHandle(hwnd).ok()?;
             let cond = uia
                 .CreatePropertyCondition(

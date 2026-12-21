@@ -78,6 +78,7 @@ pub struct BrowserPopupSettings {
     pub username: bool,
     pub password: bool,
     pub show_locked: bool,
+    pub follow_password: bool,
     pub auto_totp: bool,
     pub delay_ms: u64,
     pub max_rows: usize,
@@ -91,6 +92,7 @@ impl Default for BrowserPopupSettings {
             username: true,
             password: true,
             show_locked: false,
+            follow_password: true,
             auto_totp: true,
             delay_ms: 150,
             max_rows: 5,
@@ -615,19 +617,6 @@ impl AppState {
                 reason: "当前平台不支持 Windows Hello".into(),
             }
         }
-    }
-
-    pub fn set_captured_target(&self, target: Option<TargetWindowInfo>) {
-        #[cfg(windows)]
-        let focus = target
-            .as_ref()
-            .and_then(|t| crate::platform::windows::window_probe::capture_focus_hwnd(t.hwnd))
-            .unwrap_or(0);
-        #[cfg(not(windows))]
-        let focus = 0isize;
-        let mut capture = self.capture.lock().unwrap_or_else(|e| e.into_inner());
-        let generation = capture.generation;
-        capture.finish(generation, target, focus);
     }
 
     #[cfg(windows)]

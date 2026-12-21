@@ -285,7 +285,7 @@ fn send_vk(vk: VIRTUAL_KEY, key_up: bool, extended: bool) -> bool {
     unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
 }
 
-fn tap_vk(vk: VIRTUAL_KEY, extended: bool, hold_ms: u64) -> bool {
+pub(super) fn tap_vk(vk: VIRTUAL_KEY, extended: bool, hold_ms: u64) -> bool {
     let d = send_vk(vk, false, extended);
     thread::sleep(Duration::from_millis(hold_ms));
     let u = send_vk(vk, true, extended);
@@ -374,6 +374,9 @@ pub fn execute_autotype(
     target: &TargetWindowInfo,
     steps: &[AutoTypeStep],
     timing: AutoTypeTiming,
+    template: &str,
+    clear: bool,
+    session_current: &dyn Fn() -> bool,
 ) -> Result<AutoTypeResult, String> {
     if target.is_elevated {
         return Err(
@@ -408,13 +411,32 @@ pub fn execute_autotype(
         return Err("目标前台窗口已切换，已中止填充".into());
     }
 
+    let _guard = InterruptGuard::start();
+    let interrupted = || {
+        ABORT_TYPING.load(Ordering::SeqCst)
+            || !verify_foreground_matches(target)
+            || !session_current()
+    };
+    if super::browser_popup::quick::fill(target, steps, template, clear, &interrupted)? {
+        crate::diag_log::info("quick-access", "已通过控件定位完成填充");
+        return Ok(AutoTypeResult {
+            completed: true,
+            aborted_by_user: false,
+            totp_copied: false,
+            message: "已完成智能填充".into(),
+        });
+    }
+
+    if interrupted() {
+        return Err("操作被打断、密码库忙或目标已变化".into());
+    }
+
     // 3. 智能自动注入：浏览器走纯 Unicode，桌面软件/游戏走硬件扫描码（非 ASCII 自动回退 Unicode）
     let use_scancode = !target.is_browser;
 
     // 临时关闭目标窗口中文输入法状态，扫描码模式下额外临时关闭 CapsLock，并启动实时物理键鼠中断保护
     let _ime_guard = ImeEnglishGuard::enter(target.hwnd);
     let _caps_guard = CapsLockOffGuard::enter(use_scancode);
-    let _guard = InterruptGuard::start();
 
     for step in steps {
         if ABORT_TYPING.load(Ordering::SeqCst) {

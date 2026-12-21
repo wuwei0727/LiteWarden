@@ -3,16 +3,12 @@ use windows::Win32::Foundation::RECT;
 pub(super) struct Layout {
     field: RECT,
     content: Option<RECT>,
-    form: Option<RECT>,
+    anchor: RECT,
     controls: Vec<RECT>,
 }
 
 fn intersects(a: RECT, b: RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
-}
-
-fn contains(a: RECT, b: RECT) -> bool {
-    a.left <= b.left && b.right <= a.right && a.top <= b.top && b.bottom <= a.bottom
 }
 
 fn union(a: RECT, b: RECT) -> RECT {
@@ -34,64 +30,98 @@ fn intersection(a: RECT, b: RECT) -> RECT {
 }
 
 impl Layout {
-    // 从近到远查找同时包住多行控件的父容器。浏览器可能省略没有语义的分组。
-    pub fn new(
-        field: RECT,
-        content: Option<RECT>,
-        parents: &[(RECT, bool)],
-        mut controls: Vec<RECT>,
-    ) -> Self {
+    // 只将紧挨输入框的同行控件（例如密码显隐按钮）计入定位边界。
+    pub fn new(field: RECT, content: Option<RECT>, mut controls: Vec<RECT>) -> Self {
         controls.retain(|c| {
             c.left < c.right && c.top < c.bottom && content.is_none_or(|v| intersects(*c, v))
         });
-        let w = field.right - field.left;
         let h = field.bottom - field.top;
-        let aligned = |c: RECT| {
-            let overlap = c.right.min(field.right) - c.left.max(field.left);
-            overlap >= w / 2
-                && c.right - c.left <= 2 * w
+        let mut anchor = field;
+        for &c in &controls {
+            if c.top < field.bottom
+                && c.bottom > field.top
                 && c.bottom - c.top <= 2 * h
-                && (c.top - field.top).abs() <= 5 * h
-        };
-        let in_column = |c: RECT| aligned(c) && (c.top >= field.bottom || c.bottom <= field.top);
-        let eligible = |p| contains(p, field) && !content.is_some_and(|v| contains(p, v));
-        let semantic = parents.iter().find(|&&(p, is_form)| is_form && eligible(p));
-        let container = semantic
-            .or_else(|| {
-                parents.iter().find(|&&(p, _)| {
-                    eligible(p)
-                        && p.right - p.left <= 3 * w
-                        && p.bottom - p.top <= 16 * h
-                        && controls.iter().any(|&c| in_column(c) && contains(p, c))
-                })
-            })
-            .map(|&(p, _)| p);
-        let form = container.or_else(|| {
-            let mut bounds = field;
-            for &c in &controls {
-                let inline = c.top < field.bottom
-                    && c.bottom > field.top
-                    && c.bottom - c.top <= 2 * h
-                    && c.left <= field.right + h
-                    && c.right >= field.left - h
-                    && c.right - c.left <= w;
-                if aligned(c) || inline {
-                    bounds = union(bounds, c);
-                }
+                && c.left <= field.right + h / 2
+                && c.right >= field.left - h / 2
+                && c.right - c.left <= field.right - field.left
+            {
+                anchor = union(anchor, c);
             }
-            (bounds != field).then_some(bounds)
-        });
+        }
         Self {
             field,
             content,
-            form,
+            anchor,
             controls,
         }
     }
 
     pub fn width(&self) -> i32 {
-        let r = self.form.unwrap_or(self.field);
-        r.right - r.left
+        self.anchor.right - self.anchor.left
+    }
+
+    // 独立登录小窗两侧没有页内空位时，使用当前显示器工作区。
+    fn desktop_side(&self, work: RECT, width: i32, height: i32, gap: i32) -> Option<RECT> {
+        if height > work.bottom - work.top {
+            return None;
+        }
+        [self.anchor.right + gap, self.anchor.left - gap - width]
+            .into_iter()
+            .filter(|&x| x >= work.left && x + width <= work.right)
+            .filter_map(|x| self.vacant(work, x, width, height, gap))
+            .find(|r| r.top <= self.field.bottom + gap && r.bottom >= self.field.top - gap)
+    }
+
+    // 展开尺寸由账号行数和屏幕工作区决定。网页控件只影响位置。
+    pub fn grow(
+        &self,
+        work: RECT,
+        previous: RECT,
+        width: i32,
+        height: i32,
+        gap: i32,
+    ) -> Option<RECT> {
+        let width = width.min(work.right - work.left);
+        let height = height.min(work.bottom - work.top);
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        // 锁定收起时靠近输入框的那条边。屏幕边缘只限制宽度，不换侧。
+        let (x, width) = if previous.right <= self.field.left {
+            let width = width.min(previous.right - work.left);
+            (previous.right - width, width)
+        } else if previous.left >= self.field.right {
+            (previous.left, width.min(work.right - previous.left))
+        } else {
+            // 原浮窗在输入框上方或下方。
+            let x = previous.left.clamp(work.left, work.right - width);
+            return self
+                .vacant(work, x, width, height, gap)
+                .or_else(|| self.desktop_side(work, width, height, gap));
+        };
+        if width <= 0 || x < work.left || x + width > work.right {
+            return None;
+        }
+        let page = self.content.map_or(work, |c| intersection(work, c));
+        for area in [page, work] {
+            if area.bottom - area.top < height || x < area.left || x + width > area.right {
+                continue;
+            }
+            if let Some(r) = self.vacant(area, x, width, height, gap)
+                && r.top <= self.field.bottom + gap
+                && r.bottom >= self.field.top - gap
+            {
+                return Some(r);
+            }
+        }
+        // 同侧没有完整空位时允许临时遮住旁侧内容。
+        let y = previous.top.clamp(work.top, work.bottom - height);
+        Some(RECT {
+            left: x,
+            right: x + width,
+            top: y,
+            bottom: y + height,
+        })
     }
 
     pub fn avoid(&mut self, controls: impl IntoIterator<Item = RECT>) {
@@ -158,39 +188,35 @@ impl Layout {
             return None;
         }
         let width = width.min(area.right - area.left);
-        let anchor = self.form.unwrap_or(self.field);
-        let right = (anchor.right + gap).max(area.left);
-        let left = (anchor.left - gap).min(area.right);
+        let right = (self.anchor.right + gap).max(area.left);
+        let left = (self.anchor.left - gap).min(area.right);
         let at = |x, w| self.vacant(area, x, w, height, gap);
-        let edge = area.right - width;
-        // 缺少结构信息时贴浏览器内容区右侧，不猜测表单宽度。
-        if self.form.is_none()
-            && edge >= right
-            && let Some(r) = at(edge, width)
+        let rw = width.min(area.right - right);
+        let lw = width.min(left - area.left);
+        if rw < min_width
+            && lw < min_width
+            && area != work
+            && let Some(side) = self.desktop_side(work, width, height, gap)
         {
-            return Some(r);
+            return Some(side);
         }
-        if area.right - right >= min_width {
-            let w = width.min(area.right - right);
-            if let Some(r) = at(right, w) {
-                return Some(r);
-            }
-            if edge > right
-                && let Some(r) = at(edge, width)
-            {
-                return Some(r);
-            }
+        let side = [(right, rw), (left - lw, lw)]
+            .into_iter()
+            .filter(|&(_, w)| w >= min_width)
+            .filter_map(|(x, w)| at(x, w))
+            .min_by_key(|r| r.top.abs_diff(self.field.top));
+        if side
+            .is_some_and(|r| r.top <= self.field.bottom + gap && r.bottom >= self.field.top - gap)
+        {
+            return side;
         }
-        if left - area.left >= min_width {
-            let w = width.min(left - area.left);
-            if let Some(r) = at(left - w, w) {
-                return Some(r);
-            }
-        }
-        let x = anchor.left.clamp(area.left, edge);
-        at(x, width)
-            .or_else(|| at(edge, width))
-            .or_else(|| at(area.left, width))
+        let x = self.field.left.clamp(area.left, area.right - width);
+        at(x, width).or(side).or_else(|| {
+            at(
+                (self.field.right - width).clamp(area.left, area.right - width),
+                width,
+            )
+        })
     }
 }
 
@@ -208,34 +234,113 @@ mod tests {
     }
 
     #[test]
-    fn container_has_priority_and_keeps_one_column_for_either_field() {
-        let work = rect(0, 0, 1600, 900);
-        let form = rect(240, 100, 480, 420);
-        let group = rect(270, 140, 400, 200);
-        let user = rect(280, 155, 374, 40);
-        let password = rect(280, 245, 208, 40);
-        let button = rect(270, 370, 400, 48);
-        for field in [user, password] {
-            let layout = Layout::new(
-                field,
-                Some(work),
-                &[(group, false), (form, true)],
-                vec![user, password, button],
-            );
-            let placed = layout.position(work, 320, 92, 16, 224).unwrap();
-            assert_eq!(placed, rect(736, field.top, 320, 92));
-            let layout = Layout::new(
-                field,
-                Some(work),
-                &[(group, false)],
-                vec![user, password, button],
-            );
-            assert_eq!(layout.form, Some(group));
+    fn narrow_sign_in_window_uses_desktop_space_for_both_sizes() {
+        let work = rect(0, 0, 1918, 1010);
+        let page = rect(582, 210, 568, 742);
+        let field = rect(608, 492, 518, 60);
+        let controls = vec![
+            rect(608, 320, 180, 42),
+            rect(608, 570, 100, 20),
+            rect(608, 635, 250, 30),
+            rect(608, 708, 130, 44),
+            rect(1040, 708, 86, 44),
+            rect(608, 891, 140, 30),
+        ];
+        let layout = Layout::new(field, Some(page), controls);
+        let compact = layout.position(work, 344, 96, 9, 240).unwrap();
+        assert_eq!(compact, rect(1135, 492, 344, 96));
+        for previous in [compact, rect(608, 765, 344, 96)] {
+            let expanded = layout.grow(work, previous, 344, 530, 9).unwrap();
+            assert_eq!(expanded, rect(1135, 480, 344, 530));
         }
     }
 
     #[test]
-    fn flattened_form_with_split_password_row_uses_shared_right_edge() {
+    fn split_login_page_stays_next_to_field_at_both_window_sizes() {
+        let field = rect(580, 330, 340, 48);
+        for (width, x) in [(1100, 252), (1800, 928)] {
+            let area = rect(0, 0, width, 900);
+            let layout = Layout::new(field, Some(area), vec![field]);
+            let compact = layout.position(area, 320, 100, 8, 224).unwrap();
+            assert_eq!(compact, rect(x, 330, 320, 100));
+            assert_eq!(
+                layout.grow(area, compact, 320, 450, 8),
+                Some(rect(x, 330, 320, 450))
+            );
+        }
+    }
+
+    #[test]
+    fn expansion_keeps_size_across_browser_sizes_and_obstacles() {
+        let work = rect(0, 0, 1600, 1000);
+        let field = rect(500, 420, 320, 40);
+        let button = rect(200, 560, 180, 40);
+        for page in [rect(0, 200, 960, 400), work] {
+            let layout = Layout::new(field, Some(page), vec![button]);
+            let compact = layout.position(work, 320, 88, 8, 224).unwrap();
+            let expanded = layout.grow(work, compact, 320, 500, 8).unwrap();
+            assert_eq!(expanded.right - expanded.left, 320);
+            assert_eq!(expanded.bottom - expanded.top, 500);
+            assert!(!intersects(expanded, button));
+            assert!(!intersects(expanded, field));
+        }
+    }
+
+    #[test]
+    fn expansion_and_frame_correction_stay_on_clicked_side_even_if_opposite_is_clear() {
+        let work = rect(0, 0, 1200, 800);
+        let field = rect(440, 320, 320, 40);
+        for (x, expected) in [(168, 112), (768, 768)] {
+            let compact = rect(x, 320, 264, 88);
+            let layout = Layout::new(field, Some(work), vec![rect(x, 430, 264, 30)]);
+            let expanded = layout.grow(work, compact, 320, 500, 8).unwrap();
+            assert_eq!(expanded, rect(expected, 300, 320, 500));
+            let corrected = layout.grow(work, expanded, 320, 502, 8).unwrap();
+            assert_eq!(corrected, rect(expected, 298, 320, 502));
+        }
+    }
+
+    #[test]
+    fn expansion_narrows_at_screen_edge_without_switching_sides() {
+        let work = rect(0, 0, 1200, 800);
+        for (field_x, x) in [(248, 0), (632, 960)] {
+            let field = rect(field_x, 320, 320, 40);
+            let layout = Layout::new(field, Some(work), vec![]);
+            assert_eq!(
+                layout.grow(work, rect(x, 320, 240, 88), 320, 500, 8),
+                Some(rect(x, 300, 240, 500))
+            );
+        }
+    }
+
+    #[test]
+    fn links_on_both_sides_do_not_cut_off_account_rows() {
+        let work = rect(0, 0, 1200, 800);
+        let field = rect(400, 320, 320, 40);
+        let layout = Layout::new(field, Some(work), vec![rect(0, 430, 1200, 30)]);
+        let compact = rect(728, 320, 264, 88);
+        assert_eq!(
+            layout.grow(work, compact, 320, 500, 8),
+            Some(rect(728, 300, 320, 500))
+        );
+    }
+
+    #[test]
+    fn expansion_shows_the_same_rows_near_the_bottom_of_the_page() {
+        let area = rect(0, 80, 1200, 600);
+        for y in [120, 420, 580] {
+            let field = rect(100, y, 400, 40);
+            let layout = Layout::new(field, Some(area), vec![field]);
+            let compact = layout.position(area, 320, 88, 8, 224).unwrap();
+            assert_eq!(
+                layout.grow(area, compact, 320, 386, 8),
+                Some(rect(508, y.min(294), 320, 386))
+            );
+        }
+    }
+
+    #[test]
+    fn split_password_row_respects_inline_button() {
         for scale in [1, 2] {
             let r = |x, y, w, h| rect(x * scale, y * scale, w * scale, h * scale);
             let controls = vec![
@@ -245,7 +350,7 @@ mod tests {
                 r(53, 215, 280, 32),
             ];
             for &field in &controls[..2] {
-                let layout = Layout::new(field, None, &[], controls.clone());
+                let layout = Layout::new(field, None, controls.clone());
                 let popup = layout
                     .position(
                         r(0, 0, 1000, 800),
@@ -255,7 +360,7 @@ mod tests {
                         224 * scale,
                     )
                     .unwrap();
-                assert_eq!(popup.left, 349 * scale);
+                assert_eq!(popup.left, 337 * scale);
                 assert_eq!(popup.top, field.top);
             }
         }
@@ -266,7 +371,7 @@ mod tests {
         let field = rect(180, 250, 300, 40);
         let toggle = rect(480, 250, 35, 40);
         let obstruction = rect(560, 240, 170, 40);
-        let layout = Layout::new(field, None, &[], vec![toggle, obstruction]);
+        let layout = Layout::new(field, None, vec![toggle, obstruction]);
         let popup = layout
             .position(rect(0, 0, 1200, 700), 320, 92, 16, 224)
             .unwrap();
@@ -276,34 +381,32 @@ mod tests {
     }
 
     #[test]
-    fn outer_controls_block_placement_without_changing_inner_form_bounds() {
+    fn outer_controls_block_side_without_pushing_popup_to_screen_edge() {
         let work = rect(0, 0, 1440, 900);
         let field = rect(160, 210, 320, 48);
-        let form = rect(120, 140, 400, 300);
-        let mut layout = Layout::new(field, Some(work), &[(form, true)], vec![field]);
+        let mut layout = Layout::new(field, Some(work), vec![field]);
         let outer = rect(560, 0, 90, 900);
         layout.avoid([outer]);
         let popup = layout.position(work, 320, 92, 16, 224).unwrap();
-        assert_eq!(layout.form, Some(form));
-        assert_eq!(popup.left, 1120);
+        assert_eq!(popup.left, field.left);
         assert!(!intersects(popup, outer));
     }
 
     #[test]
-    fn no_form_uses_browser_edge_and_respects_negative_coordinates_and_taskbar() {
+    fn no_form_uses_field_edge_and_respects_negative_coordinates_and_taskbar() {
         let content = rect(-1540, 80, 1260, 850);
         let field = rect(-1180, 775, 360, 40);
-        let layout = Layout::new(field, Some(content), &[], vec![field]);
+        let layout = Layout::new(field, Some(content), vec![field]);
         assert_eq!(
             layout.position(rect(-1600, 0, 1600, 860), 320, 100, 16, 224),
-            Some(rect(-600, 760, 320, 100))
+            Some(rect(-804, 760, 320, 100))
         );
     }
 
     #[test]
     fn shrinks_on_right_before_trying_left_or_vertical_gaps() {
         let field = rect(500, 220, 320, 40);
-        let layout = Layout::new(field, None, &[], vec![]);
+        let layout = Layout::new(field, None, vec![]);
         assert_eq!(
             layout.position(rect(0, 0, 1080, 900), 320, 92, 16, 224),
             Some(rect(836, 220, 244, 92))
@@ -314,7 +417,7 @@ mod tests {
         );
         let field = rect(30, 260, 320, 40);
         let button = rect(30, 325, 320, 40);
-        let layout = Layout::new(field, None, &[], vec![field, button]);
+        let layout = Layout::new(field, None, vec![field, button]);
         assert_eq!(
             layout.position(rect(0, 0, 400, 600), 320, 92, 16, 224),
             Some(rect(30, 152, 320, 92))

@@ -236,18 +236,37 @@ impl VaultStore {
         }
 
         for scope in scopes {
-            self.conn.execute(
-                "
-                INSERT INTO fill_usage (scope_key, cipher_id, use_count, last_used_at)
-                VALUES (?1, ?2, 1, ?3)
-                ON CONFLICT(scope_key, cipher_id) DO UPDATE SET
-                    use_count = fill_usage.use_count + 1,
-                    last_used_at = excluded.last_used_at
-                ",
-                params![scope, cipher_id, now],
-            )?;
+            self.record_scope_usage(&scope, cipher_id, &now)?;
         }
         Ok(())
+    }
+
+    fn record_scope_usage(&self, scope: &str, cipher_id: &str, now: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "
+            INSERT INTO fill_usage (scope_key, cipher_id, use_count, last_used_at)
+            VALUES (?1, ?2, 1, ?3)
+            ON CONFLICT(scope_key, cipher_id) DO UPDATE SET
+                use_count = fill_usage.use_count + 1,
+                last_used_at = excluded.last_used_at
+            ",
+            params![scope, cipher_id, now],
+        )?;
+        Ok(())
+    }
+
+    // 浮窗按外层网页和实际输入来源隔离，不混用快捷填充的标题或全局统计。
+    pub fn record_popup_usage(&self, site: &str, cipher_id: &str) -> CoreResult<()> {
+        self.record_scope_usage(&format!("popup:{site}"), cipher_id, &chrono::Utc::now().to_rfc3339())
+    }
+
+    pub fn popup_usage(&self, site: &str) -> CoreResult<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cipher_id, use_count FROM fill_usage WHERE scope_key = ?1
+             ORDER BY last_used_at DESC, cipher_id",
+        )?;
+        let rows = stmt.query_map(params![format!("popup:{site}")], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// 忘掉某个上下文（当前网页域名或桌面程序）下对指定条目的自动学习记录
@@ -336,5 +355,24 @@ impl VaultStore {
         }
 
         Ok(scores)
+    }
+}
+
+#[cfg(test)]
+mod popup_usage_tests {
+    use super::*;
+
+    #[test]
+    fn popup_counts_are_local_to_the_origin_pair() {
+        let store = VaultStore::open_in_memory().unwrap();
+        let site = "https://a.test|https://login.test";
+        store.record_popup_usage(site, "one").unwrap();
+        store.record_popup_usage(site, "one").unwrap();
+        store.record_scope_usage(&format!("popup:{site}"), "two", "9999-01-01T00:00:00Z").unwrap();
+        assert_eq!(store.popup_usage(site).unwrap(), vec![("two".into(), 1), ("one".into(), 2)]);
+        assert!(store.popup_usage("https://b.test|https://login.test").unwrap().is_empty());
+        assert!(store.popup_usage("https://a.test|https://login.test:8443").unwrap().is_empty());
+        store.clear_account().unwrap();
+        assert!(store.popup_usage(site).unwrap().is_empty());
     }
 }

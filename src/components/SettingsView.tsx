@@ -72,7 +72,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [hotkey, setHotkey] = useState<HotkeyStatusDto | null>(null);
   const [autoTypeSettings, setAutoTypeSettings] = useState<AutoTypeSettingsDto>({
     browserPopup: {
-      enabled: true, username: true, password: true, showLocked: false, autoTotp: true,
+      enabled: true, username: true, password: true, showLocked: false, followPassword: true, autoTotp: true,
       delayMs: 150, maxRows: 5, excludedHosts: [],
     },
     hideOnBlur: true,
@@ -1108,6 +1108,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 <div className="space-y-3 rounded-lg border border-border bg-surface-muted/40 p-3">
                   <div className="flex flex-wrap gap-x-5 gap-y-2">
                     {([["username", "账号框建议"], ["password", "密码框建议及密码填入"],
+                      ["followPassword", "分步登录时自动填入所选账号的密码（同一来源，90 秒内）"],
                       ["autoTotp", "登录后自动填入同站验证器动态码（90 秒内）"],
                       ["showLocked", "锁定时显示解锁入口"]] as const).map(([key, label]) => (
                       <label key={key} className="flex cursor-pointer items-center gap-2">

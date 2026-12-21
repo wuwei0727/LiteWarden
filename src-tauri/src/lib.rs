@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+static TRIM_REVISION: AtomicU64 = AtomicU64::new(0);
 static LAST_QA_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 
 fn now_epoch_ms() -> u64 {
@@ -19,6 +20,7 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn mark_qa_opened_now() {
+    TRIM_REVISION.fetch_add(1, Ordering::Relaxed);
     LAST_QA_OPEN_MS.store(now_epoch_ms(), Ordering::SeqCst);
 }
 
@@ -40,8 +42,11 @@ fn schedule_memory_trim(app: &tauri::AppHandle) {
     #[cfg(windows)]
     {
         let handle = app.clone();
+        let revision = TRIM_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            // 快速反复切换时保留 WebView 工作集，只在持续空闲后回收一次。
+            tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+            if TRIM_REVISION.load(Ordering::Relaxed) != revision { return; }
             let main_visible = handle
                 .get_webview_window("main")
                 .and_then(|w| w.is_visible().ok())
@@ -65,45 +70,38 @@ fn schedule_memory_trim(app: &tauri::AppHandle) {
 }
 
 fn present_quick_access_window(
-    app: &tauri::AppHandle,
     qa: &tauri::WebviewWindow,
     state: &AppState,
-) {
+) -> (u128, u128, u128) {
+    let start = std::time::Instant::now();
+    #[cfg(windows)]
+    quick_hotkey::phase("显示快捷窗");
+    #[cfg(windows)]
+    if let Ok(hwnd) = qa.hwnd() {
+        platform::windows::browser_popup::quick::opening(hwnd.0 as isize);
+    }
     mark_qa_opened_now();
     if !state.mark_qa_positioned() {
         let _ = qa.center();
     }
-    let _ = qa.unminimize();
+    if qa.is_minimized().unwrap_or(false) {
+        let _ = qa.unminimize();
+    }
     let _ = qa.set_always_on_top(true);
     let _ = qa.show();
+    let shown = start.elapsed().as_millis();
+    #[cfg(windows)]
+    quick_hotkey::phase("聚焦快捷窗");
     #[cfg(windows)]
     if let Ok(hwnd) = qa.hwnd() {
-        let hwnd_raw = hwnd.0 as isize;
-        platform::windows::window_probe::promote_window_topmost(hwnd_raw);
-        platform::windows::window_probe::restore_foreground_window(hwnd_raw);
-        platform::windows::window_probe::promote_window_topmost(hwnd_raw);
+        platform::windows::window_probe::request_foreground(hwnd.0 as isize);
     }
     let _ = qa.set_focus();
-    let _ = qa.emit("quick-access-opened", ());
-
-    // 呼出后短延迟再次巩固置顶 Z 序，防止几乎同时触发的其他置顶浮窗反盖
+    let focused = start.elapsed().as_millis();
     #[cfg(windows)]
-    {
-        let app_for_top = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(140)).await;
-            let handle_for_main = app_for_top.clone();
-            let _ = app_for_top.run_on_main_thread(move || {
-                if let Some(win) = handle_for_main.get_webview_window("quick-access") {
-                    if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
-                        if let Ok(hwnd) = win.hwnd() {
-                            platform::windows::window_probe::promote_window_topmost(hwnd.0 as isize);
-                        }
-                    }
-                }
-            });
-        });
-    }
+    quick_hotkey::phase("通知快捷窗");
+    let _ = qa.emit("quick-access-opened", ());
+    (shown, focused - shown, start.elapsed().as_millis() - focused)
 }
 
 use litewarden_core::crypto::{decrypt_user_key, derive_master_key};
@@ -2592,17 +2590,30 @@ async fn registration_draft(
 
 #[tauri::command]
 async fn get_quick_access_context(
-    state: State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<QuickAccessContextDto, String> {
+    tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        let result = build_quick_context(&app.state::<AppState>());
+        let elapsed = start.elapsed().as_millis();
+        if elapsed >= 200 {
+            diag_log::warn("quick-access", &format!("加载推荐耗时={elapsed}ms"));
+        }
+        result
+    }).await.map_err(|_| "快捷窗口加载失败".to_string())?
+}
+
+fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String> {
     let (target_generation, target_pending, target, _) = state.capture_snapshot();
     let hotkey = get_hotkey_status();
     let hide_on_blur = state.get_hide_on_blur();
     let clear_before_type = state.get_clear_before_type();
-    let pin_status = state.get_pin_status();
-    let wh_status = state.get_winhello_status();
 
-    let guard = state.session.lock().await;
+    let guard = state.session.blocking_lock();
     if let Some(session) = guard.as_ref() {
+        let session_id = session.session_id;
+        let ciphers = session.snapshot.ciphers.clone();
+        drop(guard);
         let (remembered, usage_scores) = if let Some(t) = target.as_ref() {
             let web_scope_key = if t.is_browser {
                 t.browser_url
@@ -2628,11 +2639,14 @@ async fn get_quick_access_context(
         };
 
         let ranked = rank_ciphers_for_window(
-            &session.snapshot.ciphers,
+            &ciphers,
             target.as_ref(),
             &remembered,
             &usage_scores,
         );
+        let guard = state.session.blocking_lock();
+        let session = guard.as_ref().filter(|s| s.session_id == session_id)
+            .ok_or_else(|| "密码库会话已变化".to_string())?;
         return Ok(QuickAccessContextDto {
             target_generation, target_pending,
             registrations: session.registrations.iter().rev().map(|r| (r.id.clone(), r.site.clone())).collect(),
@@ -2641,18 +2655,20 @@ async fn get_quick_access_context(
             server_url: Some(session.meta.server_url.clone()),
             target,
             ranked,
-            ciphers: session.snapshot.ciphers.clone(),
+            ciphers,
             hotkey_registered: hotkey.registered,
             hotkey_label: hotkey.shortcut,
             hide_on_blur,
             clear_before_type,
-            pin_enabled: pin_status.enabled,
-            pin_remaining_attempts: pin_status.remaining_attempts,
-            winhello_available: wh_status.available,
-            winhello_enabled: wh_status.enabled,
+            pin_enabled: false,
+            pin_remaining_attempts: 0,
+            winhello_available: false,
+            winhello_enabled: false,
         });
     }
     drop(guard);
+    let pin_status = state.get_pin_status();
+    let wh_status = state.get_winhello_status();
 
     let store = state.open_store()?;
     if let Some((meta, _)) = store.load_account().map_err(|e| e.to_string())? {
@@ -2697,17 +2713,14 @@ async fn get_quick_access_context(
 }
 
 #[tauri::command]
-fn open_quick_access_preview(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn open_quick_access_preview(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
-        if state.get_captured_target().is_none() {
-            let target = platform::windows::window_probe::capture_foreground_window();
-            state.set_captured_target(target);
-        }
+        quick_hotkey::trigger(&app);
     }
-
+    #[cfg(not(windows))]
     if let Some(qa) = app.get_webview_window("quick-access") {
-        present_quick_access_window(&app, &qa, &state);
+        present_quick_access_window(&qa, &app.state::<AppState>());
     }
     Ok(())
 }
@@ -2725,7 +2738,7 @@ fn hide_quick_access(
     #[cfg(windows)]
     if restore_focus.unwrap_or(true) {
         if let Some(target) = state.get_captured_target() {
-            platform::windows::window_probe::restore_foreground_window(target.hwnd);
+            platform::windows::window_probe::request_foreground(target.hwnd);
         }
     }
     Ok(())
@@ -2830,7 +2843,7 @@ async fn execute_quick_fill(
     let target = target
         .ok_or_else(|| "未检测到目标外部窗口，请在需要填充的软件内按 Ctrl+Alt+Space 呼出".to_string())?;
 
-    let (cipher, matched_seq) = {
+    let (cipher, matched_seq, _session_id) = {
         let guard = state.session.lock().await;
         let session = guard.as_ref().ok_or_else(|| "密码库已锁定".to_string())?;
         let found = session
@@ -2854,7 +2867,7 @@ async fn execute_quick_fill(
             &empty_usage,
         );
         let seq = ranked.first().and_then(|r| r.matched_sequence.clone());
-        (found, seq)
+        (found, seq, session.session_id)
     };
 
     let live_totp = cipher
@@ -2906,6 +2919,8 @@ async fn execute_quick_fill(
     if state.capture_snapshot().0 != generation {
         return Err("目标窗口已变化，请重新选择".into());
     }
+    #[cfg(windows)]
+    let filling = platform::windows::browser_popup::quick::begin()?;
     // 先隐藏浮窗，再恢复焦点执行键入
     if let Some(qa) = app.get_webview_window("quick-access") {
         let _ = qa.hide();
@@ -2920,8 +2935,18 @@ async fn execute_quick_fill(
             tab_delay_ms: state.get_tab_delay_ms(),
             focus_hwnd,
         };
+        let handle = app.clone();
         tokio::task::spawn_blocking(move || {
-            platform::windows::autotype::execute_autotype(&target_clone, &steps, timing)
+            let _filling = filling;
+            platform::windows::autotype::execute_autotype(
+                &target_clone, &steps, timing, &template, should_clear, &|| {
+                    let state = handle.state::<AppState>();
+                    state.capture_snapshot().0 == generation
+                        && state.session.try_lock().is_ok_and(|s| {
+                            s.as_ref().is_some_and(|session| session.session_id == _session_id)
+                        })
+                },
+            )
         })
         .await
         .map_err(|e| {
@@ -2929,6 +2954,14 @@ async fn execute_quick_fill(
             format!("自动填充执行线程异常: {e}")
         })?
         .map_err(|e| {
+            if target.is_browser && state.capture_snapshot().0 == generation
+                && platform::windows::window_probe::verify_foreground_matches(&target)
+                && let Some(qa) = app.get_webview_window("quick-access")
+            {
+                mark_qa_opened_now();
+                let _ = qa.show();
+                let _ = qa.set_focus();
+            }
             diag_log::warn("autotype", &format!("exe={} mode={} err={e}", target.exe_name, mode));
             e
         })?
@@ -3134,14 +3167,11 @@ pub fn run() {
                         "tray-show" => show_main_window(app_handle),
                         "tray-quick-access" => {
                             #[cfg(windows)]
-                            {
-                                let target =
-                                    platform::windows::window_probe::capture_foreground_window();
-                                app_handle.state::<AppState>().set_captured_target(target);
-                            }
+                            quick_hotkey::trigger(app_handle);
+                            #[cfg(not(windows))]
                             if let Some(qa) = app_handle.get_webview_window("quick-access") {
                                 let state = app_handle.state::<AppState>();
-                                present_quick_access_window(app_handle, &qa, &state);
+                                present_quick_access_window(&qa, &state);
                             }
                         }
                         "tray-sync" => {
@@ -3279,6 +3309,7 @@ pub fn run() {
                     .unwrap_or_else(|| "Ctrl + Alt + Space".into());
 
                 let app_handle = app.handle().clone();
+                quick_hotkey::monitor(app_handle.clone());
                 platform::windows::hotkey::start_global_hotkey_listener(saved_hotkey, move || {
                     quick_hotkey::trigger(&app_handle);
                 });
@@ -3317,6 +3348,7 @@ pub fn run() {
                 let app_for_follow = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_millis(350));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         interval.tick().await;
                         let Some(qa) = app_for_follow.get_webview_window("quick-access") else {
@@ -3332,7 +3364,7 @@ pub fn run() {
                         let (generation, pending, previous, _) = state.capture_snapshot();
                         if pending { continue; }
                         if let Some(new_target) =
-                            platform::windows::window_probe::capture_foreground_window()
+                            quick_hotkey::follow_target().await
                         {
                             let changed = match previous {
                                 Some(prev) => {

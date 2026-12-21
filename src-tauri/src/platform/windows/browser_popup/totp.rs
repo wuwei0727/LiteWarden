@@ -13,6 +13,10 @@ fn should_wait(remaining: u64, period: u64) -> bool {
 
 pub(super) struct Follow {
     pub id: String,
+    next: Field,
+    username: String,
+    related: bool,
+    bar: IUIAutomationElement,
     session: Uuid,
     window: isize,
     origin: String,
@@ -25,8 +29,30 @@ fn same_site(origin: &str, page: &tauri::Url, input: &tauri::Url) -> bool {
         && page.origin().ascii_serialization() == origin
 }
 
+fn next_step(
+    first: Field,
+    both: bool,
+    has_totp: bool,
+    settings: &BrowserPopupSettings,
+    split_login: bool,
+) -> Option<Field> {
+    if both || first == Field::Password {
+        return has_totp.then_some(Field::Totp);
+    }
+    (first == Field::Username && split_login && settings.follow_password && settings.password)
+        .then_some(Field::Password)
+}
+
+// 仅在用户已选定条目且账号写入成功后调用。相关条目只授权密码这一步。
+fn allow_follow(kind: Match, next: Field, related_uri: bool) -> bool {
+    kind == Match::Direct
+        || (next == Field::Password
+            && related_uri
+            && matches!(kind, Match::Manual | Match::Smart(_)))
+}
+
 impl Follow {
-    pub fn after_password(
+    pub fn after_fill(
         p: &Popup,
         index: usize,
         mode: Option<FillMode>,
@@ -34,26 +60,134 @@ impl Follow {
     ) -> Option<Self> {
         let row = p.data.rows.get(index)?;
         let (first, both) = fill_plan(p.data.mode, mode, row)?;
-        if row.kind != Match::Direct
-            || (!both && first != Field::Password)
+        if p.target.page.scheme() != "https"
             || p.target.page.origin() != p.target.input_page.origin()
         {
             return None;
         }
         let guard = state.session.try_lock().ok()?;
         let session = guard.as_ref()?;
-        let cipher = session
-            .snapshot
-            .ciphers
-            .iter()
-            .find(|c| c.id == row.cipher_id && c.has_totp)?;
+        let cipher = session.snapshot.ciphers.iter().find(|c| {
+            c.id == row.cipher_id
+                && !c.deleted
+                && c.username.as_deref().unwrap_or_default() == row.username
+        })?;
+        let next = next_step(
+            first,
+            both,
+            cipher.has_totp,
+            &p.settings,
+            p.data.mode == "username"
+                && p.data.accounts.is_none()
+                && row.has_password
+                && p.target.single_page(),
+        )?;
+        let related = row.kind != Match::Direct;
+        if !allow_follow(
+            row.kind,
+            next,
+            related && search::related_login_uri(cipher, &p.target.input_page),
+        ) {
+            return None;
+        }
+        crate::diag_log::debug(
+            "browser-popup",
+            &format!(
+                "#{} 已关联登录下一步={next:?} 本次相关账号={related}",
+                p.data.id
+            ),
+        );
         Some(Self {
             id: cipher.id.clone(),
+            username: row.username.clone(),
+            related,
+            next,
+            bar: p.target.address_bar_handle(),
             session: session.session_id,
             window: p.target.hwnd.0 as isize,
             origin: p.target.input_page.origin().ascii_serialization(),
             at: Instant::now(),
         })
+    }
+
+    pub fn still_active(&self) -> bool {
+        if self.at.elapsed() >= WINDOW || unsafe { GetForegroundWindow() }.0 as isize != self.window
+        {
+            return false;
+        }
+        let Ok(origin) = tauri::Url::parse(&self.origin) else {
+            return false;
+        };
+        target::value_pattern(&self.bar)
+            .and_then(|p| unsafe { p.CurrentValue().ok() })
+            .is_some_and(|v| target::address_matches(&origin, &v.to_string()))
+    }
+
+    pub fn password_pending(&self) -> bool {
+        self.next == Field::Password
+    }
+
+    pub fn fill_password(
+        &mut self,
+        popup: &Popup,
+        state: &AppState,
+        uia: &IUIAutomation,
+    ) -> Result<bool, &'static str> {
+        if !self.password_pending()
+            || popup.data.mode != "password"
+            || !popup.settings.follow_password
+        {
+            return Err("当前不是分步登录密码页");
+        }
+        {
+            let guard = state.session.try_lock().map_err(|_| "密码库忙")?;
+            let session = guard.as_ref().ok_or("密码库已锁定")?;
+            if !self.applies(&popup.target, session) {
+                return Err("来源、窗口或会话已变化");
+            }
+        }
+        if self.username.trim().is_empty() {
+            return Err("原账号不可用");
+        }
+        popup.target.verify_password_step(uia, &self.username)?;
+        popup.validate(state, uia)?;
+        let input = popup.target.checked_input(uia, Field::Password)?;
+        let guard = state.session.try_lock().map_err(|_| "密码库忙")?;
+        let session = guard.as_ref().ok_or("密码库已锁定")?;
+        let cipher = session
+            .snapshot
+            .ciphers
+            .iter()
+            .find(|c| {
+                c.id == self.id
+                    && c.cipher_type == 1
+                    && !c.deleted
+                    && c.username.as_deref() == Some(self.username.as_str())
+            })
+            .ok_or("所选条目或账号已变化")?;
+        let matched = browser_popup_match(cipher, &popup.target.input_page);
+        if matched != Some(PopupPortMatch::Same)
+            && !(self.related
+                && matched.is_none()
+                && search::related_login_uri(cipher, &popup.target.input_page))
+        {
+            return Err("所选条目与当前登录页不再匹配");
+        }
+        let password = cipher
+            .password
+            .as_deref()
+            .filter(|v| !v.is_empty() && !v.contains('\0'))
+            .ok_or("条目没有可用密码")?;
+        if !self.applies(&popup.target, session) || state.browser_popup() != popup.settings {
+            return Err("会话已过期或设置已变更");
+        }
+        popup.target.validate(uia)?;
+        input.write_empty_password(password)?;
+        let has_totp = !self.related && cipher.has_totp;
+        drop(guard);
+        state.touch_activity();
+        self.next = Field::Totp;
+        Ok(has_totp)
     }
 
     pub fn applies(&self, target: &Target, session: &UnlockedSession) -> bool {
@@ -81,7 +215,9 @@ impl Popup {
         let guard = state.session.try_lock().map_err(|_| "密码库忙")?;
         let session = guard.as_ref().ok_or("密码库已锁定")?;
         self.otp.session = Some(session.session_id);
-        let preferred = follow.take().filter(|f| f.applies(&self.target, session));
+        let preferred = follow
+            .take()
+            .filter(|f| f.next == Field::Totp && f.applies(&self.target, session));
         if let Some(f) = preferred {
             if let Some(pos) = self.data.rows.iter().position(|r| r.cipher_id == f.id) {
                 self.data.rows.swap(0, pos);
@@ -181,6 +317,59 @@ mod tests {
         for period in 1..=30 {
             assert!(!should_wait(period, period));
         }
+    }
+
+    #[test]
+    fn selected_related_login_can_only_continue_to_password() {
+        assert!(allow_follow(Match::Manual, Field::Password, true));
+        assert!(!allow_follow(Match::Manual, Field::Password, false));
+        assert!(!allow_follow(Match::Manual, Field::Totp, true));
+        assert!(!allow_follow(Match::OtherPort, Field::Password, true));
+        assert!(!allow_follow(Match::OuterPage, Field::Password, true));
+        assert!(allow_follow(Match::Direct, Field::Totp, false));
+    }
+
+    #[test]
+    fn split_login_only_follows_the_selected_step() {
+        let mut settings = BrowserPopupSettings::default();
+        assert_eq!(
+            next_step(Field::Username, false, false, &settings, true),
+            Some(Field::Password)
+        );
+        assert_eq!(
+            next_step(Field::Username, false, true, &settings, false),
+            None
+        );
+        assert_eq!(
+            next_step(Field::Username, true, true, &settings, false),
+            Some(Field::Totp)
+        );
+        assert_eq!(
+            next_step(Field::Password, false, false, &settings, false),
+            None
+        );
+        settings.follow_password = false;
+        assert_eq!(
+            next_step(Field::Username, false, true, &settings, true),
+            None
+        );
+        assert_eq!(
+            next_step(Field::Password, false, true, &settings, false),
+            Some(Field::Totp)
+        );
+        settings.follow_password = true;
+        settings.password = false;
+        assert_eq!(
+            next_step(Field::Username, false, true, &settings, true),
+            None
+        );
+    }
+
+    #[test]
+    fn old_settings_keep_totp_preference_with_new_password_switch() {
+        let settings: BrowserPopupSettings = serde_json::from_str(r#"{"autoTotp":false}"#).unwrap();
+        assert!(settings.follow_password);
+        assert!(!settings.auto_totp);
     }
 
     #[test]
