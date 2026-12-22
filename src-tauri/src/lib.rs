@@ -2791,6 +2791,8 @@ async fn forget_window_recommendation(
     store
         .forget_fill_usage(&target.exe_name, &web_scope_key, target.is_browser, &cipher_id)
         .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    platform::windows::browser_popup::desktop::forget(&store, &target, &cipher_id);
     if !target.is_browser && !target.exe_name.trim().is_empty() {
         store
             .unbind_window_cipher(&target.exe_name, &cipher_id)
@@ -2843,7 +2845,7 @@ async fn execute_quick_fill(
     let target = target
         .ok_or_else(|| "未检测到目标外部窗口，请在需要填充的软件内按 Ctrl+Alt+Space 呼出".to_string())?;
 
-    let (cipher, matched_seq, _session_id) = {
+    let (cipher, matched_seq, _session_id, _bound) = {
         let guard = state.session.lock().await;
         let session = guard.as_ref().ok_or_else(|| "密码库已锁定".to_string())?;
         let found = session
@@ -2867,7 +2869,11 @@ async fn execute_quick_fill(
             &empty_usage,
         );
         let seq = ranked.first().and_then(|r| r.matched_sequence.clone());
-        (found, seq, session.session_id)
+        let bound = ranked.first().is_some_and(|r| {
+            use litewarden_core::matcher::MatchReason::*;
+            matches!(r.reason, Some(Remembered | ExactExe | ExactTitle | RegexRule))
+        });
+        (found, seq, session.session_id, bound)
     };
 
     let live_totp = cipher
@@ -2893,6 +2899,8 @@ async fn execute_quick_fill(
         _ => matched_seq.unwrap_or(default_seq),
     };
 
+    #[cfg(windows)]
+    let complete_login = template.contains("{USERNAME}") && template.contains("{PASSWORD}");
     let field_map: HashMap<String, String> = cipher
         .fields
         .iter()
@@ -2929,6 +2937,9 @@ async fn execute_quick_fill(
 
     #[cfg(windows)]
     let mut result = {
+        let popup = state.browser_popup();
+        let visual = !target.is_browser && popup.desktop_enabled && popup.desktop_visual
+            && !popup.excluded_apps.contains(&target.exe_name.to_lowercase());
         let target_clone = target.clone();
         let timing = platform::windows::autotype::AutoTypeTiming {
             char_delay_ms: state.get_char_delay_ms(),
@@ -2939,7 +2950,7 @@ async fn execute_quick_fill(
         tokio::task::spawn_blocking(move || {
             let _filling = filling;
             platform::windows::autotype::execute_autotype(
-                &target_clone, &steps, timing, &template, should_clear, &|| {
+                &target_clone, &steps, timing, &template, should_clear, (&cipher_id, _session_id, _bound, visual), &|| {
                     let state = handle.state::<AppState>();
                     state.capture_snapshot().0 == generation
                         && state.session.try_lock().is_ok_and(|s| {
@@ -2954,7 +2965,7 @@ async fn execute_quick_fill(
             format!("自动填充执行线程异常: {e}")
         })?
         .map_err(|e| {
-            if target.is_browser && state.capture_snapshot().0 == generation
+            if state.capture_snapshot().0 == generation
                 && platform::windows::window_probe::verify_foreground_matches(&target)
                 && let Some(qa) = app.get_webview_window("quick-access")
             {
@@ -2987,6 +2998,12 @@ async fn execute_quick_fill(
             target.title.clone()
         };
         if let Ok(store) = state.open_store() {
+            #[cfg(windows)]
+            if !target.is_browser && complete_login
+                && cipher.username.as_ref().is_some_and(|v| !v.is_empty())
+                && cipher.password.as_ref().is_some_and(|v| !v.is_empty()) {
+                platform::windows::browser_popup::desktop::remember(&store, &target, &cipher.id, "quick", None);
+            }
             let _ = store.record_fill_usage(
                 &target.exe_name,
                 &web_scope_key,

@@ -31,6 +31,11 @@ windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
     "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Security_Credentials_UI",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

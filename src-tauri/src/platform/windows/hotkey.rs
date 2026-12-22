@@ -7,13 +7,13 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-    RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, MSG,
     PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP,
-    WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
 const QUICK_ACCESS_HOTKEY_ID: i32 = 1;
@@ -29,8 +29,7 @@ static HOTKEY_REGISTERED: AtomicBool = AtomicBool::new(false);
 static HOTKEY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static TARGET_VK: AtomicU32 = AtomicU32::new(0);
 static TARGET_MODS: AtomicU32 = AtomicU32::new(0);
-static SWALLOW_KEYUP_VK: AtomicU32 = AtomicU32::new(0);
-static LL_TRIGGERED_THIS_PRESS: AtomicBool = AtomicBool::new(false);
+static LAST_AUX: AtomicU32 = AtomicU32::new(0);
 static CURRENT_SHORTCUT: OnceLock<Mutex<String>> = OnceLock::new();
 static REBIND_SLOT: OnceLock<Mutex<Option<(String, mpsc::Sender<Result<bool, String>>)>>> =
     OnceLock::new();
@@ -157,25 +156,11 @@ unsafe fn is_vk_down(vk: u16) -> bool {
     (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
 
-#[inline]
-fn is_modifier_vk(vk: u32) -> bool {
-    matches!(
-        vk as u16,
-        v if v == VK_CONTROL.0
-            || v == VK_LCONTROL.0
-            || v == VK_RCONTROL.0
-            || v == VK_MENU.0
-            || v == VK_LMENU.0
-            || v == VK_RMENU.0
-            || v == VK_SHIFT.0
-            || v == VK_LSHIFT.0
-            || v == VK_RSHIFT.0
-            || v == VK_LWIN.0
-            || v == VK_RWIN.0
-    )
+// 系统注册和辅助监听都可触发，同一次按下只处理一次。丢失抬键不会锁住下次呼出。
+fn duplicate(previous: Option<u32>, now: u32) -> bool {
+    previous.is_some_and(|time| now.wrapping_sub(time).min(time.wrapping_sub(now)) < 120)
 }
 
-/// 低级键盘钩子：抢在输入法（TSF）与目标窗口之前拦截全局快捷键并吞掉按键，避免被输入法误判为中英文切换
 unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     if n_code >= 0 {
         let kb = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
@@ -209,33 +194,16 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                             active_mods |= MOD_BIT_WIN;
                         }
 
-                        if active_mods == target_mods {
-                            SWALLOW_KEYUP_VK.store(target_vk, Ordering::Relaxed);
-                            if !LL_TRIGGERED_THIS_PRESS.swap(true, Ordering::SeqCst) {
-                                let tid = HOTKEY_THREAD_ID.load(Ordering::Relaxed);
-                                if tid != 0 {
-                                    let _ = unsafe {
-                                        PostThreadMessageW(
-                                            tid,
-                                            WM_LL_HOTKEY_TRIGGER,
-                                            WPARAM(0),
-                                            LPARAM(0),
-                                        )
-                                    };
-                                }
+                        if active_mods == target_mods && !unsafe { is_vk_down(target_vk as u16) } {
+                            let tid = HOTKEY_THREAD_ID.load(Ordering::Relaxed);
+                            if tid != 0 && unsafe {
+                                PostThreadMessageW(tid, WM_LL_HOTKEY_TRIGGER,
+                                    WPARAM(kb.time as usize), LPARAM(0))
+                            }.is_ok() {
+                                LAST_AUX.store(kb.time, Ordering::Relaxed);
                             }
-                            return LRESULT(1);
+                            // 放行至 RegisterHotKey。即使辅助消息投递失败，系统仍能呼出。
                         }
-                    }
-                } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                    let swallow_vk = SWALLOW_KEYUP_VK.load(Ordering::Relaxed);
-                    if swallow_vk != 0 && kb.vkCode == swallow_vk {
-                        SWALLOW_KEYUP_VK.store(0, Ordering::Relaxed);
-                        LL_TRIGGERED_THIS_PRESS.store(false, Ordering::SeqCst);
-                        return LRESULT(1);
-                    }
-                    if is_modifier_vk(kb.vkCode) {
-                        LL_TRIGGERED_THIS_PRESS.store(false, Ordering::SeqCst);
                     }
                 }
             }
@@ -251,8 +219,7 @@ unsafe fn register_on_current_thread(shortcut: &str) -> Result<bool, String> {
     let ok = unsafe { RegisterHotKey(None, QUICK_ACCESS_HOTKEY_ID, mods, vk).is_ok() };
     TARGET_MODS.store(mods_to_bitmask(mods), Ordering::SeqCst);
     TARGET_VK.store(vk, Ordering::SeqCst);
-    SWALLOW_KEYUP_VK.store(0, Ordering::SeqCst);
-    LL_TRIGGERED_THIS_PRESS.store(false, Ordering::SeqCst);
+    LAST_AUX.store(0, Ordering::Relaxed);
     HOTKEY_REGISTERED.store(ok, Ordering::SeqCst);
     if let Ok(mut guard) = current_shortcut_lock().lock() {
         *guard = normalized;
@@ -271,25 +238,36 @@ where
         HOTKEY_THREAD_ID.store(tid, Ordering::SeqCst);
 
         let registered = register_on_current_thread(&initial_shortcut).unwrap_or(false);
-        let ll_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok();
+        let mut ll_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok();
         crate::diag_log::info("quick-access", &format!("全局快捷键注册={} 辅助监听={}", registered, ll_hook.is_some()));
-        let mut last_trigger: Option<Instant> = None;
+        let mut last_trigger = None;
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let is_hotkey_event = msg.message == WM_LL_HOTKEY_TRIGGER
                 || (msg.message == WM_HOTKEY && msg.wParam.0 as i32 == QUICK_ACCESS_HOTKEY_ID);
             if is_hotkey_event {
-                let debounced = last_trigger
-                    .map(|t| t.elapsed() < Duration::from_millis(220))
-                    .unwrap_or(false);
+                let system = msg.message == WM_HOTKEY;
+                let timestamp = if system { msg.time } else { msg.wParam.0 as u32 };
+                let debounced = duplicate(last_trigger, timestamp);
                 if !debounced {
-                    last_trigger = Some(Instant::now());
+                    last_trigger = Some(timestamp);
                     callback();
+                }
+                if system && !duplicate(Some(LAST_AUX.load(Ordering::Relaxed)), timestamp) {
+                    if let Ok(new_hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
+                        if let Some(old) = ll_hook.replace(new_hook) {
+                            let _ = UnhookWindowsHookEx(old);
+                        }
+                        crate::diag_log::debug("quick-access", "系统快捷键已兜底，已重新挂接辅助监听");
+                    } else {
+                        crate::diag_log::warn("quick-access", "辅助监听重新挂接失败");
+                    }
                 }
                 let source = if msg.message == WM_HOTKEY { "系统" } else { "辅助监听" };
                 crate::diag_log::info("quick-access", &format!("收到快捷键 来源={source} 去重={debounced}"));
             } else if msg.message == WM_REBIND_HOTKEY {
+                last_trigger = None;
                 let pending = rebind_slot_lock().lock().ok().and_then(|mut g| g.take());
                 if let Some((new_shortcut, tx)) = pending {
                     let res = register_on_current_thread(&new_shortcut);
@@ -339,4 +317,14 @@ pub fn update_global_hotkey(new_shortcut: &str) -> Result<(bool, String), String
         .map_err(|_| "热键注册响应超时".to_string())??;
 
     Ok((registered, normalized))
+}
+
+
+#[test]
+fn system_and_auxiliary_events_share_one_press() {
+    assert!(!duplicate(None, 100));
+    assert!(duplicate(Some(100), 101));
+    assert!(duplicate(Some(101), 100));
+    assert!(!duplicate(Some(100), 310));
+    assert!(duplicate(Some(u32::MAX - 5), 5));
 }

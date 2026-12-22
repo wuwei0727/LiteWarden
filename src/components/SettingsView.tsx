@@ -73,7 +73,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [autoTypeSettings, setAutoTypeSettings] = useState<AutoTypeSettingsDto>({
     browserPopup: {
       enabled: true, username: true, password: true, showLocked: false, followPassword: true, autoTotp: true,
-      delayMs: 150, maxRows: 5, excludedHosts: [],
+      delayMs: 150, maxRows: 5, excludedHosts: [], desktopEnabled: true, desktopShowLocked: true, desktopVisual: true, excludedApps: [],
     },
     hideOnBlur: true,
     clearBeforeType: true,
@@ -82,6 +82,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
     defaultSequence: "{USERNAME}{TAB}{PASSWORD}",
   });
   const [seqDraft, setSeqDraft] = useState("{USERNAME}{TAB}{PASSWORD}");
+  const [excludedApp, setExcludedApp] = useState("");
   const [excludedSite, setExcludedSite] = useState("");
   const [popupError, setPopupError] = useState("");
   const popup = autoTypeSettings.browserPopup;
@@ -1149,6 +1150,40 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               )}
               {popupError && <p role="alert" className="text-danger">{popupError}</p>}
             </section>
+        <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
+          <label className="flex items-center justify-between font-medium">
+            桌面应用登录建议
+            <input type="checkbox" checked={popup.desktopEnabled}
+              onChange={e => changePopup({ desktopEnabled: e.target.checked })} />
+          </label>
+          {popup.desktopEnabled && <label className="flex items-center justify-between">
+            锁定时在桌面登录框显示解锁入口
+            <input type="checkbox" checked={popup.desktopShowLocked}
+              onChange={e => changePopup({ desktopShowLocked: e.target.checked })} />
+          </label>}
+          {popup.desktopEnabled && <label className="flex items-center justify-between gap-3">
+            <span>本地识别自绘登录框
+              <span className="block text-fg-muted">解锁后，对已匹配或学过的应用自动识别前台窗口。手动选择标准填充也会尝试识别。图像不保存、不上传。</span>
+            </span>
+            <input type="checkbox" checked={popup.desktopVisual}
+              onChange={e => changePopup({ desktopVisual: e.target.checked })} />
+          </label>}
+          <p className="text-fg-muted">切入登录窗口时自动推荐账号。完整填充后记住上次选择，可在快捷窗忘记推荐。排除应用会停用自动建议和视觉识别。</p>
+          <div className="flex gap-2">
+            <input className="min-w-0 flex-1 rounded-lg border bg-transparent px-3 py-2" placeholder="应用进程名，如 example.exe"
+              value={excludedApp} onChange={e => setExcludedApp(e.target.value)} />
+            <Button type="button" disabled={!excludedApp.trim()} onClick={() => {
+              const name = excludedApp.trim().split(/[\\/]/).pop()?.toLowerCase();
+              if (!name) return;
+              changePopup({ excludedApps: [...new Set([...popup.excludedApps, name.endsWith(".exe") ? name : name + ".exe"])] });
+              setExcludedApp("");
+            }}>排除应用</Button>
+          </div>
+          {popup.excludedApps.map(app => <div key={app} className="flex justify-between gap-2">
+            <span>{app}</span>
+            <button className="text-primary-hover" onClick={() => changePopup({ excludedApps: popup.excludedApps.filter(v => v !== app) })}>取消排除</button>
+          </div>)}
+        </section>
             {/* Windows 全局自动填充（Auto-Type）与拖拽识窗 */}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
           <div className="flex items-center justify-between gap-2">

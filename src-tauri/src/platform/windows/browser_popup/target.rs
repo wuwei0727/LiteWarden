@@ -121,7 +121,7 @@ fn legacy_pattern(element: &IUIAutomationElement) -> Option<IUIAutomationLegacyI
     }
 }
 
-fn protected_field(element: &IUIAutomationElement) -> bool {
+pub(super) fn protected_field(element: &IUIAutomationElement) -> bool {
     unsafe {
         element.CurrentIsPassword().is_ok_and(|v| v.as_bool())
             || legacy_pattern(element)
@@ -215,7 +215,7 @@ fn identity_kind(element: &IUIAutomationElement) -> Option<Kind> {
     }
 }
 
-fn field_kind(element: &IUIAutomationElement) -> Result<Field, &'static str> {
+pub(super) fn field_kind(element: &IUIAutomationElement) -> Result<Field, &'static str> {
     unsafe {
         if element.CurrentControlType().ok() != Some(UIA_EditControlTypeId) {
             return Err("焦点不是标准编辑框");
@@ -304,7 +304,7 @@ pub(super) fn value_pattern(element: &IUIAutomationElement) -> Option<IUIAutomat
     unsafe { element.GetCurrentPatternAs(UIA_ValuePatternId).ok() }
 }
 
-fn same(uia: &IUIAutomation, a: &IUIAutomationElement, b: &IUIAutomationElement) -> bool {
+pub(super) fn same(uia: &IUIAutomation, a: &IUIAutomationElement, b: &IUIAutomationElement) -> bool {
     unsafe { uia.CompareElements(a, b).is_ok_and(|v| v.as_bool()) }
 }
 
@@ -424,7 +424,7 @@ pub(super) fn address_matches(page: &Url, address: &str) -> bool {
 }
 
 // 仅查找 Chromium 原生工具栏，绝不把网页内的编辑框当作地址栏。
-fn address_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+pub(super) fn address_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAutomationElement> {
     unsafe {
         let toolbar = uia
             .CreatePropertyCondition(
@@ -495,6 +495,11 @@ pub(super) struct FilledInputs {
 }
 
 impl FilledInputs {
+    pub fn desktop(hwnd: isize, fields: &[IUIAutomationElement]) -> Option<Self> {
+        let [account,password] = fields else { return None };
+        Some(Self { hwnd: HWND(hwnd as _), first: account.clone(), password: Some(password.clone()) })
+    }
+
     pub fn has_focus(&self, uia: &IUIAutomation) -> bool {
         unsafe {
             GetForegroundWindow() == self.hwnd

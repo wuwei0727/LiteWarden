@@ -1,3 +1,5 @@
+pub(crate) mod desktop;
+mod visual;
 mod identity;
 mod layout;
 pub mod save;
@@ -93,6 +95,8 @@ pub fn finish_unlock(window: &WebviewWindow) {
 }
 
 enum Message {
+    Visual(Box<(litewarden_core::matcher::TargetWindowInfo,visual::Form)>),
+    QuickStep(totp::QuickStep),
     Focus,
     Settings,
     Ready,
@@ -731,10 +735,22 @@ fn site_label(url: &tauri::Url) -> String {
 }
 
 fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
+    show_panel(window, &popup.data, &popup.layout, popup.target.rect,
+        popup.target.hwnd.0 as isize, Some(popup))
+}
+
+fn show_panel(
+    window: &WebviewWindow, data: &Suggestions, layout: &Layout,
+    rect: RECT, source: isize, browser: Option<&Popup>,
+) -> Option<()> {
+    let max_rows = browser.map_or(data.rows.len(), |p| p.settings.max_rows);
+    let registration = browser.is_some_and(|p| p.target.registration.is_some());
+    let settings_open = browser.is_some_and(|p| p.signup.settings_open);
+    let draft = browser.is_some_and(|p| p.signup.draft_id.is_some());
     if quick::suppressed() {
         return None;
     }
-    let rect = popup.target.rect;
+
     let monitor = window
         .monitor_from_point(rect.left as f64, rect.top as f64)
         .ok()??;
@@ -746,34 +762,33 @@ fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
         bottom: area.position.y + area.size.height as i32,
     };
     let scale = |n: i32| (n as f64 * monitor.scale_factor()).round() as i32;
-    let width = popup
-        .layout
+    let width = layout
         .width()
         .clamp(scale(264), scale(320))
         .min(area.size.width as i32);
-    let expanded = popup.data.expanded;
-    let rows = popup.settings.max_rows.min(popup.data.rows.len().max(1)) as i32;
-    let host = popup.data.destination.as_ref().unwrap_or(&popup.data.site);
-    let extra = if popup.target.registration.is_some() && !expanded {
+    let expanded = data.expanded;
+    let rows = max_rows.min(data.rows.len().max(1)) as i32;
+    let host = data.destination.as_ref().unwrap_or(&data.site);
+    let extra = if registration && !expanded {
         0
-    } else if expanded || popup.data.destination.is_some() {
+    } else if expanded || data.destination.is_some() {
         12 + 16 * host.len().div_ceil(16) as i32
     } else {
         0
     };
-    let base = if matches!(popup.data.mode, "identity" | "old") {
+    let base = if matches!(data.mode, "identity" | "old" | "desktop") {
         48 + 46 * rows.min(5)
-    } else if let Some(accounts) = popup.data.accounts.as_ref().filter(|_| !expanded) {
+    } else if let Some(accounts) = data.accounts.as_ref().filter(|_| !expanded) {
         104 + 36 * accounts.values.len().min(5) as i32
-    } else if popup.data.mode == "totp" {
+    } else if data.mode == "totp" {
         42 + rows.min(4) * 54
-    } else if popup.data.mode == "register" {
-        if popup.signup.settings_open { 176 } else { 86 }
-    } else if popup.signup.draft_id.is_some() {
+    } else if data.mode == "register" {
+        if settings_open { 176 } else { 86 }
+    } else if draft {
         110
     } else if expanded {
         98 + rows * 52
-    } else if popup.data.mode == "locked" {
+    } else if data.mode == "locked" {
         62
     } else {
         88
@@ -781,14 +796,14 @@ fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
     let height = scale(base + extra).min(area.size.height as i32);
     let min_height = if expanded { scale(150 + extra) } else { height };
     let gap = scale(8);
-    let place = |w, h| popup.layout.position(work, w, h, gap, scale(224));
+    let place = |w, h| layout.position(work, w, h, gap, scale(224));
     let hwnd = HWND(window.hwnd().ok()?.0);
     let anchored = if expanded {
         let mut previous = RECT::default();
         unsafe {
             GetWindowRect(hwnd, &mut previous).ok()?;
         }
-        popup.layout.grow(work, previous, scale(320), height, gap)
+        layout.grow(work, previous, scale(320), height, gap)
     } else {
         None
     };
@@ -799,7 +814,7 @@ fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
             .find_map(|h| place(width, h))
             .or_else(|| place(width, min_height))
     })?;
-    window.emit_to(LABEL, EVENT, &popup.data).ok()?;
+    window.emit_to(LABEL, EVENT, &data).ok()?;
     unsafe {
         // 无边框窗口仍可能保留系统边缘，按实际客户区校正缩放和偏移。
         let width = initial.right - initial.left;
@@ -822,8 +837,7 @@ fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
         let height = height + (outer.bottom - outer.top - client.bottom).max(0);
         // previous 已是含窗口边框的实际宽度，不能再次加宽。
         let placed = if anchored.is_some() {
-            popup
-                .layout
+            layout
                 .grow(work, initial, initial.right - initial.left, height, gap)
                 .unwrap_or(initial)
         } else {
@@ -842,14 +856,14 @@ fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
         )
         .ok()?;
     }
-    SOURCE_HWND.store(popup.target.hwnd.0 as isize, Ordering::Release);
-    ACTIVE_ID.store(popup.data.id, Ordering::Relaxed);
+    SOURCE_HWND.store(source, Ordering::Release);
+    ACTIVE_ID.store(data.id, Ordering::Relaxed);
     SELECTED.store(false, Ordering::Relaxed);
     ACTIVE_HWND.store(
         if expanded {
             0
         } else {
-            popup.target.hwnd.0 as isize
+            source
         },
         Ordering::Release,
     );
@@ -858,6 +872,11 @@ fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
 
 fn close(window: &WebviewWindow, active: &mut Option<Popup>) -> Option<Popup> {
     let popup = active.take()?;
+    hide_panel(window, popup.data.expanded);
+    Some(popup)
+}
+
+fn hide_panel(window: &WebviewWindow, expanded: bool) {
     ACTIVE_HWND.store(0, Ordering::Release);
     SELECTED.store(false, Ordering::Relaxed);
     if let Ok(hwnd) = window.hwnd() {
@@ -865,11 +884,10 @@ fn close(window: &WebviewWindow, active: &mut Option<Popup>) -> Option<Popup> {
             let _ = ShowWindow(HWND(hwnd.0), SW_HIDE);
         }
     }
-    if popup.data.expanded {
+    if expanded {
         let _ = window.set_focusable(false);
     }
     let _ = window.emit_to(LABEL, EVENT, ());
-    Some(popup)
 }
 
 // SetValue 期间以及返回后，浏览器都可能异步发出多次焦点事件。
@@ -992,6 +1010,10 @@ fn listen(
     let mut subscribed = false;
     let mut ready = false;
     let mut active: Option<Popup> = None;
+    let mut desktop_panel = None;
+    visual::start(app.clone());
+    // 快捷窗关闭后的冷却期可能覆盖下一页唯一一次焦点事件，结束时补查一次。
+    let mut quick_pending = false;
     let mut follow: Option<totp::Follow> = None;
     let mut watch: Option<save::Watch> = None;
     let mut change_source: Option<(Target, String, uuid::Uuid)> = None;
@@ -1011,7 +1033,9 @@ fn listen(
                     .is_some_and(|s| s.registrations.iter().any(|r| &r.id == id))
             });
         }
-        let enabled = ready && state.browser_popup().enabled;
+        let settings = state.browser_popup();
+        let browser_enabled = ready && settings.enabled;
+        let enabled = ready && (settings.enabled || settings.desktop_enabled);
         if enabled != subscribed {
             unsafe {
                 if enabled {
@@ -1024,7 +1048,7 @@ fn listen(
             subscribed = enabled;
         }
         if let Some(w) = watch.as_mut() {
-            if !enabled || !previous.iter().any(|(_, id)| id == &w.id) {
+            if !browser_enabled || !previous.iter().any(|(_, id)| id == &w.id) {
                 watch = None;
             } else if let Some((target, _)) = previous.iter().find(|(_, id)| id == &w.id)
                 && w.poll(target)
@@ -1040,13 +1064,14 @@ fn listen(
         }
         if follow
             .as_ref()
-            .is_some_and(|f| !enabled || save::active() || !f.still_active())
+            .is_some_and(|f| !browser_enabled || save::active() || !f.still_active())
         {
             follow = None;
         }
+        quick_pending &= follow.is_some();
         let wait = due
             .map(|t| t.saturating_duration_since(Instant::now()))
-            .unwrap_or(if active.is_some() || save::active() {
+            .unwrap_or(if active.is_some() || desktop_panel.is_some() || save::active() {
                 Duration::from_millis(180)
             } else if watch.is_some() || follow.is_some() {
                 Duration::from_millis(450)
@@ -1055,6 +1080,10 @@ fn listen(
             });
         let current = active.as_ref().map(|p| p.data.id);
         let message = rx.recv_timeout(wait);
+        if desktop::Panel::handle(&mut desktop_panel, &mut recent, &message, &state, &uia, &window) {
+            due = None;
+            continue;
+        }
         if let Ok(Message::Expand(id) | Message::Choose(id, Some(_), _)) = &message
             && current == Some(*id)
             && let Some(p) = active.as_ref()
@@ -1065,11 +1094,31 @@ fn listen(
             continue;
         }
         match message {
+            Ok(Message::Visual(found)) => {
+                if ready && active.is_none() && !quick::suppressed() && !save::active() {
+                    due=None;
+                    serial=serial.wrapping_add(1);
+                    if let Some(panel)=desktop::Panel::from_visual(&state,&uia,&window,serial,*found){
+                        desktop_panel=Some(panel);
+                    }
+                }
+            }
             Ok(Message::Ready) => ready = true,
             Ok(Message::DismissSave) => save::check_foreground(&app, true),
+            Ok(Message::QuickStep(step)) => {
+                close(&window, &mut active);
+                follow = totp::Follow::after_quick(step, &state, &uia);
+                quick_pending = follow.is_some();
+                due = follow.as_ref().map(|_| Instant::now() + Duration::from_millis(650));
+                if quick_pending {
+                    crate::diag_log::debug("quick-access", "已关联下一步登录，等待密码或动态码");
+                }
+            }
             Ok(Message::Focus) if quick::suppressed() => {
-                due = None;
-                follow = None;
+                if !quick_pending {
+                    due = None;
+                    follow = None;
+                }
                 close(&window, &mut active);
             }
             Ok(Message::Focus) if enabled && !save::active() => {
@@ -1407,8 +1456,12 @@ fn listen(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if quick::suppressed() {
-                    due = None;
-                    follow = None;
+                    if quick_pending && follow.is_some() {
+                        due = Some(Instant::now() + Duration::from_millis(150));
+                    } else {
+                        due = None;
+                        follow = None;
+                    }
                     close(&window, &mut active);
                     continue;
                 }
@@ -1443,12 +1496,21 @@ fn listen(
                         );
                         continue;
                     }
+                    let probe_next = std::mem::take(&mut quick_pending);
                     let Some((hwnd, pid)) = Target::browser_window() else {
+                        follow = None;
+                        desktop_panel = desktop::Panel::open(&state, &uia, &window, serial);
                         continue;
                     };
+                    if !browser_enabled {
+                        continue;
+                    }
                     let result = Popup::new(&app, &uia, serial, hwnd, pid, &mut trace, &previous)
                         .and_then(|mut p| {
                             p.validate(&state, &uia)?;
+                            if probe_next && !follow.as_ref().is_some_and(|f| f.expects(p.target.kind)) {
+                                return Ok(None);
+                            }
                             if started.elapsed() > Duration::from_millis(1500) {
                                 return Err("识别超时，已丢弃过期建议");
                             }
@@ -1722,6 +1784,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("lw-popup-{}.db", uuid::Uuid::new_v4()));
         let state = AppState::new(path.clone());
         assert!(!state.browser_popup().show_locked);
+        assert!(state.browser_popup().desktop_show_locked);
         assert!(state.browser_popup().auto_totp);
         assert!(state.browser_popup().follow_password);
         state
@@ -1731,12 +1794,18 @@ mod tests {
                 max_rows: 99,
                 follow_password: false,
                 auto_totp: false,
+                desktop_enabled: false,
+                desktop_show_locked: false,
+                excluded_apps: vec![" Test.EXE ".into(), "test.exe".into(), "D:/tools/demo.exe".into()],
                 excluded_hosts: vec![" Login.Example.org ".into()],
                 ..Default::default()
             })
             .unwrap();
         let saved = AppState::new(path.clone()).browser_popup();
         assert!(!saved.enabled);
+        assert!(!saved.desktop_enabled);
+        assert!(!saved.desktop_show_locked);
+        assert_eq!(saved.excluded_apps, ["demo.exe", "test.exe"]);
         assert!(!saved.auto_totp);
         assert!(!saved.follow_password);
         assert_eq!((saved.delay_ms, saved.max_rows), (80, 8));

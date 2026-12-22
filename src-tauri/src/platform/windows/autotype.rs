@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -174,27 +174,26 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 /// 作用域守卫：在自动键入期间临时安装低级键鼠钩子，检测到用户物理操作立即中断，退出时自动卸载
-struct InterruptGuard {
+pub(super) struct InterruptGuard {
     hook_thread_id: u32,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl InterruptGuard {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         ABORT_TYPING.store(false, Ordering::SeqCst);
-        let tid_cell = std::sync::Arc::new(AtomicU32::new(0));
-        let tid_clone = tid_cell.clone();
-
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
         let handle = thread::spawn(move || unsafe {
             let tid = GetCurrentThreadId();
-            tid_clone.store(tid, Ordering::SeqCst);
+            let mut msg = MSG::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                &mut msg, None, 0, 0, windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE);
 
             let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok();
             let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0).ok();
 
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                // 等待 WM_QUIT
+            if kb_hook.is_some() && ms_hook.is_some() && ready.send(tid).is_ok() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
             }
 
             if let Some(h) = kb_hook {
@@ -205,14 +204,11 @@ impl InterruptGuard {
             }
         });
 
-        let wait_start = Instant::now();
-        while tid_cell.load(Ordering::SeqCst) == 0 && wait_start.elapsed() < Duration::from_millis(120)
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-
         Self {
-            hook_thread_id: tid_cell.load(Ordering::SeqCst),
+            hook_thread_id: started.recv_timeout(Duration::from_millis(350)).unwrap_or_else(|_| {
+                ABORT_TYPING.store(true, Ordering::SeqCst);
+                0
+            }),
             handle: Some(handle),
         }
     }
@@ -220,10 +216,11 @@ impl InterruptGuard {
 
 impl Drop for InterruptGuard {
     fn drop(&mut self) {
-        if self.hook_thread_id != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(self.hook_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
+        if self.hook_thread_id == 0 || unsafe {
+            PostThreadMessageW(self.hook_thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
+        }.is_err() {
+            crate::diag_log::warn("autotype", "中断监听未就绪或退出通知投递失败");
+            return;
         }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -345,12 +342,12 @@ fn send_ascii_via_scancode(ch: char) -> bool {
         send_vk(VK_LSHIFT, false, false);
         thread::sleep(Duration::from_millis(6));
     }
-    tap_vk(vk, false, 8);
+    let sent = tap_vk(vk, false, 8);
     if need_shift {
         thread::sleep(Duration::from_millis(6));
         send_vk(VK_LSHIFT, true, false);
     }
-    true
+    sent
 }
 
 /// 清空当前单行输入框：使用 End -> Shift+Home -> Backspace，绝不会在焦点异常时全选整个网页
@@ -369,6 +366,68 @@ fn clear_current_input_safely() {
     thread::sleep(Duration::from_millis(35));
 }
 
+// 独立原生编辑器可能只转发按键，设置它的 Value 不会更新所属登录界面。
+pub(super) fn type_native_password(
+    hwnd: isize,
+    value: &str,
+    clear: bool,
+    focused: impl Fn() -> bool,
+) -> Result<(), &'static str> {
+    let check = || {
+        if typing_interrupted() || any_trigger_key_pressed() || !focused() {
+            return Err("独立密码编辑器失焦或用户已中断");
+        }
+        Ok(())
+    };
+    if value.is_empty() || !value.chars().all(|c| c.is_ascii() && !c.is_control()
+        && matches!(unsafe {VkKeyScanW(c as u16)},0..=511)) {
+        return Err("密码含当前键盘无法直接输入的字符");
+    }
+    check()?;
+    let _ime = ImeEnglishGuard::enter(hwnd);
+    let _caps = CapsLockOffGuard::enter(true);
+    check()?;
+    if clear {
+        clear_current_input_safely();
+    }
+    for c in value.chars() {
+        check()?;
+        if !send_ascii_via_scancode(c) {
+            return Err("密码按键发送失败");
+        }
+    }
+    check()
+}
+
+#[test]
+fn native_password_refuses_unverified_focus_and_control_keys() {
+    assert!(type_native_password(0, "demo", true, || false).is_err());
+    for text in ["", "a\nb", "a\tb", "中文"] {
+        assert!(type_native_password(0, text, true, || panic!("invalid input reached focus check")).is_err());
+    }
+}
+
+pub(super) fn visual_tab(back:bool)->bool {
+    if any_trigger_key_pressed() || typing_interrupted(){return false;}
+    if back && !send_vk(VK_LSHIFT,false,false){return false;}
+    let moved=tap_vk(VK_TAB,false,16);
+    (!back || send_vk(VK_LSHIFT,true,false)) && moved
+}
+
+pub(super) fn visual_text(text:&str,valid:impl Fn()->bool)->Result<(),&'static str>{
+    if text.is_empty() || text.chars().any(char::is_control){return Err("不支持的输入内容");}
+    for unit in text.encode_utf16(){
+        if typing_interrupted() || any_trigger_key_pressed() || !valid() || !send_unicode_unit(unit){
+            return Err("视觉输入焦点已变化或操作被打断");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn typing_interrupted() -> bool {
+    ABORT_TYPING.load(Ordering::SeqCst)
+}
+
 /// 执行完整的安全自动键入流程：等待松键 -> 恢复焦点并稳定 -> 复核窗口未变 -> 安装中断守卫 -> Unicode 安全键入
 pub fn execute_autotype(
     target: &TargetWindowInfo,
@@ -376,6 +435,7 @@ pub fn execute_autotype(
     timing: AutoTypeTiming,
     template: &str,
     clear: bool,
+    selection: (&str, uuid::Uuid, bool, bool),
     session_current: &dyn Fn() -> bool,
 ) -> Result<AutoTypeResult, String> {
     if target.is_elevated {
@@ -412,12 +472,9 @@ pub fn execute_autotype(
     }
 
     let _guard = InterruptGuard::start();
-    let interrupted = || {
-        ABORT_TYPING.load(Ordering::SeqCst)
-            || !verify_foreground_matches(target)
-            || !session_current()
-    };
-    if super::browser_popup::quick::fill(target, steps, template, clear, &interrupted)? {
+    let cancelled = || typing_interrupted() || !session_current();
+    let interrupted = || cancelled() || !verify_foreground_matches(target);
+    if super::browser_popup::quick::fill(target, steps, template, clear, selection, &cancelled, &interrupted)? {
         crate::diag_log::info("quick-access", "已通过控件定位完成填充");
         return Ok(AutoTypeResult {
             completed: true,
@@ -431,6 +488,7 @@ pub fn execute_autotype(
         return Err("操作被打断、密码库忙或目标已变化".into());
     }
 
+    crate::diag_log::debug("autotype","使用原有模拟键入序列");
     // 3. 智能自动注入：浏览器走纯 Unicode，桌面软件/游戏走硬件扫描码（非 ASCII 自动回退 Unicode）
     let use_scancode = !target.is_browser;
 

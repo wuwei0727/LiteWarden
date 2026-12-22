@@ -449,6 +449,10 @@ export interface BrowserPopupSettings {
   delayMs: number;
   maxRows: number;
   excludedHosts: string[];
+  desktopEnabled: boolean;
+  desktopShowLocked: boolean;
+  desktopVisual: boolean;
+  excludedApps: string[];
 }
 
 export interface AutoTypeSettingsDto {

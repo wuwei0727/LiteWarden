@@ -11,6 +11,15 @@ fn should_wait(remaining: u64, period: u64) -> bool {
     remaining <= 5.min(period.saturating_sub(1) / 2)
 }
 
+pub(super) struct QuickStep {
+    pub username: Option<String>,
+    pub id: String,
+    pub session: Uuid,
+    pub window: isize,
+    pub page: tauri::Url,
+    pub first: Field,
+}
+
 pub(super) struct Follow {
     pub id: String,
     next: Field,
@@ -51,7 +60,76 @@ fn allow_follow(kind: Match, next: Field, related_uri: bool) -> bool {
             && matches!(kind, Match::Manual | Match::Smart(_)))
 }
 
+fn quick_next(
+    first: Field,
+    cipher: &litewarden_core::models::VaultCipher,
+    page: &tauri::Url,
+    settings: &BrowserPopupSettings,
+) -> Option<(Field, bool)> {
+    if !settings.enabled
+        || page.scheme() != "https"
+        || settings
+            .excluded_hosts
+            .iter()
+            .any(|h| Some(h.as_str()) == page.host_str())
+    {
+        return None;
+    }
+    let next = next_step(
+        first,
+        false,
+        cipher.has_totp,
+        settings,
+        cipher.password.as_ref().is_some_and(|v| !v.is_empty()),
+    )?;
+    let kind = match browser_popup_match(cipher, page) {
+        Some(PopupPortMatch::Same) => Match::Direct,
+        Some(_) => return None,
+        None => Match::Manual,
+    };
+    if !allow_follow(kind, next, search::related_login_uri(cipher, page)) {
+        return None;
+    }
+    Some((next, kind != Match::Direct))
+}
+
 impl Follow {
+    pub fn after_quick(step: QuickStep, state: &AppState, uia: &IUIAutomation) -> Option<Self> {
+        let settings = state.browser_popup();
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0 as isize != step.window {
+            return None;
+        }
+        let root = unsafe { uia.ElementFromHandle(hwnd) }.ok()?;
+        let bar = target::address_bar(uia, &root)?;
+        let guard = state.session.try_lock().ok()?;
+        let session = guard.as_ref().filter(|s| s.session_id == step.session)?;
+        let cipher = session
+            .snapshot
+            .ciphers
+            .iter()
+            .find(|c| c.id == step.id && !c.deleted && c.cipher_type == 1)?;
+        if step.username.is_some() && cipher.username != step.username {
+            return None;
+        }
+        let (next, related) = quick_next(step.first, cipher, &step.page, &settings)?;
+        Some(Self {
+            id: step.id,
+            session: step.session,
+            window: step.window,
+            username: cipher.username.clone().unwrap_or_default(),
+            related,
+            next,
+            bar,
+            origin: step.page.origin().ascii_serialization(),
+            at: Instant::now(),
+        })
+    }
+
+    pub fn expects(&self, kind: Field) -> bool {
+        self.next == kind
+    }
+
     pub fn after_fill(
         p: &Popup,
         index: usize,
@@ -363,6 +441,35 @@ mod tests {
             next_step(Field::Username, false, true, &settings, true),
             None
         );
+    }
+
+    #[test]
+    fn quick_fill_follows_selected_login_only() {
+        let mut settings = BrowserPopupSettings::default();
+        let mut cipher: litewarden_core::models::VaultCipher = serde_json::from_value(serde_json::json!({
+            "id":"fixture","name":"example","cipherType":1,"username":"demo","password":"demo",
+            "hasTotp":true,"favorite":false,"deleted":false,"uris":["https://login.example.org"],
+            "desktopRules":[],"passkeys":[],"fields":[]
+        })).unwrap();
+        let page = tauri::Url::parse("https://login.example.org/login").unwrap();
+        assert_eq!(
+            quick_next(Field::Username, &cipher, &page, &settings),
+            Some((Field::Password, false))
+        );
+        assert_eq!(
+            quick_next(Field::Password, &cipher, &page, &settings),
+            Some((Field::Totp, false))
+        );
+        settings.follow_password = false;
+        assert_eq!(quick_next(Field::Username, &cipher, &page, &settings), None);
+        settings.excluded_hosts.push("login.example.org".into());
+        assert_eq!(quick_next(Field::Password, &cipher, &page, &settings), None);
+        settings.excluded_hosts.clear();
+        cipher.has_totp = false;
+        assert_eq!(quick_next(Field::Password, &cipher, &page, &settings), None);
+        cipher.has_totp = true;
+        cipher.uris = vec!["https://unrelated.test".into()];
+        assert_eq!(quick_next(Field::Password, &cipher, &page, &settings), None);
     }
 
     #[test]

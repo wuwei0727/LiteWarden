@@ -83,6 +83,10 @@ pub struct BrowserPopupSettings {
     pub delay_ms: u64,
     pub max_rows: usize,
     pub excluded_hosts: Vec<String>,
+    pub desktop_enabled: bool,
+    pub desktop_show_locked: bool,
+    pub desktop_visual: bool,
+    pub excluded_apps: Vec<String>,
 }
 
 impl Default for BrowserPopupSettings {
@@ -97,6 +101,10 @@ impl Default for BrowserPopupSettings {
             delay_ms: 150,
             max_rows: 5,
             excluded_hosts: Vec::new(),
+            desktop_enabled: true,
+            desktop_show_locked: true,
+            desktop_visual: true,
+            excluded_apps: Vec::new(),
         }
     }
 }
@@ -105,6 +113,11 @@ impl BrowserPopupSettings {
     fn normalized(mut self) -> Self {
         self.delay_ms = self.delay_ms.clamp(80, 800);
         self.max_rows = self.max_rows.clamp(1, 8);
+        self.excluded_apps = self.excluded_apps.iter()
+            .filter_map(|s| s.trim().rsplit(['/', '\\']).next())
+            .filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+        self.excluded_apps.sort();
+        self.excluded_apps.dedup();
         self.excluded_hosts = self.excluded_hosts.iter()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())

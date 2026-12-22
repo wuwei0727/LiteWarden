@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>LWCustom</title>
+<style>
+  input, .password-input { display:block; width:300px; height:40px; margin:12px; border:1px solid; }
+</style>
+<input id="account" aria-label="Email" autofocus>
+<div class="password-input" id="secret" role="group" tabindex="0" aria-label="Password"></div>
+<script>
+  // Simulate a desktop client moving focus after a programmatic account write.
+  account.addEventListener("input", () => account.focus());
+  setInterval(() => {
+    document.title = ["LWCustom", account.value.length, document.activeElement.id].join(":");
+  }, 100);
+</script>

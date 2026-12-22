@@ -27,7 +27,7 @@ interface Suggestions {
   waiting: number | null;
   changing: boolean;
   field_label: string | null;
-  mode: "identity" | "old" | "locked" | "totp" | Mode | "register" | "registered" | "partial" | "refused";
+  mode: "desktop" | "identity" | "old" | "locked" | "totp" | Mode | "register" | "registered" | "partial" | "refused";
   generation: number;
   paired: boolean;
   expanded: boolean;
@@ -169,7 +169,7 @@ function FieldPanel({ data }: { data: Suggestions }) {
   return <>
     <header className="flex h-11 shrink-0 items-center gap-2 border-b px-2">
       <div className="min-w-0 flex-1 pl-1">
-        <div className="font-semibold">{old ? "修改密码 · 仅填当前密码" : "身份信息 · " + data.field_label}</div>
+        <div className="font-semibold">{data.mode === "desktop" ? "桌面登录 · " + (data.field_label || "账号和密码") : old ? "修改密码 · 仅填当前密码" : "身份信息 · " + data.field_label}</div>
         <bdi className="block truncate text-[11px] text-fg-muted">{data.destination || data.site}</bdi>
       </div>
       <Close id={data.id} />
@@ -402,7 +402,7 @@ export default function AutofillPopup() {
   return <main className="flex h-screen select-none flex-col overflow-hidden rounded-xl border border-border bg-surface text-xs text-fg [--primary-hover:light-dark(#1d4ed8,#93c5fd)]"
     onMouseDown={(e) => { if (!(e.target instanceof HTMLInputElement)) e.preventDefault(); }}
     onContextMenu={(e) => e.preventDefault()}>
-    {data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? <CodePanel data={data} /> : ["register", "registered", "partial", "refused"].includes(data.mode) ?
+    {data.mode === "desktop" || data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? <CodePanel data={data} /> : ["register", "registered", "partial", "refused"].includes(data.mode) ?
       <RegistrationSuggestion key={data.id} {...data} site={data.destination || data.site} /> :
       data.expanded ? <SearchPanel key={data.id} data={data} /> : <Compact data={data} />}
   </main>;
