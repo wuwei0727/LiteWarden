@@ -63,60 +63,60 @@ pub fn read_browser_url(hwnd: HWND) -> Option<String> {
         return None;
     }
 
-    unsafe {
-        let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let need_uninit = co_hr.is_ok();
+    with_automation(|uia| unsafe {
+        let root = uia.ElementFromHandle(hwnd).ok()?;
+        let cond = uia
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_EditControlTypeId.0),
+            )
+            .ok()?;
 
-        let result = (|| -> Option<String> {
-            let uia = automation().ok()?;
-            let root = uia.ElementFromHandle(hwnd).ok()?;
-            let cond = uia
-                .CreatePropertyCondition(
-                    UIA_ControlTypePropertyId,
-                    &VARIANT::from(UIA_EditControlTypeId.0),
-                )
-                .ok()?;
+        let edits = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+        let count = edits.Length().ok()?.min(24);
 
-            let edits = root.FindAll(TreeScope_Descendants, &cond).ok()?;
-            let count = edits.Length().ok()?.min(24);
+        let mut fallback_url: Option<String> = None;
 
-            let mut fallback_url: Option<String> = None;
+        for i in 0..count {
+            let Ok(elem) = edits.GetElement(i) else {
+                continue;
+            };
+            let Ok(pattern) =
+                elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            else {
+                continue;
+            };
+            let Ok(val_bstr) = pattern.CurrentValue() else {
+                continue;
+            };
+            let val_str = val_bstr.to_string();
+            let Some(normalized) = looks_like_browser_url(&val_str) else {
+                continue;
+            };
 
-            for i in 0..count {
-                let Ok(elem) = edits.GetElement(i) else {
-                    continue;
-                };
-                let Ok(pattern) =
-                    elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                else {
-                    continue;
-                };
-                let Ok(val_bstr) = pattern.CurrentValue() else {
-                    continue;
-                };
-                let val_str = val_bstr.to_string();
-                let Some(normalized) = looks_like_browser_url(&val_str) else {
-                    continue;
-                };
-
-                let name = elem
-                    .CurrentName()
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                if is_address_bar_name(&name) {
-                    return Some(normalized);
-                }
-
-                if fallback_url.is_none()
-                    && (val_str.starts_with("http://") || val_str.starts_with("https://"))
-                {
-                    fallback_url = Some(normalized);
-                }
+            let name = elem
+                .CurrentName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            if is_address_bar_name(&name) {
+                return Some(normalized);
             }
 
-            fallback_url
-        })();
+            if fallback_url.is_none()
+                && (val_str.starts_with("http://") || val_str.starts_with("https://"))
+            {
+                fallback_url = Some(normalized);
+            }
+        }
 
+        fallback_url
+    })
+}
+
+pub(super) fn with_automation<T>(probe: impl FnOnce(&IUIAutomation) -> Option<T>) -> Option<T> {
+    unsafe {
+        let need_uninit = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = automation().ok().as_ref().and_then(probe);
         if need_uninit {
             CoUninitialize();
         }

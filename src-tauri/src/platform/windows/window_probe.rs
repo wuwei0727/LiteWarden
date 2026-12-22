@@ -183,17 +183,21 @@ pub fn inspect_hwnd(hwnd: HWND) -> Option<TargetWindowInfo> {
     }
 
     let is_elevated = is_target_elevated_above_self(effective_pid);
-    let is_browser = is_browser_executable(&exe_name);
 
     let file_meta = exe_path
         .as_deref()
         .map(pe_meta::get_app_file_meta)
         .unwrap_or_default();
 
-    let current_browser_url = if is_browser {
-        browser_url::read_browser_url(hwnd)
+    let (is_browser, current_browser_url) = if is_browser_executable(&exe_name) {
+        (true, browser_url::read_browser_url(hwnd))
+    } else if !is_elevated && super::browser_popup::chromium_window(hwnd) {
+        match browser_url::with_automation(|uia| super::browser_popup::chromium_site(uia, hwnd)) {
+            Some(site) => (true, site),
+            None => (false, None),
+        }
     } else {
-        None
+        (false, None)
     };
 
     Some(TargetWindowInfo {
@@ -476,4 +480,14 @@ pub fn open_http_url_in_browser(raw_url: &str) -> Result<(), String> {
         return Err("无法调用系统默认浏览器打开该链接".into());
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "只读核对 LW_TEST_HWND 对应浏览器窗口及当前站点"]
+fn inspect_browser_site() {
+    let hwnd = std::env::var("LW_TEST_HWND").unwrap().parse::<isize>().unwrap();
+    let info = inspect_hwnd(HWND(hwnd as _)).unwrap();
+    assert!(info.is_browser);
+    let site = tauri::Url::parse(info.browser_url.as_deref().unwrap()).unwrap();
+    assert!(site.host_str() == Some(std::env::var("LW_TEST_HOST").unwrap().as_str()));
 }

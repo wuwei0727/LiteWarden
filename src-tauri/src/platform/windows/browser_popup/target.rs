@@ -15,7 +15,7 @@ use tauri::Url;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, STATE_SYSTEM_PROTECTED, STATE_SYSTEM_READONLY,
+    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, STATE_SYSTEM_PROTECTED, STATE_SYSTEM_READONLY,
 };
 use windows::core::{BSTR, PCWSTR, VARIANT};
 
@@ -425,6 +425,46 @@ pub(super) fn address_matches(page: &Url, address: &str) -> bool {
 
 // 仅查找 Chromium 原生工具栏，绝不把网页内的编辑框当作地址栏。
 pub(super) fn address_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+    let input = native_bar(uia, root)?;
+    (!unsafe { input.CurrentHasKeyboardFocus().ok()? }.as_bool()).then_some(input)
+}
+
+// Electron 也使用同一窗口类，必须再确认网页文档外的原生地址栏。
+pub(in crate::platform::windows) fn chromium_window(hwnd: HWND) -> bool {
+    let mut class = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) };
+    n > 0 && String::from_utf16_lossy(&class[..n as usize]).starts_with("Chrome_WidgetWin_")
+}
+
+// 外层 None 表示未发现地址栏。来源未核实时仍按浏览器处理，禁止退回桌面键入。
+pub(in crate::platform::windows) fn chromium_site(
+    uia: &IUIAutomation,
+    hwnd: HWND,
+) -> Option<Option<String>> {
+    unsafe {
+        let root = uia.ElementFromHandle(hwnd).ok()?;
+        let bar = native_bar(uia, &root)?;
+        let site = (|| {
+            if bar.CurrentHasKeyboardFocus().ok()?.as_bool() {
+                return None;
+            }
+            let address = value_pattern(&bar)?.CurrentValue().ok()?.to_string();
+            let cond = uia.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_DocumentControlTypeId.0),
+            ).ok()?;
+            let doc = root.FindFirst(TreeScope_Descendants, &cond).ok()?;
+            if doc.CurrentIsOffscreen().ok()?.as_bool() {
+                return None;
+            }
+            let page = document_url(&doc)?;
+            address_matches(&page, &address).then(|| page.to_string())
+        })();
+        Some(site)
+    }
+}
+
+fn native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAutomationElement> {
     unsafe {
         let toolbar = uia
             .CreatePropertyCondition(
@@ -457,7 +497,6 @@ pub(super) fn address_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> O
                             || name.contains("地址和搜索")
                             || name.contains("地址栏"))
                             && !input.CurrentIsOffscreen().ok()?.as_bool()
-                            && !input.CurrentHasKeyboardFocus().ok()?.as_bool()
                         {
                             return Some(input);
                         }
@@ -536,17 +575,20 @@ impl Target {
         })
     }
 
-    pub fn browser_window() -> Option<(HWND, u32)> {
+    pub fn browser_window(uia: &IUIAutomation) -> Option<(HWND, u32)> {
         unsafe {
             let hwnd = GetForegroundWindow();
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let (exe, _) = query_process_image(pid)?;
-            matches!(
-                exe.to_ascii_lowercase().as_str(),
-                "chrome.exe" | "msedge.exe"
-            )
-            .then_some((hwnd, pid))
+            if !matches!(exe.to_ascii_lowercase().as_str(), "chrome.exe" | "msedge.exe") {
+                if pid == std::process::id() || !chromium_window(hwnd) {
+                    return None;
+                }
+                let root = uia.ElementFromHandle(hwnd).ok()?;
+                native_bar(uia, &root)?;
+            }
+            Some((hwnd, pid))
         }
     }
 

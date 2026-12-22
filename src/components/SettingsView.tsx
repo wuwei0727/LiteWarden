@@ -1096,7 +1096,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               <label className="flex cursor-pointer items-center justify-between gap-3 font-medium">
                 <span className="flex items-center gap-1.5">
                   <KeyRound className="size-4 text-primary" />浏览器账号建议
-                  <Badge>Chrome · Edge</Badge>
+                  <Badge>Chrome · Edge · 兼容 Chromium</Badge>
                 </span>
                 <input type="checkbox" className="size-4 accent-primary" checked={popup.enabled}
                   onChange={(e) => changePopup({ enabled: e.target.checked })} />

@@ -6,6 +6,7 @@ pub mod save;
 mod search;
 mod signup;
 mod target;
+pub(super) use target::{chromium_site, chromium_window};
 pub(crate) use target::quick;
 mod totp;
 
@@ -1497,7 +1498,7 @@ fn listen(
                         continue;
                     }
                     let probe_next = std::mem::take(&mut quick_pending);
-                    let Some((hwnd, pid)) = Target::browser_window() else {
+                    let Some((hwnd, pid)) = Target::browser_window(&uia) else {
                         follow = None;
                         desktop_panel = desktop::Panel::open(&state, &uia, &window, serial);
                         continue;
