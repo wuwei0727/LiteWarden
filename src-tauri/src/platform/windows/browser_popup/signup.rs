@@ -95,15 +95,39 @@ impl Signup {
         drafts.last_mut()
     }
 
-    pub fn generate(&mut self, mut options: PasswordOptions) {
+    pub fn generate(&mut self, options: PasswordOptions) {
+        self.password = Some(Self::candidate(options));
+    }
+
+    fn candidate(mut options: PasswordOptions) -> Zeroizing<String> {
         options.length = options.length.clamp(8, 128);
         if !(options.lowercase || options.uppercase || options.digits || options.symbols) {
             options.lowercase = true;
             options.uppercase = true;
             options.digits = true;
         }
-        self.password = Some(Zeroizing::new(generate_password(&options)));
+        Zeroizing::new(generate_password(&options))
     }
+}
+
+// 首格写入成功才替换原草稿。确认框失败时重试必须使用同一个新密码。
+fn write_first(
+    draft: &mut RegistrationDraft,
+    replacement: Option<Zeroizing<String>>,
+    write: impl FnOnce(&str) -> bool,
+) -> bool {
+    let Some(secret) = replacement else {
+        return write(&draft.password);
+    };
+    if !write(&secret) {
+        return false;
+    }
+    if let Some(edit) = &mut draft.edit {
+        zeroize::Zeroize::zeroize(&mut edit.password);
+        edit.password.push_str(&secret);
+    }
+    draft.password = secret;
+    true
 }
 
 impl Popup {
@@ -144,6 +168,7 @@ impl Popup {
         state: &AppState,
         uia: &IUIAutomation,
         source: Option<&(Target, String, uuid::Uuid)>,
+        renew: Option<PasswordOptions>,
     ) -> Option<()> {
         self.validate(state, uia).ok()?;
         if self.target.registration.is_none() || !self.settings.password {
@@ -160,7 +185,13 @@ impl Popup {
             username,
         )?;
         self.signup.settings_open = false;
-        let filled = self.target.current(uia) && first.write(&draft.password).is_some();
+        let replacing = renew.is_some();
+        let filled = write_first(draft, renew.map(Signup::candidate), |secret| {
+            self.target.current(uia) && first.write(secret).is_some()
+        });
+        if replacing && filled {
+            self.data.generation = self.data.generation.wrapping_add(1);
+        }
         let complete = filled
             && (!self.target.registration_pair()
                 || self
@@ -195,6 +226,28 @@ impl Popup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_commits_only_after_write_and_updates_parked_edit() {
+        let mut signup = Signup::default();
+        signup.generate(PasswordOptions::default());
+        let mut drafts = vec![];
+        let draft = signup.prepare(&mut drafts, "example.test".into(), "demo".into()).unwrap();
+        let original = draft.password.clone();
+        draft.edit = Some(crate::state::RegistrationEdit {
+            name: "test".into(), username: "user".into(), password: original.to_string(),
+            uri: "https://example.test".into(), folder_id: None,
+        });
+        let next = Zeroizing::new("test-replacement".to_owned());
+        assert!(!write_first(draft, Some(next.clone()), |_| false));
+        assert!(draft.password == original);
+        assert!(draft.edit.as_ref().unwrap().password == *original);
+        assert!(write_first(draft, Some(next.clone()), |v| v == next.as_str()));
+        assert!(draft.password == next);
+        assert!(draft.edit.as_ref().unwrap().password == *next);
+        assert!(write_first(draft, None, |v| v == next.as_str()));
+        assert_eq!(drafts.len(), 1);
+    }
 
     #[test]
     fn rank_distinct_accounts_by_vault_frequency() {

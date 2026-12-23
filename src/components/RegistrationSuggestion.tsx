@@ -27,10 +27,10 @@ interface Props {
 export function RegistrationSuggestion({ id, mode, site, paired, changing, expanded, generation }: Props) {
   const [options, setOptions] = useState(defaults);
   const [open, setOpen] = useState(false);
-  const [revision, setRevision] = useState(0);
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
+  const [beforeRenew, setBeforeRenew] = useState<number>();
   function send(action: string, opts?: PasswordOptions, settings = false) {
     void invoke("popup_action", { id, action, options: opts, index: settings ? 1 : 0 }).catch(() => setError(true));
   }
@@ -38,7 +38,7 @@ export function RegistrationSuggestion({ id, mode, site, paired, changing, expan
     if (mode !== "register" || expanded) return;
     setError(false);
     send("generate", options, open);
-  }, [id, mode, options, open, revision, expanded]);
+  }, [id, mode, options, open, expanded]);
 
   const close = <button title="关闭" aria-label="关闭" className="shrink-0 rounded-md p-1.5 text-fg-muted hover:bg-surface-hover" onClick={() => send("close")}><X className="size-4" /></button>;
   if (expanded && mode === "register") {
@@ -60,7 +60,7 @@ export function RegistrationSuggestion({ id, mode, site, paired, changing, expan
         input.value = "";
       }}>
       <div className="flex items-center justify-between gap-2">
-        <strong className="shrink-0">自己设置密码</strong>
+        <strong className="shrink-0">自定义密码</strong>
         <bdi className="truncate text-fg-muted" title={site}>{site}</bdi>
         <button type="button" aria-label="关闭" onClick={() => send("close")}><X className="size-4" /></button>
       </div>
@@ -84,48 +84,58 @@ export function RegistrationSuggestion({ id, mode, site, paired, changing, expan
   const action = "flex min-w-0 items-center justify-center gap-1.5 text-xs font-medium text-fg hover:bg-surface-hover hover:text-primary-hover";
   const tool = "shrink-0 rounded-md p-1.5 text-fg-muted hover:bg-surface-hover hover:text-fg";
   const title = draft
-    ? complete ? "密码已填入" : mode === "partial" ? "密码未填完整" : "未填入，已留草稿"
-    : error ? "生成失败，请重试" : changing ? "生成并填入新密码" : "使用建议的密码";
+    ? complete ? (beforeRenew !== undefined && beforeRenew !== generation ? "已换用新密码" : "密码已填入") : mode === "partial" ? "密码未填完整" : "填入失败"
+    : error ? "生成失败，点击重试" : changing ? "生成并填入新密码" : "使用建议的密码";
   const detail = draft
-    ? changing ? "网站改密成功后再更新" : "锁库后清除草稿"
-    : error ? "点击右上角重新生成" : `${options.length} 位 · ${paired ? "同时填入确认密码" : "填入后保留草稿"}`;
-  const Icon = draft ? complete ? CircleCheck : CircleAlert : KeyRound;
+    ? complete ? (changing ? "网站改密成功后再更新" : "注册成功后记得保存") : "已保留草稿，请重试"
+    : `${options.length} 位 · ${paired ? "同时填入确认密码" : "随机密码"}`;
+  const saveLabel = changing ? "更新密码" : "保存账号";
+  const Icon = complete ? CircleCheck : CircleAlert;
 
   return <>
     <header className="flex h-9 shrink-0 items-center gap-1 pl-3 pr-1.5 text-fg-muted">
       <Globe className="mr-1 size-3.5 shrink-0" />
       <bdi className="min-w-0 flex-1 truncate font-medium" title={site}>{site}</bdi>
-      {!draft && <>
-        <button title="重新生成" aria-label="重新生成" className={tool} onClick={() => setRevision(v => v + 1)}>
-          <RefreshCw key={revision} className="size-3.5 animate-[spin_300ms_ease-out_1]" />
-        </button>
-        <button title="密码选项" aria-label="密码选项" aria-expanded={open} className={tool + " aria-expanded:bg-primary-soft aria-expanded:text-primary-hover"} onClick={() => setOpen(!open)}>
-          <SlidersHorizontal className="size-3.5" />
-        </button>
-      </>}
+      {!draft && <button title="密码选项" aria-label="密码选项" aria-expanded={open} className={tool + " aria-expanded:bg-primary-soft aria-expanded:text-primary-hover"} onClick={() => setOpen(!open)}>
+        <SlidersHorizontal className="size-3.5" />
+      </button>}
       {close}
     </header>
-    <button disabled={!draft && (!generation || error)} onClick={() => send(draft ? "review" : "apply-signup")}
-      className="group mx-2 flex h-[54px] shrink-0 items-center gap-2 rounded-lg bg-primary-soft px-2.5 text-left hover:ring-1 hover:ring-inset hover:ring-primary/50 disabled:opacity-60">
-      <Icon className={"size-5 shrink-0 " + (draft ? complete ? "text-success" : "text-amber" : "text-primary-hover")} />
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] font-semibold leading-5">{title}</span>
-        <span className="block truncate text-[11px] leading-4 text-fg-muted" title={detail}>{detail}</span>
-      </span>
-      {draft
-        ? <span className="shrink-0 rounded-md bg-primary px-2 py-1.5 font-medium text-primary-fg">{changing ? "核对并更新" : "核对信息"}</span>
-        : <ArrowRight className="size-4 shrink-0 text-primary-hover" />}
-    </button>
+    {draft ? (
+      <div role="status" className="mx-2 flex h-[54px] shrink-0 items-center gap-2.5 rounded-lg bg-surface-muted px-3">
+        <Icon className={"size-5 shrink-0 " + (complete ? "text-success" : "text-amber")} />
+        <div className="min-w-0">
+          <div className="truncate text-[13px] font-semibold leading-5">{title}</div>
+          <div className="truncate text-[11px] leading-4 text-fg-muted">{detail}</div>
+        </div>
+        {!complete && <button className="ml-auto flex shrink-0 items-center gap-1 rounded-md p-1 text-primary-hover hover:bg-surface-hover" onClick={() => send("apply-signup")}><RotateCcw className="size-3.5" />重新填入</button>}
+      </div>
+    ) : (
+      <button disabled={!generation && !error} onClick={() => {
+        if (!error) return send("apply-signup");
+        setError(false);
+        send("generate", options, open);
+      }} className="mx-2 flex h-[54px] shrink-0 items-center gap-2.5 rounded-lg bg-primary-soft px-3 text-left hover:ring-1 hover:ring-inset hover:ring-primary/50 disabled:opacity-60">
+        <KeyRound className="size-5 shrink-0 text-primary-hover" />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[13px] font-semibold leading-5">{title}</span>
+          <span className="block truncate text-[11px] leading-4 text-fg-muted">{detail}</span>
+        </span>
+        <ArrowRight className="size-4 shrink-0 text-primary-hover" />
+      </button>
+    )}
     <div className="mt-1.5 grid h-[34px] shrink-0 grid-cols-2 divide-x border-t bg-surface-muted/50">
       {draft ? <>
-        <button className={action} onClick={() => send("apply-signup")}><RotateCcw className="size-3.5" />{paired ? "重新填入两格" : "重新填入"}</button>
-        <button className={action} onClick={() => send("renew-signup")}><RefreshCw className="size-3.5" />换一个密码</button>
+        <button className={action} onClick={() => { setBeforeRenew(generation); send("renew-signup", options); }}>
+          <RefreshCw key={generation} className="size-3.5 motion-safe:animate-[spin_300ms_ease-out_1]" />换一个密码
+        </button>
+        <button className="flex items-center justify-center gap-1.5 bg-primary font-semibold text-primary-fg hover:brightness-110" onClick={() => send("review")}><Save className="size-3.5" />{saveLabel}</button>
       </> : <>
-        <button className={action} onClick={() => send("custom-password")}><PencilLine className="size-3.5" />自己设置密码</button>
+        <button className={action} onClick={() => send("custom-password")}><PencilLine className="size-3.5" />自定义密码</button>
         <button className={action} onClick={() => send("manual-save")}><Save className="size-3.5" />{changing ? "手动更新" : "手动保存"}</button>
       </>}
     </div>
-    {open && <div className="mt-2 space-y-2 border-t px-3 pt-2">
+    {!draft && open && <div className="mt-2 space-y-2 border-t px-3 pt-2">
       <div className="flex items-center justify-between">
         <span>密码长度</span>
         <div className="flex items-center gap-2">

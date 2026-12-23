@@ -105,10 +105,9 @@ enum Message {
     Step(u32, bool),
     Generate(u32, litewarden_core::password_gen::PasswordOptions, bool),
     CustomPassword(u32),
-    ApplySignup(u32, Option<zeroize::Zeroizing<String>>),
+    ApplySignup(u32, Option<zeroize::Zeroizing<String>>, Option<litewarden_core::password_gen::PasswordOptions>),
     Edited(u32),
     Account(u32, String),
-    RenewSignup(u32),
     Review(u32),
     ManualSave(u32),
     DismissSave,
@@ -164,10 +163,10 @@ pub fn popup_action(
         "generate" => {
             options.is_some_and(|opts| post(Message::Generate(id, opts, index == Some(1))))
         }
-        "renew-signup" => post(Message::RenewSignup(id)),
+        "renew-signup" => options.is_some_and(|opts| post(Message::ApplySignup(id, None, Some(opts)))),
         "account" => account.is_some_and(|v| post(Message::Account(id, v))),
         "custom-password" => post(Message::CustomPassword(id)),
-        "apply-signup" => post(Message::ApplySignup(id, password.map(zeroize::Zeroizing::new))),
+        "apply-signup" => post(Message::ApplySignup(id, password.map(zeroize::Zeroizing::new), None)),
         "manual-save" => post(Message::ManualSave(id)),
         "review" => post(Message::Review(id)),
         "expand" => post(Message::Expand(id)),
@@ -1222,18 +1221,6 @@ fn listen(
                     let _ = window.emit_to(LABEL, EVENT, &p.data);
                 }
             }
-            Ok(Message::RenewSignup(id)) if current == Some(id) => {
-                let Some(p) = active.as_mut() else { continue };
-                if p.signup.draft_id.is_none() || p.validate(&state, &uia).is_err() {
-                    continue;
-                }
-                serial = serial.wrapping_add(1);
-                p.data.id = serial;
-                p.data.mode = "register";
-                p.data.generation = 0;
-                p.signup = signup::Signup::default();
-                let _ = present(&window, p);
-            }
             Ok(Message::CustomPassword(id)) if current == Some(id) => {
                 let Some(p) = active.as_mut() else { continue };
                 if p.data.mode != "register" || p.data.expanded || p.validate(&state, &uia).is_err() {
@@ -1247,7 +1234,7 @@ fn listen(
                     close(&window, &mut active);
                 }
             }
-            Ok(Message::ApplySignup(id, password)) if current == Some(id) => {
+            Ok(Message::ApplySignup(id, password, renew)) if current == Some(id) => {
                 let Some(p) = active.as_mut() else { continue };
                 if p.data.expanded != password.is_some() { continue; }
                 if let Some(secret) = password {
@@ -1268,7 +1255,10 @@ fn listen(
                 if p.data.mode != "register" && p.signup.draft_id.is_none() {
                     continue;
                 }
-                if p.apply_signup(&state, &uia, change_source.as_ref())
+                if renew.is_some() && p.signup.draft_id.is_none() {
+                    continue;
+                }
+                if p.apply_signup(&state, &uia, change_source.as_ref(), renew)
                     .is_none()
                 {
                     crate::diag_log::warn("browser-popup", "注册表单或会话已变化，取消填入");
