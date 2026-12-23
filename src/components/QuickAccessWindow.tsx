@@ -218,6 +218,25 @@ function getBadgeTint(seed: string): string {
   return BADGE_TINTS[Math.abs(hash) % BADGE_TINTS.length];
 }
 
+const quickFilters = [
+  ["all", "全部"],
+  ["password", "密码"],
+  ["passkey", "通行密钥"],
+  [3, "卡片"],
+  [4, "身份"],
+  [2, "笔记"],
+] as const;
+
+type QuickFilter = (typeof quickFilters)[number][0];
+
+function matchesQuickFilter(cipher: VaultCipher, filter: QuickFilter) {
+  if (cipher.deleted) return false;
+  if (filter === "all") return true;
+  if (filter === "password") return cipher.cipherType === 1 && Boolean(cipher.password);
+  if (filter === "passkey") return cipher.cipherType === 1 && cipher.passkeys.length > 0;
+  return cipher.cipherType === filter;
+}
+
 type FillMode = "smart" | "submit" | "username" | "password" | "totp";
 
 const FILL_MODE_LABELS: Record<FillMode, string> = {
@@ -238,7 +257,7 @@ const FILL_ACTIONS = [
 export function QuickAccessWindow() {
   const [ctx, setCtx] = useState<QuickAccessContextDto | null>(null);
   const [query, setQuery] = useState("");
-  const [typeFilter, setTypeFilter] = useState<"all" | 1 | 3 | 4 | 2>("all");
+  const [typeFilter, setTypeFilter] = useState<QuickFilter>("all");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [copyTotpAfter, setCopyTotpAfter] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -443,7 +462,7 @@ export function QuickAccessWindow() {
     if (!ctx || ctx.status !== "unlocked") return [];
     const cipherMap = new Map<string, VaultCipher>();
     for (const c of ctx.ciphers) {
-      cipherMap.set(c.id, c);
+      if (matchesQuickFilter(c, typeFilter)) cipherMap.set(c.id, c);
     }
 
     const rankScoreById = new Map<string, { reason: MatchReason | null; score: number }>();
@@ -464,7 +483,7 @@ export function QuickAccessWindow() {
       const seen = new Set<string>();
       for (const r of ctx.ranked) {
         const cipher = cipherMap.get(r.cipherId);
-        if (!cipher || cipher.deleted) continue;
+        if (!cipher) continue;
         seen.add(cipher.id);
         list.push({
           cipher,
@@ -474,9 +493,9 @@ export function QuickAccessWindow() {
           searchScore: 0,
         });
       }
-      // 把卡片、身份、安全笔记等非登录条目也追加进默认列表（收藏优先），方便不搜索时直接切换浏览
-      const extraCiphers = ctx.ciphers
-        .filter((c) => !c.deleted && !seen.has(c.id))
+      // 追加未参与匹配排序的条目，收藏优先。
+      const extraCiphers = Array.from(cipherMap.values())
+        .filter((c) => !seen.has(c.id))
         .sort(
           (a, b) =>
             Number(b.favorite) - Number(a.favorite) ||
@@ -492,17 +511,12 @@ export function QuickAccessWindow() {
           searchScore: 0,
         });
       }
-      return typeFilter === "all"
-        ? list
-        : list.filter((item) => item.cipher.cipherType === typeFilter);
+      return list;
     }
 
     const qCompact = q.replace(/[\s-]+/g, "");
 
-    // 有搜索词时：覆盖全部未删除条目（登录、卡片、身份、安全笔记）
-    for (const cipher of ctx.ciphers) {
-      if (cipher.deleted) continue;
-      if (typeFilter !== "all" && cipher.cipherType !== typeFilter) continue;
+    for (const cipher of cipherMap.values()) {
       const rankedMeta = rankScoreById.get(cipher.id);
       const primaryHost = extractPrimaryHost(cipher.uris);
       const nameScore = fuzzyMatchScore(q, cipher.name) * 1.3;
@@ -1193,23 +1207,12 @@ export function QuickAccessWindow() {
                   新增
                 </Button>
               </div>
-              <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                {(
-                  [
-                    ["all", "全部"],
-                    [1, "登录"],
-                    [3, "卡片"],
-                    [4, "身份"],
-                    [2, "笔记"],
-                  ] as const
-                ).map(([tVal, label]) => {
+              <div className="mt-2 flex flex-wrap items-center gap-1 pb-0.5">
+                {quickFilters.map(([tVal, label]) => {
                   const allCiphers = ctx?.ciphers ?? [];
-                  const count =
-                    tVal === "all"
-                      ? allCiphers.filter((c) => !c.deleted).length
-                      : allCiphers.filter((c) => !c.deleted && c.cipherType === tVal).length;
-                  if (tVal !== "all" && count === 0) return null;
+                  const count = allCiphers.filter((c) => matchesQuickFilter(c, tVal)).length;
                   const active = typeFilter === tVal;
+                  if (!active && tVal !== "all" && count === 0) return null;
                   return (
                     <button
                       key={String(tVal)}
@@ -1218,7 +1221,7 @@ export function QuickAccessWindow() {
                         setTypeFilter(tVal);
                         setSelectedIndex(0);
                       }}
-                      className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[11px] transition-all cursor-pointer ${
+                      className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-1.5 text-[11px] transition-all cursor-pointer ${
                         active
                           ? "bg-primary/15 font-medium text-primary ring-1 ring-inset ring-primary/30"
                           : "text-fg-muted hover:bg-surface/70 hover:text-fg"
@@ -1305,7 +1308,7 @@ export function QuickAccessWindow() {
                     没有匹配的条目
                   </div>
                 ) : (
-                  orderedItems.slice(0, 60).map((entry, idx) => {
+                  orderedItems.map((entry, idx) => {
                     const selected = idx === selectedIndex;
                     const badge = entry.reason ? REASON_LABELS[entry.reason] : null;
                     const tint = getBadgeTint(entry.primaryHost || entry.cipher.name);
