@@ -59,8 +59,12 @@ export function InlineGeneratorModal({
   const [copied, setCopied] = useState(false);
 
   const [ddgConfig, setDdgConfig] = useState<DdgConfigDto>({ configured: false, username: "" });
+  const [ddgAuthTab, setDdgAuthTab] = useState<"otp" | "token">("otp");
   const [ddgTokenInput, setDdgTokenInput] = useState("");
   const [ddgUserInput, setDdgUserInput] = useState("");
+  const [ddgOtpInput, setDdgOtpInput] = useState("");
+  const [ddgOtpSent, setDdgOtpSent] = useState(false);
+  const [ddgNotice, setDdgNotice] = useState<string | null>(null);
   const [ddgBusy, setDdgBusy] = useState(false);
 
   const runGenerate = useCallback(
@@ -192,11 +196,49 @@ export function InlineGeneratorModal({
   const handleSaveDdgToken = async () => {
     if (!ddgTokenInput.trim()) return;
     setDdgBusy(true);
+    setDdgNotice(null);
     setError(null);
     try {
       const cfg = await api.duckduckgoSaveToken(ddgTokenInput, ddgUserInput || undefined);
       setDdgConfig(cfg);
       setDdgTokenInput("");
+      const alias = await api.duckduckgoGenerateAlias();
+      setGenerated(alias);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDdgBusy(false);
+    }
+  };
+
+  const handleRequestDdgOtp = async () => {
+    if (!ddgUserInput.trim()) return;
+    setDdgBusy(true);
+    setDdgNotice(null);
+    setError(null);
+    try {
+      const user = await api.duckduckgoRequestOtp(ddgUserInput);
+      setDdgUserInput(user);
+      setDdgOtpSent(true);
+      setDdgNotice(`验证码已发送至 ${user}@duck.com 转发邮箱`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDdgBusy(false);
+    }
+  };
+
+  const handleVerifyDdgOtp = async () => {
+    if (!ddgUserInput.trim() || !ddgOtpInput.trim()) return;
+    setDdgBusy(true);
+    setDdgNotice(null);
+    setError(null);
+    try {
+      const cfg = await api.duckduckgoVerifyOtp(ddgUserInput, ddgOtpInput);
+      setDdgConfig(cfg);
+      setDdgOtpInput("");
+      setDdgOtpSent(false);
+      setDdgNotice(null);
       const alias = await api.duckduckgoGenerateAlias();
       setGenerated(alias);
     } catch (err) {
@@ -494,8 +536,31 @@ export function InlineGeneratorModal({
                 </div>
               ) : (
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-fg">配置 DuckDuckGo API Token</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="inline-flex rounded-md border border-border bg-surface p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => { setDdgAuthTab("otp"); setError(null); }}
+                        className={`rounded px-2 py-0.5 transition-colors cursor-pointer ${
+                          ddgAuthTab === "otp"
+                            ? "bg-primary text-white font-medium"
+                            : "text-fg-muted hover:text-fg"
+                        }`}
+                      >
+                        验证码登录
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setDdgAuthTab("token"); setError(null); }}
+                        className={`rounded px-2 py-0.5 transition-colors cursor-pointer ${
+                          ddgAuthTab === "token"
+                            ? "bg-primary text-white font-medium"
+                            : "text-fg-muted hover:text-fg"
+                        }`}
+                      >
+                        粘贴 Token
+                      </button>
+                    </div>
                     <button
                       type="button"
                       onClick={() => void api.openExternalUrl("https://duckduckgo.com/email/")}
@@ -505,29 +570,72 @@ export function InlineGeneratorModal({
                       <ExternalLink className="h-3 w-3" />
                     </button>
                   </div>
-                  <Input
-                    value={ddgUserInput}
-                    onChange={(e) => setDdgUserInput(e.target.value)}
-                    placeholder="可选：DuckDuckGo 用户名"
-                    className="h-8 text-xs"
-                  />
-                  <Input
-                    type="password"
-                    value={ddgTokenInput}
-                    onChange={(e) => setDdgTokenInput(e.target.value)}
-                    placeholder="粘贴纯 DuckDuckGo Bearer Token"
-                    className="h-8 font-mono text-xs"
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={ddgBusy || !ddgTokenInput.trim()}
-                    onClick={() => void handleSaveDdgToken()}
-                    className="w-full"
-                  >
-                    {ddgBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                    保存并生成转发邮箱
-                  </Button>
+
+                  {ddgAuthTab === "otp" ? (
+                    <div className="space-y-2">
+                      <div className="flex gap-1.5">
+                        <Input
+                          value={ddgUserInput}
+                          onChange={(e) => setDdgUserInput(e.target.value)}
+                          placeholder="DuckDuckGo 用户名"
+                          className="h-8 text-xs"
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={ddgBusy || !ddgUserInput.trim()}
+                          onClick={() => void handleRequestDdgOtp()}
+                          className="shrink-0"
+                        >
+                          {ddgOtpSent ? "重发" : "发验证码"}
+                        </Button>
+                      </div>
+                      <Input
+                        value={ddgOtpInput}
+                        onChange={(e) => setDdgOtpInput(e.target.value)}
+                        placeholder="粘贴邮件里的英文口令"
+                        className="h-8 font-mono text-xs"
+                      />
+                      {ddgNotice && <div className="text-[11px] text-emerald-500">{ddgNotice}</div>}
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={ddgBusy || !ddgUserInput.trim() || !ddgOtpInput.trim()}
+                        onClick={() => void handleVerifyDdgOtp()}
+                        className="w-full"
+                      >
+                        {ddgBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                        验证并生成转发邮箱
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <Input
+                        value={ddgUserInput}
+                        onChange={(e) => setDdgUserInput(e.target.value)}
+                        placeholder="可选：DuckDuckGo 用户名"
+                        className="h-8 text-xs"
+                      />
+                      <Input
+                        type="password"
+                        value={ddgTokenInput}
+                        onChange={(e) => setDdgTokenInput(e.target.value)}
+                        placeholder="粘贴纯 DuckDuckGo Bearer Token"
+                        className="h-8 font-mono text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={ddgBusy || !ddgTokenInput.trim()}
+                        onClick={() => void handleSaveDdgToken()}
+                        className="w-full"
+                      >
+                        {ddgBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                        保存并生成转发邮箱
+                      </Button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

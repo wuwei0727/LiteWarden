@@ -115,7 +115,8 @@ use litewarden_core::models::{CipherWriteInput, VaultCipher};
 use litewarden_core::passkey::PasskeySelfTestResult;
 use litewarden_core::password_gen::{
     PassphraseOptions, PasswordOptions, PinOptions, duckduckgo_generate_alias,
-    generate_passphrase, generate_password, generate_pin, normalize_ddg_token,
+    duckduckgo_request_otp, duckduckgo_verify_otp, generate_passphrase, generate_password,
+    generate_pin, normalize_ddg_token,
 };
 use litewarden_core::pin::PinPolicy;
 use litewarden_core::totp::{TotpCode, generate_totp_now};
@@ -2232,6 +2233,31 @@ fn duckduckgo_clear_config(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn duckduckgo_request_otp_cmd(username: String) -> Result<String, String> {
+    duckduckgo_request_otp(&username).await
+}
+
+#[tauri::command]
+async fn duckduckgo_verify_otp_cmd(
+    state: State<'_, AppState>,
+    username: String,
+    otp: String,
+) -> Result<DdgConfigDto, String> {
+    let (clean_user, clean_token) = duckduckgo_verify_otp(&username, &otp).await?;
+    let store = state.open_store()?;
+    store
+        .set_setting("ddg_email_token", &clean_token)
+        .map_err(|e| format!("保存 DuckDuckGo Token 失败: {e}"))?;
+    store
+        .set_setting("ddg_email_username", &clean_user)
+        .map_err(|e| format!("保存 DuckDuckGo 用户名失败: {e}"))?;
+    Ok(DdgConfigDto {
+        configured: true,
+        username: clean_user,
+    })
+}
+
+#[tauri::command]
 async fn duckduckgo_generate_alias_cmd(state: State<'_, AppState>) -> Result<String, String> {
     let token = {
         let store = state.open_store()?;
@@ -3513,6 +3539,8 @@ pub fn run() {
             duckduckgo_get_config,
             duckduckgo_save_token,
             duckduckgo_clear_config,
+            duckduckgo_request_otp_cmd,
+            duckduckgo_verify_otp_cmd,
             duckduckgo_generate_alias_cmd,
             open_external_url,
             copy_secret,

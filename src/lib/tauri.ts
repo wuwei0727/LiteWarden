@@ -589,6 +589,10 @@ export const api = {
   duckduckgoGetConfig: () => invoke<DdgConfigDto>("duckduckgo_get_config"),
   duckduckgoSaveToken: (token: string, username?: string) =>
     invoke<DdgConfigDto>("duckduckgo_save_token", { token, username }),
+  duckduckgoRequestOtp: (username: string) =>
+    invoke<string>("duckduckgo_request_otp_cmd", { username }),
+  duckduckgoVerifyOtp: (username: string, otp: string) =>
+    invoke<DdgConfigDto>("duckduckgo_verify_otp_cmd", { username, otp }),
   duckduckgoClearConfig: () => invoke<void>("duckduckgo_clear_config"),
   duckduckgoGenerateAlias: () => invoke<string>("duckduckgo_generate_alias_cmd"),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),

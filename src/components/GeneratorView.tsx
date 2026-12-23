@@ -158,7 +158,10 @@ export function GeneratorView({
 
   // DuckDuckGo 状态
   const [ddgConfig, setDdgConfig] = useState<DdgConfigDto>({ configured: false, username: "" });
+  const [ddgAuthTab, setDdgAuthTab] = useState<"otp" | "token">("otp");
   const [ddgUserInput, setDdgUserInput] = useState("");
+  const [ddgOtpInput, setDdgOtpInput] = useState("");
+  const [ddgOtpSent, setDdgOtpSent] = useState(false);
   const [ddgTokenInput, setDdgTokenInput] = useState("");
   const [ddgBusy, setDdgBusy] = useState(false);
   const [ddgNotice, setDdgNotice] = useState<string | null>(null);
@@ -665,71 +668,177 @@ export function GeneratorView({
                 ) : (
                   <div className="space-y-3 rounded-lg border border-border bg-surface-muted/30 p-3">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-fg">配置 DuckDuckGo API Token</span>
+                      <div className="inline-flex rounded-md border border-border bg-surface p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => { setDdgAuthTab("otp"); setErrorMsg(null); }}
+                          className={`rounded px-2 py-0.5 transition-colors cursor-pointer ${
+                            ddgAuthTab === "otp"
+                              ? "bg-primary text-white font-medium"
+                              : "text-fg-muted hover:text-fg"
+                          }`}
+                        >
+                          邮箱验证码登录（推荐）
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setDdgAuthTab("token"); setErrorMsg(null); }}
+                          className={`rounded px-2 py-0.5 transition-colors cursor-pointer ${
+                            ddgAuthTab === "token"
+                              ? "bg-primary text-white font-medium"
+                              : "text-fg-muted hover:text-fg"
+                          }`}
+                        >
+                          手动粘贴 Token
+                        </button>
+                      </div>
                       <button
                         type="button"
                         onClick={() => void api.openExternalUrl("https://duckduckgo.com/email/")}
                         className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline cursor-pointer"
                       >
-                        打开 DuckDuckGo 官网
+                        打开官网
                         <ExternalLink className="h-3 w-3" />
                       </button>
                     </div>
 
-                    <div className="rounded bg-surface px-2.5 py-2 text-[11px] text-fg-muted space-y-1">
-                      <div>1. 点击右上角「打开 DuckDuckGo 官网」先登录你的 @duck.com 账号；</div>
-                      <div>2. 按 F12 打开网络面板，点击生成私有地址，复制请求头中的 <span className="font-mono text-fg">Authorization: Bearer ...</span> 令牌；</div>
-                      <div>3. 粘贴到下方保存后即可在本软件内无限一键生成。</div>
-                    </div>
+                    {ddgAuthTab === "otp" ? (
+                      <div className="space-y-2.5">
+                        <div className="rounded bg-surface px-2.5 py-2 text-[11px] text-fg-muted space-y-1">
+                          <div>直接通过邮箱一次性口令获取独立长效 Token，不会因浏览器清理或退出而失效：</div>
+                          <div>1. 输入你的 <span className="font-mono text-fg">@duck.com</span> 用户名并发送验证码；</div>
+                          <div>2. 将转发邮箱收到的英文单词口令粘贴到下方即可完成授权。</div>
+                        </div>
 
-                    <div className="space-y-2">
-                      <Input
-                        value={ddgUserInput}
-                        onChange={(e) => setDdgUserInput(e.target.value)}
-                        placeholder="可选：备注你的 DuckDuckGo 用户名"
-                        className="h-8 text-xs"
-                      />
-                      <div className="flex gap-2">
-                        <Input
-                          type="password"
-                          value={ddgTokenInput}
-                          onChange={(e) => setDdgTokenInput(e.target.value)}
-                          placeholder="粘贴 DuckDuckGo Bearer Token"
-                          className="h-8 text-xs font-mono"
-                        />
-                        <Button
-                          size="sm"
-                          disabled={busy || ddgBusy || !ddgTokenInput.trim()}
-                          onClick={async () => {
-                            setDdgBusy(true);
-                            setDdgNotice(null);
-                            setErrorMsg(null);
-                            const request = ++generation.current;
-                            try {
-                              const cfg = await api.duckduckgoSaveToken(
-                                ddgTokenInput,
-                                ddgUserInput || undefined,
-                              );
-                              setDdgConfig(cfg);
-                              setDdgTokenInput("");
-                              if (request !== generation.current) return;
-                              setDdgNotice("Token 已保存，正在生成转发邮箱...");
-                              const alias = await api.duckduckgoGenerateAlias();
-                              if (request !== generation.current) return;
+                        <div className="flex gap-2">
+                          <Input
+                            value={ddgUserInput}
+                            onChange={(e) => setDdgUserInput(e.target.value)}
+                            placeholder="DuckDuckGo 用户名（如 3193162647）"
+                            className="h-8 text-xs"
+                          />
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="shrink-0"
+                            disabled={busy || ddgBusy || !ddgUserInput.trim()}
+                            onClick={async () => {
+                              setDdgBusy(true);
                               setDdgNotice(null);
-                              setGenerated(alias);
-                              pushHistory("duckduckgo", alias);
-                            } catch (err) {
-                              if (request === generation.current) { setDdgNotice(null); setErrorMsg(String(err)); }
-                            } finally {
-                              setDdgBusy(false);
-                            }
-                          }}
-                        >
-                          保存
-                        </Button>
+                              setErrorMsg(null);
+                              try {
+                                const user = await api.duckduckgoRequestOtp(ddgUserInput);
+                                setDdgUserInput(user);
+                                setDdgOtpSent(true);
+                                setDdgNotice(`验证码已发送至 ${user}@duck.com 对应的转发邮箱，请查收`);
+                              } catch (err) {
+                                setErrorMsg(String(err));
+                              } finally {
+                                setDdgBusy(false);
+                              }
+                            }}
+                          >
+                            {ddgOtpSent ? "重新发送" : "发送验证码"}
+                          </Button>
+                        </div>
+
+                        <div className="flex gap-2">
+                          <Input
+                            value={ddgOtpInput}
+                            onChange={(e) => setDdgOtpInput(e.target.value)}
+                            placeholder="粘贴邮件中的英文口令（如 word1 word2 ...）"
+                            className="h-8 text-xs font-mono"
+                          />
+                          <Button
+                            size="sm"
+                            className="shrink-0"
+                            disabled={busy || ddgBusy || !ddgUserInput.trim() || !ddgOtpInput.trim()}
+                            onClick={async () => {
+                              setDdgBusy(true);
+                              setDdgNotice(null);
+                              setErrorMsg(null);
+                              const request = ++generation.current;
+                              try {
+                                const cfg = await api.duckduckgoVerifyOtp(ddgUserInput, ddgOtpInput);
+                                setDdgConfig(cfg);
+                                setDdgOtpInput("");
+                                setDdgOtpSent(false);
+                                if (request !== generation.current) return;
+                                setDdgNotice("授权成功，正在生成转发邮箱...");
+                                const alias = await api.duckduckgoGenerateAlias();
+                                if (request !== generation.current) return;
+                                setDdgNotice(null);
+                                setGenerated(alias);
+                                pushHistory("duckduckgo", alias);
+                              } catch (err) {
+                                if (request === generation.current) { setDdgNotice(null); setErrorMsg(String(err)); }
+                              } finally {
+                                setDdgBusy(false);
+                              }
+                            }}
+                          >
+                            验证并绑定
+                          </Button>
+                        </div>
                       </div>
-                    </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <div className="rounded bg-surface px-2.5 py-2 text-[11px] text-fg-muted space-y-1">
+                          <div>1. 点击右上角「打开官网」先登录你的 @duck.com 账号；</div>
+                          <div>2. 按 F12 打开网络面板，点击生成私有地址，复制请求头中的 <span className="font-mono text-fg">Authorization: Bearer ...</span> 令牌；</div>
+                          <div>3. 粘贴到下方保存后即可在本软件内无限一键生成。</div>
+                        </div>
+
+                        <div className="space-y-2">
+                          <Input
+                            value={ddgUserInput}
+                            onChange={(e) => setDdgUserInput(e.target.value)}
+                            placeholder="可选：备注你的 DuckDuckGo 用户名"
+                            className="h-8 text-xs"
+                          />
+                          <div className="flex gap-2">
+                            <Input
+                              type="password"
+                              value={ddgTokenInput}
+                              onChange={(e) => setDdgTokenInput(e.target.value)}
+                              placeholder="粘贴 DuckDuckGo Bearer Token"
+                              className="h-8 text-xs font-mono"
+                            />
+                            <Button
+                              size="sm"
+                              disabled={busy || ddgBusy || !ddgTokenInput.trim()}
+                              onClick={async () => {
+                                setDdgBusy(true);
+                                setDdgNotice(null);
+                                setErrorMsg(null);
+                                const request = ++generation.current;
+                                try {
+                                  const cfg = await api.duckduckgoSaveToken(
+                                    ddgTokenInput,
+                                    ddgUserInput || undefined,
+                                  );
+                                  setDdgConfig(cfg);
+                                  setDdgTokenInput("");
+                                  if (request !== generation.current) return;
+                                  setDdgNotice("Token 已保存，正在生成转发邮箱...");
+                                  const alias = await api.duckduckgoGenerateAlias();
+                                  if (request !== generation.current) return;
+                                  setDdgNotice(null);
+                                  setGenerated(alias);
+                                  pushHistory("duckduckgo", alias);
+                                } catch (err) {
+                                  if (request === generation.current) { setDdgNotice(null); setErrorMsg(String(err)); }
+                                } finally {
+                                  setDdgBusy(false);
+                                }
+                              }}
+                            >
+                              保存
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 

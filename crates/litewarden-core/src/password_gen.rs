@@ -254,9 +254,26 @@ const PASSPHRASE_WORDS: &[&str] = &[
 fn ddg_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent("LiteWarden/0.1.0")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()
         .map_err(|e| format!("初始化网络客户端失败: {e}"))
+}
+
+/// 清洗 DuckDuckGo 用户名（去掉首尾空白与 @duck.com 后缀）
+pub fn normalize_ddg_username(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let user = trimmed
+        .strip_suffix("@duck.com")
+        .or_else(|| trimmed.strip_suffix("@DUCK.COM"))
+        .unwrap_or(trimmed)
+        .trim();
+    if user.is_empty() {
+        return Err("请输入 DuckDuckGo 用户名（不含 @duck.com 也可）".into());
+    }
+    if user.contains('@') || !user.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+        return Err("DuckDuckGo 用户名格式无效，仅支持字母、数字、点、下划线和连字符".into());
+    }
+    Ok(user.to_string())
 }
 
 /// 清洗并校验 DuckDuckGo Bearer Token（剥离大小写前缀、首尾空白，拦截换行或非法字符）
@@ -327,6 +344,108 @@ pub async fn duckduckgo_generate_alias(token: &str) -> Result<String, String> {
     }
 }
 
+/// 向 DuckDuckGo Email Protection 发送一次性邮箱登录口令（OTP）
+pub async fn duckduckgo_request_otp(username: &str) -> Result<String, String> {
+    let clean_user = normalize_ddg_username(username)?;
+    let client = ddg_http_client()?;
+    let resp = client
+        .get("https://quack.duckduckgo.com/api/auth/loginlink")
+        .query(&[("user", clean_user.as_str())])
+        .send()
+        .await
+        .map_err(alias_network_error)?;
+
+    let status = resp.status();
+    match status.as_u16() {
+        400 | 404 => return Err("用户名不存在或格式不正确，请检查你的 @duck.com 用户名".into()),
+        429 => return Err("发送验证码过于频繁，请稍后重试".into()),
+        500..=599 => return Err("DuckDuckGo 暂时不可用，请稍后重试".into()),
+        _ if !status.is_success() => {
+            return Err(format!("发送验证码失败（HTTP {}）", status.as_u16()))
+        }
+        _ => {}
+    }
+
+    Ok(clean_user)
+}
+
+/// 使用邮箱收到的 OTP 口令换取 DuckDuckGo 长效访问 Token，返回 (用户名, Token)
+pub async fn duckduckgo_verify_otp(username: &str, otp: &str) -> Result<(String, String), String> {
+    let clean_user = normalize_ddg_username(username)?;
+    let normalized_otp = otp
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized_otp.is_empty() {
+        return Err("请输入邮箱收到的一次性口令（OTP）".into());
+    }
+
+    let client = ddg_http_client()?;
+    let resp = client
+        .get("https://quack.duckduckgo.com/api/auth/login")
+        .query(&[("otp", normalized_otp.as_str()), ("user", clean_user.as_str())])
+        .send()
+        .await
+        .map_err(alias_network_error)?;
+
+    let status = resp.status();
+    match status.as_u16() {
+        401 | 403 => return Err("验证码无效或已过期，请重新发送后重试".into()),
+        429 => return Err("验证过于频繁，请稍后重试".into()),
+        500..=599 => return Err("DuckDuckGo 暂时不可用，请稍后重试".into()),
+        _ if !status.is_success() => {
+            return Err(format!("验证登录失败（HTTP {}）", status.as_u16()))
+        }
+        _ => {}
+    }
+
+    let login_json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "DuckDuckGo 登录响应格式异常，请稍后重试")?;
+    let login_token = login_json
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "DuckDuckGo 未返回有效登录 Token".to_string())?
+        .to_string();
+
+    // 优先通过 dashboard 接口提取长效 access_token，若未返回则回退为登录 Token
+    let mut final_token = login_token.clone();
+    let mut final_user = clean_user.clone();
+    if let Ok(dash_resp) = client
+        .get("https://quack.duckduckgo.com/api/email/dashboard")
+        .bearer_auth(&login_token)
+        .send()
+        .await
+    {
+        if dash_resp.status().is_success() {
+            if let Ok(dash_json) = dash_resp.json::<serde_json::Value>().await {
+                if let Some(access) = dash_json
+                    .pointer("/user/access_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    final_token = access.to_string();
+                }
+                if let Some(u) = dash_json
+                    .pointer("/user/username")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    final_user = u.to_string();
+                }
+            }
+        }
+    }
+
+    let clean_token = normalize_ddg_token(&final_token)?;
+    Ok((final_user, clean_token))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +494,13 @@ mod tests {
         assert!(normalize_ddg_token("   ").is_err());
         assert!(normalize_ddg_token("abc\ndef").is_err());
         assert!(normalize_ddg_token("abc def").is_err());
+    }
+
+    #[test]
+    fn normalizes_ddg_username() {
+        assert_eq!(normalize_ddg_username("  3193162647@duck.com ").unwrap(), "3193162647");
+        assert_eq!(normalize_ddg_username("alice_01").unwrap(), "alice_01");
+        assert!(normalize_ddg_username("   ").is_err());
+        assert!(normalize_ddg_username("foo@gmail.com").is_err());
     }
 }
