@@ -51,7 +51,7 @@ pub(super) fn related_login_uri(cipher: &VaultCipher, page: &tauri::Url) -> bool
     page.domain().is_some_and(|d| d.contains('.')) && related_depth(cipher, &[(&host, &base)]) > 0
 }
 
-fn search_rank(kind: Match, depth: usize, favorite: bool) -> (u8, Reverse<usize>, Match, bool) {
+pub(super) fn search_rank(kind: Match, depth: usize, favorite: bool) -> (u8, Reverse<usize>, Match, bool) {
     let group = match kind {
         Match::Manual | Match::Smart(_) if depth > 0 => 1,
         Match::Smart(_) => 2,
@@ -69,6 +69,33 @@ fn scope(page: &tauri::Url, input: &tauri::Url) -> String {
     )
 }
 
+// 快捷窗只有顶层地址，不能借用跨域嵌入页或其他端口的历史。
+pub(crate) fn quick_scope(target: &litewarden_core::matcher::TargetWindowInfo) -> Option<String> {
+    if !target.is_browser { return None; }
+    let url = tauri::Url::parse(target.browser_url.as_deref()?).ok()?;
+    (url.scheme() == "https" && url.host().is_some()
+        && url.username().is_empty() && url.password().is_none()).then(|| scope(&url, &url))
+}
+
+pub(crate) fn rank_quick(
+    ranked: &mut [litewarden_core::matcher::RankedCandidate],
+    rows: Vec<(String, u64)>,
+) {
+    if rows.is_empty() { return; }
+    let usage = Usage::from_rows(rows);
+    // 只重排已有推荐，保留原本的匹配限制、序列和同分顺序。
+    ranked.sort_by_key(|r| r.reason.map(|_| usage.rank(&r.cipher_id)).unwrap_or((2, Reverse(0), 0)));
+}
+
+pub(super) fn remember_quick(state: &AppState, step: &totp::QuickStep) {
+    if !state.session.try_lock().is_ok_and(|s| s.as_ref().is_some_and(|s| s.session_id == step.session)) {
+        return;
+    }
+    if let Ok(store) = state.open_store() {
+        let _ = store.record_popup_usage(&scope(&step.page, &step.page), &step.id);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Usage(std::collections::HashMap<String, (usize, u64)>);
 
@@ -80,6 +107,10 @@ impl Usage {
             .ok()
             .and_then(|s| s.popup_usage(&key).ok())
             .unwrap_or_default();
+        Self::from_rows(rows)
+    }
+
+    fn from_rows(rows: Vec<(String, u64)>) -> Self {
         Self(
             rows.into_iter()
                 .enumerate()
@@ -122,8 +153,41 @@ fn related(domains: &[(String, String)], cipher: &VaultCipher) -> usize {
     related_depth(cipher, &sites)
 }
 
-pub(super) fn learned_related(target: &Target, cipher: &VaultCipher) -> bool {
-    target.page.origin() == target.input_page.origin() && related(&domains(target), cipher) > 0
+// 只作为用户点选的相关账号，不升级为改密或动态码的直接匹配。
+fn saved_parent(cipher: &VaultCipher, page: &tauri::Url) -> bool {
+    let Some(host) = page.domain() else { return false };
+    if page.scheme() != "https" || !page.username().is_empty() || page.password().is_some() {
+        return false;
+    }
+    let Some(base) = psl::domain_str(host) else { return false };
+    let matches = |uri: &str| {
+        let raw = uri.trim();
+        let saved = if raw.contains("://") {
+            tauri::Url::parse(raw)
+        } else {
+            tauri::Url::parse(&format!("https://{raw}"))
+        };
+        let Ok(saved) = saved else { return false };
+        let Some(parent) = saved.domain() else { return false };
+        saved.scheme() == "https"
+            && saved.username().is_empty()
+            && saved.password().is_none()
+            && saved.port() == page.port()
+            && psl::domain_str(parent) == Some(base)
+            && (host == parent || host.strip_suffix(parent).is_some_and(|s| s.ends_with('.')))
+    };
+    if cipher.uri_entries.is_empty() {
+        cipher.uris.iter().any(|uri| matches(uri))
+    } else {
+        cipher.uri_entries.iter().any(|e| {
+            matches!(e.match_type, None | Some(0)) && matches(&e.uri)
+        })
+    }
+}
+
+pub(super) fn suggest_related(target: &Target, cipher: &VaultCipher, used: bool) -> bool {
+    target.page.origin() == target.input_page.origin()
+        && (saved_parent(cipher, &target.input_page) || (used && related(&domains(target), cipher) > 0))
 }
 
 impl Popup {
@@ -266,6 +330,10 @@ impl Popup {
         candidates.sort_by_key(|(rank, _)| *rank);
         self.data.rows = candidates.into_iter().map(|(_, row)| row).collect();
         drop(guard);
+        self.focus_panel(window)
+    }
+
+    pub(super) fn focus_panel(&mut self, window: &WebviewWindow) -> Result<(), &'static str> {
         self.data.expanded = true;
         self.data.selected = None;
         ACTIVE_HWND.store(0, Ordering::Release);
@@ -330,9 +398,14 @@ impl Popup {
         uia: &IUIAutomation,
         window: &WebviewWindow,
     ) -> Result<(), &'static str> {
-        if self.compact_login() {
+        if self.data.expanded {
+            self.keep_visible(state, uia, window)?;
+        } else {
             self.check_session(state)?;
             let control = self.target.display_focus(uia)?;
+            if control.is_some() && !self.compact_login() {
+                return Err("输入焦点已变化");
+            }
             if let Some(kind) = control {
                 ACTIVE_HWND.store(0, Ordering::Release);
                 if self.focus_gap.is_none() {
@@ -345,8 +418,27 @@ impl Popup {
             if !retain_display(&mut self.focus_gap, Instant::now(), control) {
                 return Err("原登录框失焦超时");
             }
-        } else {
-            self.keep_visible(state, uia, window)?;
+            if control.is_none() {
+                // 重新计算布局也会访问 UIA，布局完成后的复核同样允许短暂读不到坐标。
+                let mut next_layout = None;
+                let sample = self.target.sample_rect(uia).and_then(|()| {
+                    if self.layout.needs_reposition(self.target.rect) {
+                        next_layout = Some(self.target.layout(uia));
+                        self.target.refresh_display_rect(uia)?;
+                    }
+                    Ok(())
+                });
+                if !display_rect_ready(&mut self.rect_gap, Instant::now(), sample)? {
+                    ACTIVE_HWND.store(0, Ordering::Release);
+                    return Ok(());
+                }
+                if let Some(layout) = next_layout {
+                    self.layout = layout;
+                    show_panel(window, &self.data, &self.layout, self.target.rect,
+                        self.target.hwnd.0 as isize, Some(self), true)
+                        .ok_or("建议窗口重新定位失败")?;
+                }
+            }
         }
         ACTIVE_HWND.store(
             if self.data.expanded || self.focus_gap.is_some() {
@@ -410,6 +502,25 @@ impl Popup {
     }
 }
 
+fn display_rect_ready(
+    since: &mut Option<Instant>,
+    now: Instant,
+    sample: Result<(), &'static str>,
+) -> Result<bool, &'static str> {
+    match sample {
+        Ok(()) => {
+            *since = None;
+            Ok(true)
+        }
+        Err(reason) if transient_rect(reason)
+            && now.duration_since(*since.get_or_insert(now)) < Duration::from_millis(400) =>
+        {
+            Ok(false)
+        }
+        Err(reason) => Err(reason),
+    }
+}
+
 fn retain_display(since: &mut Option<Instant>, now: Instant, control: Option<i32>) -> bool {
     let Some(kind) = control else {
         *since = None;
@@ -442,6 +553,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn motion_is_measured_from_last_layout_not_last_sample() {
+        let field = RECT { right: 240, bottom: 40, ..RECT::default() };
+        let layout = Layout::new(field, None, vec![]);
+        for dy in 0..=8 {
+            let rect = RECT { top: dy, bottom: 40 + dy, ..field };
+            assert_eq!(layout.needs_reposition(rect), dy > 3);
+        }
+        assert!(layout.needs_reposition(RECT { left: -10, ..field }));
+    }
+
+    #[test]
+    fn only_missing_geometry_gets_a_bounded_display_grace_period() {
+        let now = Instant::now();
+        let mut gap = None;
+        let missing = Err("无法读取输入框位置");
+        assert_eq!(display_rect_ready(&mut gap, now, missing), Ok(false));
+        assert!(display_rect_ready(&mut gap, now, Err("原文档已变化")).is_err());
+        assert_eq!(display_rect_ready(&mut gap, now, Ok(())), Ok(true));
+        assert_eq!(gap, None);
+        assert_eq!(display_rect_ready(&mut gap, now, missing), Ok(false));
+        assert!(display_rect_ready(&mut gap, now + Duration::from_millis(400), missing).is_err());
+    }
+
+    #[test]
+    fn retries_stop_after_two_probes_and_never_retry_source_changes() {
+        assert!(probe_retry("输入框位置无效", 0).is_some());
+        assert!(probe_retry("无法读取输入框位置", 1).is_some());
+        assert!(probe_retry("无法读取输入框位置", 2).is_none());
+        assert!(probe_retry("输入焦点已变化", 0).is_none());
+        assert!(probe_retry("地址栏与页面不一致", 0).is_none());
+    }
+
+    #[test]
     fn focus_must_stabilize_again_after_interruption_or_movement() {
         let a = RECT {
             right: 100,
@@ -469,6 +613,19 @@ mod tests {
         assert!(retain_display(&mut gap, at(910), list));
         assert!(retain_display(&mut gap, at(5000), list));
         assert!(!retain_display(&mut gap, at(5910), list));
+    }
+
+    #[test]
+    fn quick_history_preserves_unmatched_and_orders_recommended_accounts() {
+        use litewarden_core::matcher::{RankedCandidate, MatchReason};
+        let mut ranked = ["a", "b", "c", "excluded"].map(|id| RankedCandidate {
+            cipher_id: id.into(),
+            score: 900,
+            matched_sequence: None,
+            reason: (id != "excluded").then_some(MatchReason::DomainMatch),
+        });
+        rank_quick(&mut ranked, vec![("c".into(), 1), ("b".into(), 4), ("excluded".into(), 9)]);
+        assert_eq!(ranked.map(|r| r.cipher_id), ["c", "b", "a", "excluded"]);
     }
 
     #[test]
@@ -528,6 +685,37 @@ mod tests {
             "uris": ["https://login.example.org/path?code=secret", "https://login.example.org", "androidapp://example", "other.example.org"],
             "desktopRules": [], "passkeys": [], "fields": []
         })).unwrap()
+    }
+
+    #[test]
+    fn first_visit_accepts_saved_parent_but_not_siblings_or_public_suffixes() {
+        let mut cipher = example();
+        for (host, uri, expected) in [
+            ("accounts.example.org", "example.org", true),
+            ("accounts.example.org", "accounts.example.org", true),
+            ("accounts.example.org", "https://example.org/login", true),
+            ("accounts.example.org", "https://other.example.org", false),
+            ("accounts.example.org", "http://example.org", false),
+            ("accounts.example.org", "https://user@example.org", false),
+            ("accounts.example.org", "example.org:8443", false),
+            ("notexample.org", "example.org", false),
+            ("tenant.github.io", "github.io", false),
+            ("login.example.co.uk", "co.uk", false),
+            ("login.example.co.uk", "example.co.uk", true),
+        ] {
+            let page = tauri::Url::parse(&format!("https://{host}/login")).unwrap();
+            cipher.uris = vec![uri.into()];
+            assert_eq!(saved_parent(&cipher, &page), expected, "{host} {uri}");
+        }
+        let page = tauri::Url::parse("https://accounts.example.org").unwrap();
+        cipher.uris = vec!["example.org".into()];
+        for rule in 0..=5 {
+            cipher.uri_entries = vec![litewarden_core::models::VaultUri {
+                uri: "example.org".into(),
+                match_type: Some(rule),
+            }];
+            assert_eq!(saved_parent(&cipher, &page), rule == 0);
+        }
     }
 
     #[test]

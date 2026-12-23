@@ -5,7 +5,7 @@ import { Check, Eye, EyeOff, Folder, LoaderCircle, Pencil, ShieldCheck, X } from
 import type { VaultFolder } from "@/lib/tauri";
 
 type Edit = { name: string; username: string; password: string; uri: string; folderId: string | null };
-type Review = { edit: Edit; account: string; folders: VaultFolder[]; partial: boolean; edited: boolean };
+type Review = { manualChange: boolean; edit: Edit; account: string; folders: VaultFolder[]; partial: boolean; edited: boolean; users: string[]; originalOrigin: string | null };
 type Match = { id: string; name: string; folderId: string | null; revision: string | null };
 function request<T = void>(op: string, id: string, extra = {}) {
   return invoke<T>("login_save", { request: { op, id, ...extra } });
@@ -133,8 +133,13 @@ function ReviewPanel({ id, done }: { id: string; done: () => void }) {
     if ("folderId" in patch) setCustomFolder(true);
     setEdit(v => v && { ...v, ...patch });
   }
-  let host = "";
-  try { host = new URL(edit.uri).host; } catch { /* 编辑中的网址 */ }
+  let host = "", origin = "";
+  try {
+    const url = new URL(edit.uri);
+    host = url.host;
+    origin = url.origin;
+  } catch { /* 编辑中的网址 */ }
+  const users = origin === review.originalOrigin ? review.users : [];
   const ready = !!(matches && choice && name.trim() && edit.username.trim() && edit.password && !busy);
   const letter = (host.replace(/^www\./, "") || name).slice(0, 1).toUpperCase();
   const hue = Array.from(host).reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 216);
@@ -163,9 +168,10 @@ function ReviewPanel({ id, done }: { id: string; done: () => void }) {
     }}>
       <header className="flex items-center gap-2">
         <ShieldCheck className="size-5 text-primary-hover" />
-        <strong className="flex-1 text-[15px]">{target ? "更新登录信息？" : "保存登录信息？"}</strong>
+        <strong className="flex-1 text-[15px]">{review.manualChange ? "密码修改成功了吗？" : target ? "更新登录信息？" : users.length && !edit.username ? "更新或新建登录信息" : "保存登录信息？"}</strong>
         <button type="button" disabled={busy} title="暂不保存，保留草稿" aria-label="关闭" onClick={dismiss} className="rounded-lg p-1 hover:bg-surface-hover"><X className="size-4" /></button>
       </header>
+      {review.manualChange && <p className="text-xs leading-5 text-fg-muted">若网站已确认改密成功，请输入实际使用的新密码，核对账号后再保存。取消或失败请关闭。</p>}
       <div className="flex items-center gap-3 rounded-xl border bg-surface-muted/50 p-3">
         <div className="grid size-10 shrink-0 place-items-center rounded-xl text-lg font-semibold text-white" style={{ background: `linear-gradient(135deg, hsl(${hue} 55% 48%), hsl(${hue + 32} 55% 35%))` }}>{letter || "•"}</div>
         <div className="min-w-0 flex-1">
@@ -177,12 +183,18 @@ function ReviewPanel({ id, done }: { id: string; done: () => void }) {
           {editing ? <Check className="size-3.5" /> : <Pencil className="size-3.5" />}{editing ? "收起" : "编辑"}
         </button>
       </div>
+      {!!users.length && (editing || !edit.username) && <select aria-label="选择本站账号" disabled={busy} className={control}
+        value={users.includes(edit.username) ? edit.username : ""}
+        onChange={e => change({ username: e.target.value })}>
+        <option value="">手动输入或新建账号</option>
+        {users.map(user => <option key={user} value={user}>更新 · {user}</option>)}
+      </select>}
       {editing && <fieldset disabled={busy} className="grid grid-cols-[40px_1fr] items-center gap-2 text-xs text-fg-muted">
         <label htmlFor="save-name">名称</label><input id="save-name" className={control} value={name} onChange={e => change({ name: e.target.value })} />
         <label htmlFor="save-uri">网址</label><input id="save-uri" className={control} value={edit.uri} onChange={e => change({ uri: e.target.value })} />
         <label htmlFor="save-user">账号</label><input id="save-user" className={control} value={edit.username} onChange={e => change({ username: e.target.value })} />
         <label htmlFor="save-pass">密码</label><div className="relative">
-          <input id="save-pass" autoComplete="new-password" type={visible ? "text" : "password"} className={control + " pr-9"} value={edit.password} placeholder="请输入要保存的密码" onChange={e => change({ password: e.target.value })} />
+          <input id="save-pass" autoComplete="new-password" type={visible ? "text" : "password"} className={control + " pr-9"} value={edit.password} placeholder={review.manualChange ? "请输入改密后的新密码" : "请输入要保存的密码"} onChange={e => change({ password: e.target.value })} />
           <button type="button" aria-label={visible ? "隐藏密码" : "显示密码"} onClick={() => setVisible(!visible)} className="absolute inset-y-0 right-0 px-2.5">{visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}</button>
         </div>
       </fieldset>}

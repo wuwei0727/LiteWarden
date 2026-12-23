@@ -9,6 +9,10 @@ pub(super) struct Accounts {
     pub values: Vec<(String, usize)>,
 }
 
+pub(super) fn valid_password(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 4096 && !value.contains(['\0', '\r', '\n'])
+}
+
 pub(super) fn valid(kind: &str, value: &str) -> bool {
     if value.is_empty()
         || value.len() > 254
@@ -63,7 +67,7 @@ impl Accounts {
 #[derive(Default)]
 pub(super) struct Signup {
     pub settings_open: bool,
-    password: Option<Zeroizing<String>>,
+    pub(super) password: Option<Zeroizing<String>>,
     pub draft_id: Option<String>,
 }
 
@@ -84,6 +88,7 @@ impl Signup {
             username,
             password: self.password.take()?,
             partial: true,
+            manual_change: false,
             edit: None,
         });
         self.draft_id = Some(id);
@@ -102,23 +107,16 @@ impl Signup {
 }
 
 impl Popup {
-    pub(super) fn apply_signup(
-        &mut self,
-        state: &AppState,
+    pub(super) fn resolve_username(
+        &self,
         uia: &IUIAutomation,
+        session: &crate::state::UnlockedSession,
         source: Option<&(Target, String, uuid::Uuid)>,
-    ) -> Option<()> {
-        self.validate(state, uia).ok()?;
-        if self.target.registration.is_none() || !self.settings.password {
-            return None;
-        }
-        let mut username = self.target.registration_username(uia);
+        mut username: String,
+    ) -> String {
         let selected = source.filter(|(old, _, _)| {
             self.target.changing() && self.target.same_registration(uia, old)
         });
-        let first = self.target.registration_input(uia, false)?;
-        let mut guard = state.session.try_lock().ok()?;
-        let session = guard.as_mut()?;
         if self.target.changing() {
             let mut candidates = session.snapshot.ciphers.iter().filter(|c| {
                 !c.deleted
@@ -138,6 +136,24 @@ impl Popup {
                 username.clone_from(user);
             }
         }
+        username
+    }
+
+    pub(super) fn apply_signup(
+        &mut self,
+        state: &AppState,
+        uia: &IUIAutomation,
+        source: Option<&(Target, String, uuid::Uuid)>,
+    ) -> Option<()> {
+        self.validate(state, uia).ok()?;
+        if self.target.registration.is_none() || !self.settings.password {
+            return None;
+        }
+        let username = self.target.registration_username(uia);
+        let first = self.target.registration_input(uia, false)?;
+        let mut guard = state.session.try_lock().ok()?;
+        let session = guard.as_mut()?;
+        let username = self.resolve_username(uia, session, source, username);
         let draft = self.signup.prepare(
             &mut session.registrations,
             site_label(&self.target.input_page),
@@ -200,6 +216,27 @@ mod tests {
             Accounts::ranked("name", names.into_iter(), 1).values,
             [("Bob".into(), 2)]
         );
+    }
+
+    #[test]
+    fn custom_password_is_preserved_without_trimming_or_regeneration() {
+        let sample = "  Demo-密码-123! ";
+        assert!(valid_password(sample));
+        for invalid in ["", "a\0b", "a\nb", "a\rb", &"x".repeat(4097)] {
+            assert!(!valid_password(invalid));
+        }
+        let mut signup = Signup {
+            password: Some(Zeroizing::new(sample.to_owned())),
+            ..Default::default()
+        };
+        let mut drafts = vec![];
+        for _ in 0..2 {
+            let draft = signup.prepare(&mut drafts, "example.test".into(), "demo".into()).unwrap();
+            assert!(draft.password.as_str() == sample);
+            assert!(!draft.manual_change);
+        }
+        assert_eq!(drafts.len(), 1);
+        assert!(signup.password.is_none());
     }
 
     #[test]

@@ -592,12 +592,12 @@ impl Target {
         }
     }
 
-    pub fn capture(
+    pub fn capture<'a>(
         uia: &IUIAutomation,
         hwnd: HWND,
         pid: u32,
         trace: &mut super::Attempt,
-        previous: &[(Target, String)],
+        mut previous: impl Iterator<Item = &'a Target>,
     ) -> Result<Self, &'static str> {
         if is_target_elevated_above_self(pid) {
             return Err("浏览器权限高于 LiteWarden");
@@ -686,17 +686,15 @@ impl Target {
                 }
             } else if kind == Field::Password {
                 target.registration = previous
-                    .iter()
-                    .rev()
-                    .find(|(old, _)| target.same_registration_field(uia, old))
-                    .and_then(|(old, _)| old.registration.clone());
+                    .find(|old| target.same_registration_field(uia, old))
+                    .and_then(|old| old.registration.clone());
                 target.registration = target.detect_registration(uia)?;
                 if target.registration.is_none() {
                     usual_kind?;
                 }
             }
             trace.kind = Some(target.kind);
-            target.validate(uia)?;
+            target.refresh_display_rect(uia)?;
             Ok(target)
         }
     }
@@ -709,6 +707,29 @@ impl Target {
     }
 
     // 仅为浮窗定位批量读取几何信息。登录表单的按钮和链接可能在 Edit 边界之外。
+    // 模态对话框背后的按钮仍可能出现在 UIA 树中，只收集当前对话框里的控件。
+    fn enclosing_dialog(&self, uia: &IUIAutomation) -> Option<IUIAutomationElement> {
+        unsafe {
+            let walker = uia.RawViewWalker().ok()?;
+            let mut node = self.field.clone();
+            for _ in 0..64 {
+                node = walker.GetParentElement(&node).ok()?;
+                let kind = node.CurrentControlType().ok()?;
+                if kind == UIA_DocumentControlTypeId {
+                    break;
+                }
+                let role = node.CurrentAriaRole().unwrap_or_default().to_string();
+                if kind == UIA_WindowControlTypeId
+                    || role.eq_ignore_ascii_case("dialog")
+                    || role.eq_ignore_ascii_case("alertdialog")
+                {
+                    return Some(node);
+                }
+            }
+            None
+        }
+    }
+
     pub fn layout(&self, uia: &IUIAutomation) -> Layout {
         let content = unsafe {
             self.docs
@@ -716,13 +737,15 @@ impl Target {
                 .and_then(|d| d.CurrentBoundingRectangle().ok())
                 .filter(|r| r.left < r.right && r.top < r.bottom)
         };
+        let dialog = self.enclosing_dialog(uia);
+        let scope = dialog.as_ref().unwrap_or(&self.docs[0]);
         let mut layout = Layout::new(
             self.rect,
             content,
-            Self::layout_controls(uia, &self.docs[0]).unwrap_or_default(),
+            Self::layout_controls(uia, scope).unwrap_or_default(),
         );
         // 外层控件只参与避让，不能作为内层表单的成员。
-        if self.docs.len() > 1
+        if dialog.is_none() && self.docs.len() > 1
             && let Some(outer) = self.docs.last()
             && let Ok(controls) = Self::layout_controls(uia, outer)
         {
@@ -900,13 +923,39 @@ impl Target {
         self.validate(uia).is_ok()
     }
 
+    // 页面动画可能在识别期间改变坐标。只跟随原文档、原焦点控件，不替换写入目标。
+    pub(super) fn refresh_display_rect(&mut self, uia: &IUIAutomation) -> Result<(), &'static str> {
+        if self.display_focus(uia)?.is_some() {
+            return Err("输入焦点已变化");
+        }
+        self.sample_rect(uia)
+    }
+
+    pub(super) fn sample_rect(&mut self, uia: &IUIAutomation) -> Result<(), &'static str> {
+        let rect = unsafe { self.field.CurrentBoundingRectangle() }
+            .map_err(|_| "无法读取输入框位置")?;
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return Err("输入框位置无效");
+        }
+        if rect != self.rect && !nearby_rect(self.rect, rect) {
+            if !self.same_documents(uia, &self.field) {
+                return Err("原文档已变化");
+            }
+            if !unsafe { self.field.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool()) {
+                return Err("输入框已移出可见区域");
+            }
+        }
+        self.rect = rect;
+        Ok(())
+    }
+
     // 焦点转到浏览器候选列表时只允许保留显示，绝不能据此授权写入。
     pub fn display_focus(&self, uia: &IUIAutomation) -> Result<Option<i32>, &'static str> {
         unsafe {
             if GetForegroundWindow() != self.hwnd {
                 return Err("已离开原浏览器窗口");
             }
-            self.validate_page()?;
+            self.validate_source()?;
             let Ok(focus) = uia.GetFocusedElement() else {
                 return Ok(Some(0));
             };
@@ -1013,6 +1062,11 @@ impl Target {
         }
     }
 
+    pub(super) fn masked_single_signup(&self) -> bool {
+        self.registration.is_some() && !self.registration_pair() && !self.changing()
+            && protected_field(&self.field)
+    }
+
     pub fn search_field_rect(&self, uia: &IUIAutomation) -> Result<RECT, &'static str> {
         let rect =
             unsafe { self.field.CurrentBoundingRectangle() }.map_err(|_| "原控件坐标不可读")?;
@@ -1024,7 +1078,12 @@ impl Target {
         {
             return Err("原输入框未恢复焦点");
         }
-        if !self.same_documents(uia, &self.field) || field_kind(&self.field)? != self.kind {
+        if !self.same_documents(uia, &self.field) {
+            return Err("原文档已变化");
+        }
+        if self.registration.is_some() {
+            self.detect_registration(uia)?.ok_or("注册表单已变化")?;
+        } else if field_kind(&self.field)? != self.kind {
             return Err("原文档或字段类型已变化");
         }
         self.validate_source()?;

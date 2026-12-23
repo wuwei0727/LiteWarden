@@ -30,6 +30,14 @@ fn intersection(a: RECT, b: RECT) -> RECT {
 }
 
 impl Layout {
+    // 与上次实际布局比较，避免逐帧平移时小偏差不断累积。
+    pub fn needs_reposition(&self, rect: RECT) -> bool {
+        self.field.left.abs_diff(rect.left) > 3
+            || self.field.right.abs_diff(rect.right) > 3
+            || self.field.top.abs_diff(rect.top) > 3
+            || self.field.bottom.abs_diff(rect.bottom) > 3
+    }
+
     // 只将紧挨输入框的同行控件（例如密码显隐按钮）计入定位边界。
     pub fn new(field: RECT, content: Option<RECT>, mut controls: Vec<RECT>) -> Self {
         controls.retain(|c| {
@@ -97,7 +105,9 @@ impl Layout {
             let x = previous.left.clamp(work.left, work.right - width);
             return self
                 .vacant(work, x, width, height, gap)
-                .or_else(|| self.desktop_side(work, width, height, gap));
+                .filter(|r| self.near(*r, gap))
+                .or_else(|| self.desktop_side(work, width, height, gap))
+                .or_else(|| self.adjacent(work, x, width, height, gap));
         };
         if width <= 0 || x < work.left || x + width > work.right {
             return None;
@@ -167,6 +177,19 @@ impl Layout {
         })
     }
 
+    fn near(&self, r: RECT, gap: i32) -> bool {
+        r.top <= self.field.bottom + gap && r.bottom >= self.field.top - gap
+    }
+
+    // 紧贴上下边缘，优先少遮挡其他控件。不要为了避让背景跑到页面底部。
+    fn adjacent(&self, area: RECT, x: i32, width: i32, height: i32, gap: i32) -> Option<RECT> {
+        [self.field.top - gap - height, self.field.bottom + gap]
+            .into_iter()
+            .filter(|&y| y >= area.top && y + height <= area.bottom)
+            .map(|y| RECT { left: x, top: y, right: x + width, bottom: y + height })
+            .min_by_key(|r| self.controls.iter().filter(|&&c| intersects(*r, c)).count())
+    }
+
     pub fn position(
         &self,
         work: RECT,
@@ -200,23 +223,25 @@ impl Layout {
         {
             return Some(side);
         }
-        let side = [(right, rw), (left - lw, lw)]
-            .into_iter()
-            .filter(|&(_, w)| w >= min_width)
-            .filter_map(|(x, w)| at(x, w))
-            .min_by_key(|r| r.top.abs_diff(self.field.top));
-        if side
-            .is_some_and(|r| r.top <= self.field.bottom + gap && r.bottom >= self.field.top - gap)
-        {
-            return side;
+        let sides = [(right, rw), (left - lw, lw)];
+        for (x, w) in sides {
+            if w >= min_width && let Some(r) = at(x, w).filter(|r| self.near(*r, gap)) {
+                return Some(r);
+            }
         }
         let x = self.field.left.clamp(area.left, area.right - width);
-        at(x, width).or(side).or_else(|| {
-            at(
-                (self.field.right - width).clamp(area.left, area.right - width),
-                width,
-            )
-        })
+        let end = (self.field.right - width).clamp(area.left, area.right - width);
+        for edge in [x, end] {
+            if let Some(r) = at(edge, width).filter(|r| self.near(*r, gap)) {
+                return Some(r);
+            }
+        }
+        // 四周均有障碍时允许遮盖旁侧内容，但不遮挡当前输入框。
+        if let Some((x, w)) = sides.into_iter().find(|&(_, w)| w >= min_width) {
+            let y = self.field.top.clamp(area.top, area.bottom - height);
+            return Some(RECT { left: x, top: y, right: x + w, bottom: y + height });
+        }
+        self.adjacent(area, x, width, height, gap)
     }
 }
 
@@ -231,6 +256,26 @@ mod tests {
             right: left + w,
             bottom: top + h,
         }
+    }
+
+    #[test]
+    fn background_controls_cannot_push_password_suggestions_to_page_bottom() {
+        let work = rect(0, 0, 1800, 1500);
+        let field = rect(796, 689, 646, 60);
+        let background = rect(0, 0, 1800, 1260);
+        let layout = Layout::new(field, Some(work), vec![field, background]);
+        assert_eq!(layout.position(work, 460, 200, 12, 336), Some(rect(1454, 689, 346, 200)));
+    }
+
+    #[test]
+    fn crowded_narrow_form_keeps_both_sizes_by_the_field() {
+        let work = rect(0, 0, 420, 1100);
+        let field = rect(24, 490, 372, 48);
+        let layout = Layout::new(field, Some(work), vec![rect(0, 0, 420, 850)]);
+        let compact = layout.position(work, 320, 120, 8, 224).unwrap();
+        assert_eq!(compact.bottom, field.top - 8);
+        let expanded = layout.grow(work, compact, 320, 400, 8).unwrap();
+        assert_eq!(expanded.bottom, field.top - 8);
     }
 
     #[test]

@@ -23,10 +23,49 @@ impl Watch {
             return false;
         }
         self.next = Instant::now() + Duration::from_millis(450);
-        let left = target.registration_left();
+        self.observe(target.registration_left())
+    }
+
+    fn observe(&mut self, left: bool) -> bool {
         let stable = left && self.changed;
         self.changed = left;
         stable
+    }
+}
+
+// 只保留表单引用和已有账号提示，不读取网页密码。表单消失也可能是用户取消。
+pub(super) struct ManualChange {
+    pub target: Target,
+    pub session: uuid::Uuid,
+    pub username: String,
+    pub expires: Instant,
+    pub watch: Watch,
+}
+
+impl ManualChange {
+    pub fn poll(&mut self, app: &AppHandle, state: &AppState) -> bool {
+        let owner = self.target.hwnd.0 as isize;
+        if Instant::now() >= self.expires || active() || unsafe { GetForegroundWindow() }.0 as isize != owner {
+            return true;
+        }
+        let left = self.watch.poll(&self.target);
+        let Ok(mut guard) = state.session.try_lock() else { return false };
+        let Some(session) = guard.as_mut().filter(|s| s.session_id == self.session) else {
+            return true;
+        };
+        if !left { return false; }
+        session.registrations.push(RegistrationDraft {
+            id: self.watch.id.clone(),
+            site: site_label(&self.target.input_page),
+            username: std::mem::take(&mut self.username),
+            password: Default::default(),
+            partial: false,
+            manual_change: true,
+            edit: None,
+        });
+        drop(guard);
+        offer(app, &self.watch.id, owner);
+        true
     }
 }
 
@@ -282,7 +321,16 @@ pub async fn login_save(
             return Ok(Value::Null);
         }
         "load" => {
-            return Ok(json!({"edit": details(draft), "partial": draft.partial,
+            // 仅列出原始站点可更新的个人账号，保存时仍按账号、来源和版本复核。
+            let site = origin(&format!("https://{}", draft.site));
+            let users: std::collections::BTreeSet<_> = session.snapshot.ciphers.iter()
+                .filter_map(|c| {
+                    let user = c.username.as_deref()?;
+                    matches_login(c, site.as_deref()?, user).then_some(user)
+                })
+                .collect();
+            return Ok(json!({"edit": details(draft), "partial": draft.partial, "manualChange": draft.manual_change,
+            "users": users, "originalOrigin": site,
             "account": session.meta.email, "folders": session.snapshot.folders, "edited": draft.edit.is_some()}));
         }
         "lookup" => {
@@ -293,7 +341,11 @@ pub async fn login_save(
             return Ok(json!(found));
         }
         "park" => {
-            draft.edit = edit;
+            if draft.manual_change && edit.as_ref().is_none_or(|e| e.password.is_empty()) {
+                session.registrations.retain(|r| r.id != id);
+            } else {
+                draft.edit = edit;
+            }
             drop(guard);
             hide(&window)?;
             return Ok(Value::Null);
@@ -372,6 +424,15 @@ pub async fn login_save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_reminder_requires_two_consecutive_absences() {
+        let mut watch = Watch::new("demo".into());
+        for left in [false, true, false, true] {
+            assert!(!watch.observe(left));
+        }
+        assert!(watch.observe(true));
+    }
+
     #[test]
     fn only_owner_and_its_save_panel_keep_the_prompt() {
         assert!(belongs(1, 1, 2));

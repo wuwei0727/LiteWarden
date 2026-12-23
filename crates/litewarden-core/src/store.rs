@@ -260,6 +260,14 @@ impl VaultStore {
         self.record_scope_usage(&format!("popup:{site}"), cipher_id, &chrono::Utc::now().to_rfc3339())
     }
 
+    pub fn forget_popup_usage(&self, site: &str, cipher_id: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "DELETE FROM fill_usage WHERE scope_key = ?1 AND cipher_id = ?2",
+            params![format!("popup:{site}"), cipher_id],
+        )?;
+        Ok(())
+    }
+
     pub fn popup_usage(&self, site: &str) -> CoreResult<Vec<(String, u64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT cipher_id, use_count FROM fill_usage WHERE scope_key = ?1
@@ -372,6 +380,8 @@ mod popup_usage_tests {
         assert_eq!(store.popup_usage(site).unwrap(), vec![("two".into(), 1), ("one".into(), 2)]);
         assert!(store.popup_usage("https://b.test|https://login.test").unwrap().is_empty());
         assert!(store.popup_usage("https://a.test|https://login.test:8443").unwrap().is_empty());
+        store.forget_popup_usage(site, "one").unwrap();
+        assert_eq!(store.popup_usage(site).unwrap(), vec![("two".into(), 1)]);
         store.clear_account().unwrap();
         assert!(store.popup_usage(site).unwrap().is_empty());
     }

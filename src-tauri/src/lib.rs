@@ -2640,6 +2640,8 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
         let session_id = session.session_id;
         let ciphers = session.snapshot.ciphers.clone();
         drop(guard);
+        #[cfg(windows)]
+        let mut site_usage = Vec::new();
         let (remembered, usage_scores) = if let Some(t) = target.as_ref() {
             let web_scope_key = if t.is_browser {
                 t.browser_url
@@ -2659,17 +2661,25 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
                 .as_ref()
                 .and_then(|s| s.get_usage_scores(&t.exe_name, &web_scope_key, t.is_browser).ok())
                 .unwrap_or_default();
+            #[cfg(windows)]
+            if let Some(key) = platform::windows::browser_popup::quick_scope(t)
+                && let Some(store) = &store_opt
+            {
+                site_usage = store.popup_usage(&key).unwrap_or_default();
+            }
             (rem, usage)
         } else {
             (vec![], HashMap::new())
         };
 
-        let ranked = rank_ciphers_for_window(
+        let mut ranked = rank_ciphers_for_window(
             &ciphers,
             target.as_ref(),
             &remembered,
             &usage_scores,
         );
+        #[cfg(windows)]
+        platform::windows::browser_popup::rank_quick(&mut ranked, site_usage);
         let guard = state.session.blocking_lock();
         let session = guard.as_ref().filter(|s| s.session_id == session_id)
             .ok_or_else(|| "密码库会话已变化".to_string())?;
@@ -2818,7 +2828,11 @@ async fn forget_window_recommendation(
         .forget_fill_usage(&target.exe_name, &web_scope_key, target.is_browser, &cipher_id)
         .map_err(|e| e.to_string())?;
     #[cfg(windows)]
-    platform::windows::browser_popup::desktop::forget(&store, &target, &cipher_id);
+    if let Some(key) = platform::windows::browser_popup::quick_scope(&target) {
+        store.forget_popup_usage(&key, &cipher_id).map_err(|e| e.to_string())?;
+    } else {
+        platform::windows::browser_popup::desktop::forget(&store, &target, &cipher_id);
+    }
     if !target.is_browser && !target.exe_name.trim().is_empty() {
         store
             .unbind_window_cipher(&target.exe_name, &cipher_id)
@@ -3294,14 +3308,28 @@ pub fn run() {
                         return;
                     }
                     if let WindowEvent::Focused(false) = event {
-                        if is_within_qa_open_grace_period() {
-                            return;
-                        }
-                        if app_for_blur.state::<AppState>().get_hide_on_blur() {
-                            diag_log::info("quick-access", "快捷浮窗失焦，按设置收起");
-                            let _ = qa_clone.hide();
-                            schedule_memory_trim(&app_for_blur);
-                        }
+                        let window = qa_clone.clone();
+                        let handle = app_for_blur.clone();
+                        let opened = LAST_QA_OPEN_MS.load(Ordering::SeqCst);
+                        tauri::async_runtime::spawn(async move {
+                            // 呼出后立刻点回网页时，防抖结束后再核对，避免丢掉唯一的焦点事件。
+                            if is_within_qa_open_grace_period() {
+                                tokio::time::sleep(std::time::Duration::from_millis(360)).await;
+                            }
+                            if opened != LAST_QA_OPEN_MS.load(Ordering::SeqCst)
+                                || !window.is_visible().unwrap_or(false)
+                                || window.is_focused().unwrap_or(true)
+                            {
+                                return;
+                            }
+                            if handle.state::<AppState>().get_hide_on_blur() {
+                                diag_log::info("quick-access", "快捷浮窗失焦，按设置收起");
+                                let _ = window.hide();
+                                schedule_memory_trim(&handle);
+                            }
+                            #[cfg(windows)]
+                            platform::windows::browser_popup::quick::refocus_after_blur();
+                        });
                     }
                 });
             }

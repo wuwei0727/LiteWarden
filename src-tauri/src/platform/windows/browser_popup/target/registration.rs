@@ -183,10 +183,11 @@ fn purpose(
     Ok(Purpose::Login)
 }
 
-// 显示密码后浏览器会移除保护标记。只接受名称明确、相邻且唯一的注册组合。
+// 显示密码后浏览器会移除保护标记，明文控件必须有明确的辅助名称。
 #[derive(PartialEq, Eq)]
 enum Label {
     Password,
+    Current,
     Confirm,
     Existing,
     Other,
@@ -200,6 +201,9 @@ fn label(name: &str) -> Label {
         "确认" | "确认密码" | "确认新密码" | "重复密码" | "再次输入密码" | "confirm"
         | "confirmpassword" | "confirmnewpassword" | "repeatpassword" | "retypepassword" => {
             Label::Confirm
+        }
+        "当前密码" | "旧密码" | "原密码" | "现有密码" | "currentpassword" | "oldpassword" => {
+            Label::Current
         }
         s if change(s) || current(s) => Label::Existing,
         _ => Label::Other,
@@ -215,7 +219,45 @@ fn field_label(input: &IUIAutomationElement) -> Label {
 }
 
 pub(super) fn revealed_candidate(input: &IUIAutomationElement) -> bool {
-    matches!(field_label(input), Label::Password | Label::Confirm)
+    matches!(
+        field_label(input),
+        Label::Password | Label::Confirm | Label::Current
+    )
+}
+
+// 单格还需在 detect_registration 中复核注册上下文，不能凭名称授权填充。
+fn password_indices(fields: &[(bool, Label)]) -> Result<Vec<usize>, &'static str> {
+    let indices: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (masked, label))| {
+            (*masked || matches!(label, Label::Current | Label::Password | Label::Confirm))
+                .then_some(i)
+        })
+        .collect();
+    if let [i] = indices.as_slice()
+        && fields[*i] == (false, Label::Password)
+        && fields.iter().all(|(_, label)| *label != Label::Existing)
+    {
+        return Ok(indices);
+    }
+    if indices.iter().any(|&i| !fields[i].0)
+        && (!(2..=3).contains(&indices.len()) || indices.windows(2).any(|w| w[1] != w[0] + 1))
+    {
+        return Err("明文密码需要同一表单内明确相邻的密码组合");
+    }
+    Ok(indices)
+}
+
+fn valid_change_roles(fields: &[(bool, Label)], indices: &[usize]) -> bool {
+    indices.iter().enumerate().all(|(position, &i)| {
+        let (masked, label) = &fields[i];
+        *masked
+            || matches!(
+                (position, label),
+                (0, Label::Current) | (1, Label::Password) | (2, Label::Confirm)
+            )
+    })
 }
 
 fn revealed_pair(labels: &[Label]) -> Option<usize> {
@@ -408,7 +450,7 @@ impl Target {
             return None;
         }
         if !self.same_documents(uia, &focused)
-            || !(protected_field(&focused) || (r.confirm.is_some() && revealed_candidate(&focused)))
+            || !(protected_field(&focused) || revealed_candidate(&focused))
         {
             return None;
         }
@@ -474,7 +516,11 @@ impl Target {
         let actual = self.detect_registration(uia).ok()??;
         if !self.old_field(uia)
             || !same(uia, actual.old.as_ref()?, &self.field)
-            || !protected_field(&self.field)
+            || !self
+                .registration
+                .as_ref()?
+                .matches(uia, &actual.first, actual.confirm.as_ref())
+            || (!protected_field(&self.field) && field_label(&self.field) != Label::Current)
             || !self.current(uia)
         {
             return None;
@@ -487,7 +533,13 @@ impl Target {
         uia: &IUIAutomation,
     ) -> Result<Option<Registration>, &'static str> {
         let edits = self.form_edits(uia).ok_or("无法检查注册表单")?;
-        let mut passwords: Vec<_> = edits.iter().filter(|e| protected_field(e)).collect();
+        let fields: Vec<_> = edits
+            .iter()
+            .map(|e| (protected_field(e), field_label(e)))
+            .collect();
+        let indices = password_indices(&fields)?;
+        let revealed = indices.iter().any(|&i| !fields[i].0);
+        let mut passwords: Vec<_> = indices.iter().map(|&i| &edits[i]).collect();
         let old = if passwords.len() >= 2
             && change_fields(
                 &passwords
@@ -495,6 +547,9 @@ impl Target {
                     .map(|p| compact(&input_hint(p)))
                     .collect::<Vec<_>>(),
             ) {
+            if !valid_change_roles(&fields, &indices) {
+                return Err("明文改密字段角色不明确");
+            }
             if !eligible(passwords[0]) {
                 return Err("旧密码框不可写");
             }
@@ -502,10 +557,12 @@ impl Target {
         } else {
             None
         };
-        if passwords.is_empty() {
-            let labels: Vec<_> = edits.iter().map(field_label).collect();
+        if revealed && old.is_none() && passwords.len() > 1 {
+            let labels: Vec<_> = fields.into_iter().map(|(_, label)| label).collect();
             let i = revealed_pair(&labels).ok_or("未找到明确相邻的明文密码和确认框")?;
-            passwords.extend([&edits[i], &edits[i + 1]]);
+            if indices != [i, i + 1] {
+                return Err("明文密码组合与表单不一致");
+            }
         }
         let [first, rest @ ..] = passwords.as_slice() else {
             return Err("当前表单未找到可见的受保护密码框");
@@ -533,7 +590,13 @@ impl Target {
         let account = edits
             .windows(2)
             .any(|pair| same(uia, &pair[1], first) && field_kind(&pair[0]) == Ok(Field::Username));
-        if old.is_none() && purpose(&context, &a, b.as_deref(), account, known)? == Purpose::Login {
+        if revealed && old.is_none() && second.is_none() {
+            if !single_revealed_signup(&context, &a, known && !self.changing()) {
+                return Err("单个明文密码框缺少明确注册信息");
+            }
+        } else if old.is_none()
+            && purpose(&context, &a, b.as_deref(), account, known)? == Purpose::Login
+        {
             return Ok(None);
         }
         if !passwords.iter().all(|p| eligible(p)) {
@@ -627,6 +690,10 @@ impl Target {
             .as_ref()
             .is_some_and(|r| r.confirm.is_some())
     }
+}
+
+fn single_revealed_signup(context: &str, hint: &str, known: bool) -> bool {
+    !recovery(hint) && accept_registration(context, hint, None, known)
 }
 
 #[cfg(test)]
@@ -747,6 +814,56 @@ mod tests {
         for label in ["firstname", "confirmemail", "手机号", "验证码", "password"] {
             assert_eq!(account_type(label), None);
         }
+    }
+
+    #[test]
+    fn single_visible_password_requires_signup_or_same_verified_field() {
+        let fields = [(false, Label::Other), (false, label("密码 *"))];
+        assert_eq!(password_indices(&fields).unwrap(), [1]);
+        assert!(single_revealed_signup("register", "密码", false));
+        assert!(single_revealed_signup("创建账号", "密码", false));
+        assert!(single_revealed_signup("", "newpassword", false));
+        assert!(single_revealed_signup("", "password", true));
+        assert!(!single_revealed_signup("login", "password", false));
+        assert!(password_indices(&[(false, label("确认密码"))]).is_err());
+        for (context, hint) in [
+            ("resetpassword", "password"),
+            ("register", "currentpassword"),
+            ("register", "确认密码"),
+            ("forgotpassword", "password"),
+            ("", "找回密码"),
+        ] {
+            assert!(!single_revealed_signup(context, hint, true));
+        }
+    }
+
+    #[test]
+    fn change_visibility_combinations_keep_all_password_fields() {
+        for mask in 0..8 {
+            let fields = [
+                (false, Label::Other),
+                (mask & 1 != 0, label("当前密码 *")),
+                (mask & 2 != 0, label("新密码 *")),
+                (mask & 4 != 0, label("确认新密码 *")),
+            ];
+            let indices = password_indices(&fields).unwrap();
+            assert_eq!(indices, [1, 2, 3]);
+            assert!(valid_change_roles(&fields, &indices));
+            assert_eq!(password_indices(&fields[..3]).unwrap(), [1, 2]);
+        }
+        assert!(password_indices(&[(false, label("Current password"))]).is_err());
+        assert!(
+            password_indices(&[
+                (false, Label::Current),
+                (false, Label::Other),
+                (true, Label::Password)
+            ])
+            .is_err()
+        );
+        assert!(!valid_change_roles(
+            &[(false, Label::Password), (true, Label::Password)],
+            &[0, 1]
+        ));
     }
 
     #[test]

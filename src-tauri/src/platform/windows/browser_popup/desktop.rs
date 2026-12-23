@@ -277,7 +277,7 @@ impl Panel {
         if !panel.valid(state, uia, true) {
             return None;
         }
-        show_panel(window, &panel.data, &layout, rect, panel.info.hwnd, None)?;
+        show_panel(window, &panel.data, &layout, rect, panel.info.hwnd, None, false)?;
         crate::diag_log::debug("desktop-popup", "桌面登录建议已显示");
         Some(panel)
     }

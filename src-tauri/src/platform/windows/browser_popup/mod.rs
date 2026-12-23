@@ -12,6 +12,7 @@ mod totp;
 
 use layout::Layout;
 use search::fill_plan;
+pub(crate) use search::{quick_scope, rank_quick};
 
 use crate::state::{AppState, BrowserPopupSettings};
 use serde::Serialize;
@@ -103,7 +104,9 @@ enum Message {
     Ready,
     Step(u32, bool),
     Generate(u32, litewarden_core::password_gen::PasswordOptions, bool),
-    ApplySignup(u32),
+    CustomPassword(u32),
+    ApplySignup(u32, Option<zeroize::Zeroizing<String>>),
+    Edited(u32),
     Account(u32, String),
     RenewSignup(u32),
     Review(u32),
@@ -149,6 +152,7 @@ pub fn popup_action(
     index: Option<usize>,
     mode: Option<FillMode>,
     account: Option<String>,
+    password: Option<String>,
     options: Option<litewarden_core::password_gen::PasswordOptions>,
 ) {
     if window.label() != LABEL {
@@ -162,7 +166,8 @@ pub fn popup_action(
         }
         "renew-signup" => post(Message::RenewSignup(id)),
         "account" => account.is_some_and(|v| post(Message::Account(id, v))),
-        "apply-signup" => post(Message::ApplySignup(id)),
+        "custom-password" => post(Message::CustomPassword(id)),
+        "apply-signup" => post(Message::ApplySignup(id, password.map(zeroize::Zeroizing::new))),
         "manual-save" => post(Message::ManualSave(id)),
         "review" => post(Message::Review(id)),
         "expand" => post(Message::Expand(id)),
@@ -201,7 +206,12 @@ pub(super) fn handle_key(key: u32, message: u32) -> bool {
         // 截图、录屏等组合键不属于网页输入。普通文字（含 Shift）和粘贴仍关闭建议。
         _ if !dismiss_for_key(key as u16) => return false,
         _ => {
-            post(Message::Close(id));
+            // 只传递编辑事件，不传键值或文本。Tab 和回车仅关闭浮窗。
+            post(if matches!(VIRTUAL_KEY(key as u16), VK_TAB | VK_RETURN) {
+                Message::Close(id)
+            } else {
+                Message::Edited(id)
+            });
             return false;
         }
     };
@@ -309,6 +319,7 @@ struct Popup {
     otp: totp::Request,
     opened: Instant,
     focus_gap: Option<Instant>,
+    rect_gap: Option<Instant>,
 }
 
 impl Popup {
@@ -320,6 +331,7 @@ impl Popup {
         pid: u32,
         trace: &mut Attempt,
         previous: &[(Target, String)],
+        masked: Option<&Target>,
     ) -> Result<Self, &'static str> {
         let state = app.state::<AppState>();
         let settings = state.browser_popup();
@@ -335,7 +347,8 @@ impl Popup {
         {
             return Err("密码库已锁定且未开启锁定提示");
         }
-        let mut target = Target::capture(uia, hwnd, pid, trace, previous)?;
+        let history = previous.iter().rev().map(|(target, _)| target).chain(masked);
+        let mut target = Target::capture(uia, hwnd, pid, trace, history)?;
         let host = target.page.host_str().ok_or("网页缺少域名")?;
         let input_host = target.input_page.host_str().ok_or("嵌入页缺少域名")?;
         if settings
@@ -470,10 +483,16 @@ impl Popup {
                     })
                     .filter(|c| c.cipher_type == 1 && !c.deleted)
                     .filter_map(|c| {
-                        let kind = target.match_kind(c, &title).or_else(|| {
-                            (usage.label(&c.id).is_some() && search::learned_related(&target, c))
-                                .then_some(Match::Manual)
-                        })?;
+                        let kind = match target.match_kind(c, &title) {
+                            kind @ (None | Some(Match::Smart(_))) if target.kind != Field::Totp => {
+                                if search::suggest_related(&target, c, usage.label(&c.id).is_some()) {
+                                    Match::Manual
+                                } else {
+                                    kind?
+                                }
+                            }
+                            kind => kind?,
+                        };
                         Some((c, kind))
                     })
                     .filter(|(_, kind)| target.kind != Field::Totp || *kind == Match::Direct)
@@ -483,7 +502,10 @@ impl Popup {
                     .iter()
                     .filter(|(_, kind)| matches!(kind, Match::Smart(_)))
                     .count();
-                candidates.sort_by_key(|(c, kind)| (usage.rank(&c.id), *kind, !c.favorite));
+                candidates.sort_by_key(|(c, kind)| {
+                    let depth = usize::from(*kind == Match::Manual);
+                    (usage.rank(&c.id), search::search_rank(*kind, depth, c.favorite))
+                });
                 rows.extend(
                     candidates
                         .into_iter()
@@ -558,6 +580,7 @@ impl Popup {
             otp: totp::Request::default(),
             opened: Instant::now(),
             focus_gap: None,
+            rect_gap: None,
         })
     }
 
@@ -692,9 +715,8 @@ impl Popup {
                 .ok_or("条目已删除或账号、名称已变化")?;
             let allowed = if row.manual {
                 self.data.expanded
-                    || (row.usage.is_some()
-                        && row.related
-                        && search::learned_related(&self.target, cipher))
+                    || (row.related
+                        && search::suggest_related(&self.target, cipher, row.usage.is_some()))
             } else {
                 self.target.match_kind(cipher, &title) == Some(row.kind)
             };
@@ -737,12 +759,13 @@ fn site_label(url: &tauri::Url) -> String {
 
 fn present(window: &WebviewWindow, popup: &Popup) -> Option<()> {
     show_panel(window, &popup.data, &popup.layout, popup.target.rect,
-        popup.target.hwnd.0 as isize, Some(popup))
+        popup.target.hwnd.0 as isize, Some(popup), false)
 }
 
 fn show_panel(
     window: &WebviewWindow, data: &Suggestions, layout: &Layout,
     rect: RECT, source: isize, browser: Option<&Popup>,
+    reposition: bool,
 ) -> Option<()> {
     let max_rows = browser.map_or(data.rows.len(), |p| p.settings.max_rows);
     let registration = browser.is_some_and(|p| p.target.registration.is_some());
@@ -783,10 +806,11 @@ fn show_panel(
         104 + 36 * accounts.values.len().min(5) as i32
     } else if data.mode == "totp" {
         42 + rows.min(4) * 54
-    } else if data.mode == "register" {
-        if settings_open { 176 } else { 86 }
-    } else if draft {
-        110
+    } else if data.mode == "register" && expanded {
+        164
+    } else if data.mode == "register" || draft {
+        // 标题 36 + 主操作 54 + 间距 6 + 底栏 34 + 边框 2，填入后保持原高度。
+        if data.mode == "register" && settings_open { 222 } else { 132 }
     } else if expanded {
         98 + rows * 52
     } else if data.mode == "locked" {
@@ -815,7 +839,9 @@ fn show_panel(
             .find_map(|h| place(width, h))
             .or_else(|| place(width, min_height))
     })?;
-    window.emit_to(LABEL, EVENT, &data).ok()?;
+    if !reposition {
+        window.emit_to(LABEL, EVENT, &data).ok()?;
+    }
     unsafe {
         // 无边框窗口仍可能保留系统边缘，按实际客户区校正缩放和偏移。
         let width = initial.right - initial.left;
@@ -856,6 +882,9 @@ fn show_panel(
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
         .ok()?;
+    }
+    if reposition {
+        return Some(());
     }
     SOURCE_HWND.store(source, Ordering::Release);
     ACTIVE_ID.store(data.id, Ordering::Relaxed);
@@ -1001,6 +1030,17 @@ fn log_close(p: &Popup, reason: &'static str) {
     );
 }
 
+fn transient_rect(reason: &str) -> bool {
+    matches!(reason, "无法读取输入框位置" | "输入框位置无效")
+}
+
+fn probe_retry(reason: &str, attempts: u8) -> Option<Duration> {
+    if !transient_rect(reason) && !matches!(reason, "无法读取焦点控件" | "密码库正在使用") {
+        return None;
+    }
+    [100, 220].get(attempts as usize).copied().map(Duration::from_millis)
+}
+
 fn listen(
     app: AppHandle,
     window: WebviewWindow,
@@ -1017,10 +1057,14 @@ fn listen(
     let mut quick_pending = false;
     let mut follow: Option<totp::Follow> = None;
     let mut watch: Option<save::Watch> = None;
+    let mut manual: Option<save::ManualChange> = None;
     let mut change_source: Option<(Target, String, uuid::Uuid)> = None;
     let mut previous: Vec<(Target, String)> = Vec::new();
+    // 显隐切换可能发生在生成草稿之前，只短暂保留最近一个已识别的单格注册控件。
+    let mut masked_signup: Option<(Instant, Target)> = None;
     let mut recent: Option<(Instant, FilledInputs)> = None;
     let mut due: Option<Instant> = None;
+    let mut retry: Option<(HWND, u32, u8)> = None;
     let mut serial = 0u32;
     let mut diagnostics = Diagnostics::default();
     let state = app.state::<AppState>();
@@ -1036,6 +1080,12 @@ fn listen(
         }
         let settings = state.browser_popup();
         let browser_enabled = ready && settings.enabled;
+        if masked_signup.as_ref().is_some_and(|(at, t)| {
+            !browser_enabled || at.elapsed() > Duration::from_secs(30)
+                || unsafe { GetForegroundWindow() } != t.hwnd
+        }) {
+            masked_signup = None;
+        }
         let enabled = ready && (settings.enabled || settings.desktop_enabled);
         if enabled != subscribed {
             unsafe {
@@ -1047,6 +1097,11 @@ fn listen(
                 }
             }
             subscribed = enabled;
+        }
+        if manual.as_mut().is_some_and(|m| {
+            !browser_enabled || !settings.password || m.poll(&app, &state)
+        }) {
+            manual = None;
         }
         if let Some(w) = watch.as_mut() {
             if !browser_enabled || !previous.iter().any(|(_, id)| id == &w.id) {
@@ -1070,11 +1125,14 @@ fn listen(
             follow = None;
         }
         quick_pending &= follow.is_some();
+        if due.is_none() {
+            retry = None;
+        }
         let wait = due
             .map(|t| t.saturating_duration_since(Instant::now()))
             .unwrap_or(if active.is_some() || desktop_panel.is_some() || save::active() {
                 Duration::from_millis(180)
-            } else if watch.is_some() || follow.is_some() {
+            } else if manual.is_some() || watch.is_some() || follow.is_some() {
                 Duration::from_millis(450)
             } else {
                 Duration::from_secs(3)
@@ -1107,7 +1165,9 @@ fn listen(
             Ok(Message::Ready) => ready = true,
             Ok(Message::DismissSave) => save::check_foreground(&app, true),
             Ok(Message::QuickStep(step)) => {
+                retry = None;
                 close(&window, &mut active);
+                search::remember_quick(&state, &step);
                 follow = totp::Follow::after_quick(step, &state, &uia);
                 quick_pending = follow.is_some();
                 due = follow.as_ref().map(|_| Instant::now() + Duration::from_millis(650));
@@ -1123,6 +1183,7 @@ fn listen(
                 close(&window, &mut active);
             }
             Ok(Message::Focus) if enabled && !save::active() => {
+                retry = None;
                 if let Some(p) = active.as_mut() {
                     if p.poll_visibility(&state, &uia, &window).is_ok() {
                         due = None;
@@ -1138,13 +1199,15 @@ fn listen(
                 }
                 follow = None;
                 previous.clear();
+                masked_signup = None;
                 change_source = None;
+                manual = None;
                 recent = None;
                 due = None;
             }
             Ok(Message::Generate(id, options, settings_open)) if current == Some(id) => {
                 let Some(p) = active.as_mut() else { continue };
-                if p.data.mode != "register" || p.check_session(&state).is_err() {
+                if p.data.expanded || p.data.mode != "register" || p.check_session(&state).is_err() {
                     continue;
                 }
                 p.signup.generate(options);
@@ -1171,8 +1234,37 @@ fn listen(
                 p.signup = signup::Signup::default();
                 let _ = present(&window, p);
             }
-            Ok(Message::ApplySignup(id)) if current == Some(id) => {
+            Ok(Message::CustomPassword(id)) if current == Some(id) => {
                 let Some(p) = active.as_mut() else { continue };
+                if p.data.mode != "register" || p.data.expanded || p.validate(&state, &uia).is_err() {
+                    continue;
+                }
+                due = None;
+                serial = serial.wrapping_add(1);
+                p.data.id = serial;
+                p.signup = signup::Signup::default();
+                if p.focus_panel(&window).is_err() {
+                    close(&window, &mut active);
+                }
+            }
+            Ok(Message::ApplySignup(id, password)) if current == Some(id) => {
+                let Some(p) = active.as_mut() else { continue };
+                if p.data.expanded != password.is_some() { continue; }
+                if let Some(secret) = password {
+                    if p.data.mode != "register" || !signup::valid_password(&secret)
+                        || p.keep_visible(&state, &uia, &window).is_err()
+                    {
+                        close(&window, &mut active);
+                        continue;
+                    }
+                    hide_panel(&window, true);
+                    p.data.expanded = false;
+                    if p.resume_browser(&uia).is_err() {
+                        close(&window, &mut active);
+                        continue;
+                    }
+                    p.signup.password = Some(secret);
+                }
                 if p.data.mode != "register" && p.signup.draft_id.is_none() {
                     continue;
                 }
@@ -1182,6 +1274,7 @@ fn listen(
                     crate::diag_log::warn("browser-popup", "注册表单或会话已变化，取消填入");
                     close(&window, &mut active);
                 } else {
+                    manual = None;
                     if let Some(id) = &p.signup.draft_id {
                         previous.retain(|(old, _)| !p.target.same_registration(&uia, old));
                         if previous.len() >= 16 {
@@ -1212,13 +1305,16 @@ fn listen(
                 let Some(session) = guard.as_mut() else {
                     continue;
                 };
+                let username = p.resolve_username(&uia, session, change_source.as_ref(), username);
                 let draft = uuid::Uuid::new_v4().to_string();
+                manual = None;
                 session.registrations.push(crate::state::RegistrationDraft {
                     id: draft.clone(),
                     site,
                     username,
                     password: Default::default(),
                     partial: false,
+                    manual_change: p.target.changing(),
                     edit: None,
                 });
                 drop(guard);
@@ -1290,6 +1386,35 @@ fn listen(
                 {
                     due = Some(Instant::now());
                 }
+            }
+            Ok(Message::Edited(id)) if current == Some(id) => {
+                due = None;
+                let Some(p) = close(&window, &mut active) else { continue };
+                if !matches!(p.data.mode, "register" | "registered" | "partial" | "refused")
+                    || p.data.expanded || p.target.old_field(&uia)
+                {
+                    continue;
+                }
+                // 用户在网页改写后，原草稿只供主动找回，不能再当作最终密码自动推荐。
+                if p.signup.draft_id.is_some() {
+                    watch = None;
+                    previous.retain(|(old, _)| !p.target.same_registration(&uia, old));
+                }
+                if !p.data.changing || p.target.page.origin() != p.target.input_page.origin()
+                    || p.validate(&state, &uia).is_err()
+                {
+                    continue;
+                }
+                let Ok(guard) = state.session.try_lock() else { continue };
+                let Some(session) = guard.as_ref() else { continue };
+                let username = p.resolve_username(&uia, session, change_source.as_ref(), String::new());
+                manual = Some(save::ManualChange {
+                    target: p.target,
+                    session: session.session_id,
+                    username,
+                    expires: Instant::now() + Duration::from_secs(180),
+                    watch: save::Watch::new(uuid::Uuid::new_v4().to_string()),
+                });
             }
             Ok(Message::Close(id)) if current == Some(id) => {
                 due = None;
@@ -1435,6 +1560,12 @@ fn listen(
                             });
                         } else if p.data.mode != "identity" {
                             p.remember_login(&state, i);
+                            if !state.get_hide_on_blur() && matches!(p.data.mode, "username" | "password" | "both")
+                                && let Some(qa) = app.get_webview_window("quick-access")
+                                && qa.is_visible().unwrap_or(false)
+                            {
+                                let _ = qa.emit_to("quick-access", "quick-access-target-changed", ());
+                            }
                             follow = totp::Follow::after_fill(&p, i, mode, &state);
                         }
                         crate::diag_log::info("browser-popup", &format!("#{id} 已完成填充"));
@@ -1497,18 +1628,40 @@ fn listen(
                         );
                         continue;
                     }
+                    let pending_retry = retry.take();
                     let probe_next = std::mem::take(&mut quick_pending);
                     let Some((hwnd, pid)) = Target::browser_window(&uia) else {
                         follow = None;
+                        if pending_retry.is_some() { continue; }
                         desktop_panel = desktop::Panel::open(&state, &uia, &window, serial);
                         continue;
                     };
-                    if !browser_enabled {
+                    if !browser_enabled || pending_retry.is_some_and(|(h, p, _)| (h, p) != (hwnd, pid)) {
                         continue;
                     }
-                    let result = Popup::new(&app, &uia, serial, hwnd, pid, &mut trace, &previous)
+                    // 仅重新探测，不重放用户点击、密码续填或动态码写入。
+                    let masked = masked_signup.as_ref().map(|(_, t)| t);
+                    let detected = Popup::new(&app, &uia, serial, hwnd, pid, &mut trace, &previous, masked)
                         .and_then(|mut p| {
-                            p.validate(&state, &uia)?;
+                            p.check_session(&state)?;
+                            p.target.refresh_display_rect(&uia)?;
+                            if p.layout.needs_reposition(p.target.rect) {
+                                p.layout = p.target.layout(&uia);
+                                p.target.refresh_display_rect(&uia)?;
+                            }
+                            Ok(p)
+                        });
+                    if let Err(reason) = &detected {
+                        let attempt = pending_retry.map_or(0, |(_, _, n)| n);
+                        if let Some(delay) = probe_retry(reason, attempt) {
+                            retry = Some((hwnd, pid, attempt + 1));
+                            due = Some(Instant::now() + delay);
+                            quick_pending = probe_next;
+                            crate::diag_log::debug("browser-popup",
+                                &format!("#{serial} {reason}，{}ms 后重新识别", delay.as_millis()));
+                        }
+                    }
+                    let result = detected.and_then(|mut p| {
                             if probe_next && !follow.as_ref().is_some_and(|f| f.expects(p.target.kind)) {
                                 return Ok(None);
                             }
@@ -1562,6 +1715,9 @@ fn listen(
                                     started.elapsed().as_millis()
                                 ),
                             );
+                            if p.data.mode == "register" && p.target.masked_single_signup() {
+                                masked_signup = Some((Instant::now(), p.target.clone()));
+                            }
                             active = Some(p);
                         }
                         Err(reason) => {
@@ -1575,7 +1731,7 @@ fn listen(
                         }
                         log_close(p, reason);
                         close(&window, &mut active);
-                    } else if let Some(p) = active.as_mut().filter(|p| p.data.mode == "totp") {
+                    } else if let Some(p) = active.as_mut().filter(|p| p.data.mode == "totp" && p.rect_gap.is_none()) {
                         if p.tick_code(&state, &uia, &window).is_none() {
                             close(&window, &mut active);
                         }

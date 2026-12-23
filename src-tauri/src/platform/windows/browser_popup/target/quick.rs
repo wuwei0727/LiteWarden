@@ -19,14 +19,24 @@ pub(crate) fn opening(hwnd: isize) {
     *UNTIL.lock().unwrap() = Some(Instant::now() + Duration::from_millis(350));
 }
 
+// 钉住的快捷窗可长期显示。只在它占用前台、切换窗口或写入期间暂停建议。
+fn pause_suggestions(quick: isize, foreground: isize, busy: bool, cooling: bool) -> bool {
+    busy || cooling || (quick != 0 && quick == foreground)
+}
+
 pub(crate) fn suppressed() -> bool {
-    let hwnd = WINDOW.load(Ordering::Acquire);
-    BUSY.load(Ordering::Acquire)
-        || UNTIL
-            .lock()
-            .unwrap()
-            .is_some_and(|end| Instant::now() < end)
-        || (hwnd != 0 && unsafe { IsWindowVisible(HWND(hwnd as _)).as_bool() })
+    pause_suggestions(
+        WINDOW.load(Ordering::Acquire),
+        unsafe { GetForegroundWindow() }.0 as isize,
+        BUSY.load(Ordering::Acquire),
+        UNTIL.lock().unwrap().is_some_and(|end| Instant::now() < end),
+    )
+}
+
+pub(crate) fn refocus_after_blur() {
+    if !suppressed() {
+        super::super::post(super::super::Message::Focus);
+    }
 }
 
 pub(crate) struct Filling;
@@ -823,7 +833,7 @@ fn browser(
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    let mut t = Target::capture(uia, hwnd, info.pid, &mut Default::default(), &[])?;
+    let mut t = Target::capture(uia, hwnd, info.pid, &mut Default::default(), std::iter::empty())?;
     if t.kind != kind
         || !same(uia, &edit, &t.field)
         || t.page != page
@@ -1032,6 +1042,15 @@ pub(crate) fn fill(
 mod tests {
     use super::*;
     use AutoTypeStep::*;
+
+    #[test]
+    fn pinned_window_only_blocks_while_active_or_filling() {
+        assert!(!pause_suggestions(0, 0, false, false));
+        assert!(pause_suggestions(1, 1, false, false));
+        assert!(!pause_suggestions(1, 2, false, false));
+        assert!(pause_suggestions(1, 2, true, false));
+        assert!(pause_suggestions(1, 2, false, true));
+    }
 
     #[test]
     fn hints_expire_and_never_follow_a_different_window() {

@@ -43,6 +43,7 @@ pub struct RegistrationDraft {
     pub username: String,
     pub password: zeroize::Zeroizing<String>,
     pub partial: bool,
+    pub manual_change: bool,
     pub edit: Option<RegistrationEdit>,
 }
 
