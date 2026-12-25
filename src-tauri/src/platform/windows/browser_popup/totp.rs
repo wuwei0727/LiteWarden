@@ -59,6 +59,7 @@ pub(super) struct Follow {
     origin: String,
     at: Instant,
     probe: usize,
+    resumed: Option<Instant>,
     gap: Option<Instant>,
 }
 
@@ -255,6 +256,12 @@ fn can_wait(next: Field, elapsed: Duration) -> bool {
     next == Field::Totp && elapsed < Duration::from_secs(3)
 }
 
+fn probe_elapsed(login: Instant, resumed: Option<Instant>, now: Instant) -> Duration {
+    resumed.map_or_else(|| now.duration_since(login), |t| {
+        now.duration_since(t) + Duration::from_millis(PROBES_MS[0])
+    })
+}
+
 fn probe_due(cursor: &mut usize, elapsed: Duration) -> bool {
     let ready = PROBES_MS.partition_point(|ms| Duration::from_millis(*ms) <= elapsed);
     if ready <= *cursor {
@@ -366,7 +373,7 @@ impl Follow {
         Some(Self {
             id: cipher.id.clone(), next: Field::Totp, username: m.username.clone(), related: false,
             bar: target.address_bar_handle(), session: m.session, window: target.hwnd.0 as isize,
-            origin: target.input_page.origin().ascii_serialization(), at, probe: 0, gap: None,
+            origin: target.input_page.origin().ascii_serialization(), at, probe: 0, resumed: None, gap: None,
         })
     }
 
@@ -406,6 +413,7 @@ impl Follow {
             origin: step.page.origin().ascii_serialization(),
             at: Instant::now(),
             probe: 0,
+            resumed: None,
             gap: None,
         })
     }
@@ -474,6 +482,7 @@ impl Follow {
             origin: p.target.input_page.origin().ascii_serialization(),
             at: Instant::now(),
             probe: 0,
+            resumed: None,
             gap: None,
         })
     }
@@ -529,6 +538,7 @@ impl Follow {
             }
         } else if self.gap.take().is_some() {
             self.probe = 0;
+            self.resumed = Some(Instant::now());
             crate::diag_log::debug("browser-popup", "续填已重新核对原站点");
         }
         Ok(())
@@ -539,7 +549,9 @@ impl Follow {
         if self.next != Field::Totp || self.gap.is_some() {
             return false;
         }
-        probe_due(&mut self.probe, self.at.elapsed())
+        // 恢复后立即探测一次，随后按恢复时间重试。登录关联仍按原始时间过期。
+        let elapsed = probe_elapsed(self.at, self.resumed, Instant::now());
+        self.at.elapsed() < WINDOW && probe_due(&mut self.probe, elapsed)
     }
 
     pub fn password_pending(&self) -> bool {
@@ -612,6 +624,7 @@ impl Follow {
         state.touch_activity();
         self.at = Instant::now();
         self.probe = 0;
+        self.resumed = None;
         self.related &= !exact_host;
         self.next = Field::Totp;
         Ok(has_totp)
@@ -1670,6 +1683,16 @@ mod tests {
         assert!(can_wait(Field::Totp, Duration::from_millis(1500)));
         assert!(!can_wait(Field::Totp, Duration::from_secs(3)));
         assert!(!can_wait(Field::Password, Duration::ZERO));
+    }
+
+    #[test]
+    fn late_prompt_return_keeps_followup_probes() {
+        let login = Instant::now();
+        let back = login + Duration::from_secs(61);
+        let mut cursor = 0;
+        for ms in [0, 500, 1300] {
+            assert!(probe_due(&mut cursor, probe_elapsed(login, Some(back), back + Duration::from_millis(ms))));
+        }
     }
 
     #[test]

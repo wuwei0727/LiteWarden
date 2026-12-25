@@ -99,28 +99,56 @@ pub(super) fn remember_quick(state: &AppState, step: &totp::QuickStep) {
 #[derive(Default)]
 pub(super) struct Usage(std::collections::HashMap<String, (usize, u64)>);
 
-impl Usage {
-    // 使用记录只影响排序。数据库忙时不让监听线程等待，也不积压后台任务。
-    pub(super) fn for_popup(app: &AppHandle, target: &Target) -> Self {
-        static READER: OnceLock<mpsc::SyncSender<(AppHandle, String, mpsc::Sender<Usage>)>> = OnceLock::new();
-        let sender = READER.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<(AppHandle, String, mpsc::Sender<Usage>)>(1);
-            let _ = std::thread::Builder::new().name("lw-popup-usage".into()).spawn(move || {
-                for (app, key, reply) in rx {
-                    let _ = reply.send(Self::read(&app.state::<AppState>(), key));
-                }
-            });
-            tx
-        });
-        let (reply, rx) = mpsc::channel();
-        if sender.try_send((app.clone(), scope(&target.page, &target.input_page), reply)).is_err() {
-            return Self::default();
-        }
-        rx.recv_timeout(Duration::from_millis(35)).unwrap_or_default()
-    }
+struct RankingRequest {
+    app: AppHandle,
+    hwnd: isize,
+    key: Option<String>,
+    reply: mpsc::Sender<(String, Usage)>,
+}
 
-    pub(super) fn load(state: &AppState, target: &Target) -> Self {
-        Self::read(state, scope(&target.page, &target.input_page))
+fn ranking_reader() -> &'static mpsc::SyncSender<RankingRequest> {
+    static READER: OnceLock<mpsc::SyncSender<RankingRequest>> = OnceLock::new();
+    READER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<RankingRequest>(1);
+        let _ = std::thread::Builder::new().name("lw-popup-usage".into()).spawn(move || {
+            for job in rx {
+                let title = Target::window_title_hint(HWND(job.hwnd as _));
+                let usage = job.key.map(|key| Usage::read(&job.app.state::<AppState>(), key))
+                    .unwrap_or_default();
+                let _ = job.reply.send((title, usage));
+            }
+        });
+        tx
+    })
+}
+
+pub(super) fn warm_ranking() {
+    let _ = ranking_reader();
+}
+
+// 标题和历史仅作推荐，超时则保留网址匹配。每个请求独立回传，迟到的结果不会覆盖下一页。
+fn ranking_result(rx: mpsc::Receiver<(String, Usage)>) -> (String, Usage) {
+    rx.recv_timeout(Duration::from_millis(35)).unwrap_or_else(|_| {
+        crate::diag_log::debug("browser-popup", "推荐排序未就绪，使用网址匹配");
+        Default::default()
+    })
+}
+
+impl Usage {
+    pub(super) fn for_popup(app: &AppHandle, target: &Target) -> (String, Self) {
+        let (reply, rx) = mpsc::channel();
+        let history = matches!(target.kind, Field::Username | Field::Password)
+            && target.registration.is_none();
+        let request = RankingRequest {
+            app: app.clone(),
+            hwnd: target.hwnd.0 as isize,
+            key: history.then(|| scope(&target.page, &target.input_page)),
+            reply,
+        };
+        if ranking_reader().try_send(request).is_err() {
+            return Default::default();
+        }
+        ranking_result(rx)
     }
 
     fn read(state: &AppState, key: String) -> Self {
@@ -326,8 +354,7 @@ impl Popup {
         } else {
             self.target.validate(uia)?;
         }
-        let title = self.target.title_hint();
-        let usage = Usage::load(state, &self.target);
+        let (title, usage) = Usage::for_popup(window.app_handle(), &self.target);
         let domains = domains(&self.target);
         let guard = state.session.try_lock().map_err(|_| "密码库忙")?;
         let mut candidates: Vec<_> = guard
@@ -444,7 +471,18 @@ impl Popup {
     ) -> Result<(), &'static str> {
         if self.data.expanded {
             // 仅放宽展示条件。选择条目仍由 keep_visible 要求浮窗持有前台。
-            if self.pending_search && unsafe { GetForegroundWindow() } == self.target.hwnd {
+            let front = unsafe { GetForegroundWindow() };
+            // 前台交接时 Windows 可能暂时返回空句柄。只保留展示，填入仍需 keep_visible。
+            if front.0.is_null() {
+                self.check_session(state)?;
+                let now = Instant::now();
+                if now.duration_since(*self.focus_gap.get_or_insert(now)) < PAGE_BLUR {
+                    return self.target.validate_source();
+                }
+                return Err("搜索窗口失焦超时");
+            }
+            self.focus_gap = None;
+            if self.pending_search && front == self.target.hwnd {
                 self.check_session(state)?;
                 return self.target.prepare_login_search(uia, false);
             }
@@ -635,6 +673,16 @@ fn stable_rect(last: &mut Option<RECT>, sample: Option<RECT>) -> Option<RECT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_ranking_does_not_replace_next_request() {
+        let (late, pending) = mpsc::channel();
+        assert!(ranking_result(pending).0.is_empty());
+        let (tx, next) = mpsc::channel();
+        assert!(late.send(("old".into(), Usage::default())).is_err());
+        tx.send(("new".into(), Usage::default())).unwrap();
+        assert_eq!(ranking_result(next).0, "new");
+    }
 
     #[test]
     fn motion_is_measured_from_last_layout_not_last_sample() {

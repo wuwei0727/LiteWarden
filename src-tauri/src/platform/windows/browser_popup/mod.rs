@@ -183,7 +183,10 @@ pub fn popup_action(
         "pick-code" | "bind-code" => {
             index.is_some_and(|i| post(Message::PickCode(id, i, action == "bind-code")))
         }
-        "expand" => post(Message::Expand(id)),
+        "expand" => {
+            crate::diag_log::debug("browser-popup", &format!("#{id} 收到展开请求"));
+            post(Message::Expand(id))
+        }
         "collapse" => post(Message::Collapse(id)),
         "choose" if index.is_some() => post(Message::Choose(id, index, mode, Instant::now())),
         _ => false,
@@ -415,14 +418,7 @@ impl Popup {
         let mut accounts = None;
         let mut rows = Vec::new();
         trace.stage("历史排序")?;
-        let title = target.title_hint();
-        let usage = if matches!(target.kind, Field::Username | Field::Password)
-            && target.registration.is_none()
-        {
-            search::Usage::for_popup(app, &target)
-        } else {
-            search::Usage::default()
-        };
+        let (title, usage) = search::Usage::for_popup(app, &target);
         trace.stage("匹配条目")?;
         let guard = state.session.try_lock().map_err(|_| "密码库正在使用")?;
         let mut signup = signup::Signup::default();
@@ -1097,7 +1093,7 @@ impl FormCache {
 
 #[derive(Default)]
 struct Attempt {
-    focused: Option<IUIAutomationElement>,
+    focused: Option<(IUIAutomationElement, target::Classification)>,
     stage_start: Option<Instant>,
     stage_name: &'static str,
     timings: String,
@@ -1251,6 +1247,7 @@ fn listen(
     let mut form_cache: Option<FormCache> = None;
     let mut masked_signup: Option<(Instant, Target)> = None;
     let mut recent: Option<(Instant, FilledInputs)> = None;
+    search::warm_ranking();
     let mut reader = focus::Reader::new();
     let mut due: Option<Instant> = None;
     let mut retry: Option<(HWND, u32, u8)> = None;
@@ -2052,7 +2049,7 @@ fn listen(
                         quick_pending = probe_next;
                         continue;
                     };
-                    let field = match result {
+                    let (field, classification) = match result {
                         Ok(field) => field,
                         Err(reason) => {
                             let attempt = pending_retry.map_or(0, |(_, _, n)| n);
@@ -2066,12 +2063,12 @@ fn listen(
                         }
                     };
                     if probe_next && follow.as_ref().is_some_and(|f| f.expects(Field::Totp))
-                        && target::probe_kind(&field) != Ok(Field::Totp)
+                        && classification.usual != Ok(Field::Totp)
                     {
                         continue;
                     }
                     probe::track(hwnd, &field);
-                    trace.focused = Some(field);
+                    trace.focused = Some((field, classification));
                     let budget = probe::Budget::begin(&uia, started);
                     let detected = Popup::new(&app, &uia, serial, hwnd, pid, &mut trace, &previous, form_cache.as_ref(), masked, known_login.as_ref(), |target| {
                         if probe::check().is_ok() {

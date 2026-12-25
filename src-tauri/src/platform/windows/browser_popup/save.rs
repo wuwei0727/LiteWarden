@@ -468,12 +468,24 @@ fn matches_login(c: &VaultCipher, site: &str, user: &str) -> bool {
         && c.uris.iter().any(|v| origin(v).as_deref() == Some(site))
 }
 
+// 邮箱域名大小写不影响提醒去重。保留本地部分大小写，绝不放宽更新目标匹配。
+fn reminder_user(user: &str) -> String {
+    let user = user.trim();
+    match user.split_once('@') {
+        Some((local, domain)) if !local.is_empty() && domain.contains('.') && !domain.contains('@') =>
+            format!("{local}@{}", domain.to_ascii_lowercase()),
+        _ => user.to_owned(),
+    }
+}
+
 // 只过滤普通登录的自动提醒。手动保存、注册、改密仍按原流程核对。
 fn skip_login_reminder(
     ciphers: &[VaultCipher], site: &str, user: &str, password: &str,
 ) -> Option<&'static str> {
+    let key = reminder_user(user);
     for c in ciphers {
-        if !matches_login(c, site, user) { continue; }
+        let Some(saved_user) = c.username.as_deref() else { continue };
+        if reminder_user(saved_user) != key || !matches_login(c, site, saved_user) { continue; }
         let Some(saved) = c.password.as_deref().filter(|v| !v.is_empty()) else { continue };
         if password.is_empty() {
             return Some("已有同站账号，未取得可比密码，跳过自动更新提醒");
@@ -787,6 +799,13 @@ mod tests {
             }
             DestroyWindow(hwnd).unwrap();
         }
+    }
+
+    #[test]
+    fn reminder_normalizes_only_email_domain() {
+        assert_eq!(reminder_user("Demo@EXAMPLE.org"), reminder_user("Demo@example.org"));
+        assert_ne!(reminder_user("Demo@example.org"), reminder_user("demo@example.org"));
+        assert_ne!(reminder_user("Demo"), reminder_user("demo"));
     }
 
     #[test]

@@ -71,6 +71,7 @@ unsafe fn keys(rows: &[Detail]) -> Vec<(String, Vec<u8>, Vec<u8>, String, String
 fn replace(
     clear: impl FnOnce() -> HRESULT,
     add: impl FnOnce() -> HRESULT,
+    verify: impl FnOnce() -> Result<bool, String>,
     restore: impl FnOnce() -> HRESULT,
 ) -> Result<(), String> {
     let hr = clear();
@@ -78,14 +79,17 @@ fn replace(
         return Err(format!("缓存清理失败 hr=0x{:08X}", hr.0 as u32));
     }
     let hr = add();
-    if hr.is_err() {
-        let rollback = restore();
-        return Err(format!(
-            "缓存写入失败 hr=0x{:08X} 恢复=0x{:08X}",
-            hr.0 as u32, rollback.0 as u32
-        ));
+    // 回读接口本身不可用时保留刚写入的缓存，避免再次清空。
+    if hr.is_ok() && verify()? {
+        return Ok(());
     }
-    Ok(())
+    let reason = if hr.is_err() {
+        format!("缓存写入失败 hr=0x{:08X}", hr.0 as u32)
+    } else {
+        "系统缓存回读不一致".to_owned()
+    };
+    let rollback = restore();
+    Err(format!("{reason} 恢复=0x{:08X}", rollback.0 as u32))
 }
 
 pub(super) unsafe fn update(lib: HMODULE, rows: &[Detail], add: Add) -> Result<(), String> {
@@ -126,24 +130,32 @@ pub(super) unsafe fn update(lib: HMODULE, rows: &[Detail], add: Add) -> Result<(
             || if prev.is_empty() { S_OK } else { clear(&ID) },
             || write(rows),
             || {
+                // 系统可能延迟发布新快照。先只读重试，确认不一致才恢复旧缓存。
+                for delay in [0, 60, 150] {
+                    if delay != 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                    }
+                    let current = match snapshot(lib) {
+                        Err(_) if delay != 150 => continue,
+                        result => result?,
+                    };
+                    let actual = if current.count == 0 {
+                        &[][..]
+                    } else {
+                        std::slice::from_raw_parts(current.data, current.count as usize)
+                    };
+                    if keys(actual) == expected {
+                        log_plugin_event(&format!("系统缓存回读一致 数量={}", actual.len()));
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            },
+            || {
                 let hr = clear(&ID);
                 if hr.is_err() { hr } else { write(prev) }
             },
         )?;
-        let current = snapshot(lib)?;
-        let actual = if current.count == 0 {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(current.data, current.count as usize)
-        };
-        if keys(actual) != expected {
-            return Err(format!(
-                "系统缓存回读不一致 目标={} 实际={}",
-                rows.len(),
-                actual.len()
-            ));
-        }
-        log_plugin_event(&format!("系统缓存回读一致 数量={}", actual.len()));
         Ok(())
     }
 }
@@ -153,7 +165,7 @@ mod tests {
     use super::*;
     #[test]
     fn failed_clear_never_appends() {
-        assert!(replace(|| E_FAIL, || panic!(), || panic!()).is_err());
+        assert!(replace(|| E_FAIL, || panic!(), || panic!(), || panic!()).is_err());
     }
     #[test]
     fn failed_add_restores_snapshot() {
@@ -162,6 +174,7 @@ mod tests {
             replace(
                 || S_OK,
                 || E_FAIL,
+                || panic!(),
                 || {
                     restored = true;
                     S_OK
@@ -170,6 +183,17 @@ mod tests {
             .is_err()
         );
         assert!(restored);
+    }
+    #[test]
+    fn partial_success_restores_snapshot() {
+        let mut restored = false;
+        assert!(replace(|| S_OK, || S_OK, || Ok(false), || {
+            restored = true;
+            S_OK
+        }).is_err());
+        assert!(restored);
+        assert!(replace(|| S_OK, || S_OK, || Ok(true), || panic!()).is_ok());
+        assert!(replace(|| S_OK, || S_OK, || Err("read".into()), || panic!()).is_err());
     }
     #[test]
     fn assertion_response_has_expected_ctap_shape() {

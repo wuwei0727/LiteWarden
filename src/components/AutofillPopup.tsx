@@ -365,7 +365,16 @@ function Compact({ data }: { data: Suggestions }) {
     </div>
     {data.destination && row && <Destination data={data} />}
     {!locked && <div className="flex h-7 shrink-0 border-t bg-surface-muted/60 text-[11px] text-fg-muted">
-      <button onClick={expand} className="flex flex-1 items-center justify-center gap-1 hover:bg-surface-hover hover:text-fg">
+      <button
+        onPointerDown={(event) => {
+          // 非激活浮窗切换焦点时可能丢失 click。只在主指针按下时展开，键盘仍用 click。
+          if (event.isPrimary && event.button === 0) {
+            event.preventDefault();
+            expand();
+          }
+        }}
+        onClick={(event) => { if (event.detail === 0) expand(); }}
+        className="flex flex-1 items-center justify-center gap-1 hover:bg-surface-hover hover:text-fg">
       {row ? "其他登录信息" : "搜索密码库"}<ChevronDown className="size-3.5" />
       </button>
       {row?.accountAction === "switch" && <button

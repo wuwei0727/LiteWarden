@@ -298,6 +298,34 @@ pub(super) fn probe_kind(e: &IUIAutomationElement) -> Result<Field, &'static str
     probe_with_kind(e, field_kind(e))
 }
 
+pub(super) struct Classification {
+    pub usual: Result<Field, &'static str>,
+    resolved: Result<Field, &'static str>,
+}
+
+pub(super) fn classify_focus(field: &IUIAutomationElement) -> Classification {
+    let usual_kind = probe_kind(field);
+    let resolved = usual_kind
+        .map(|kind| {
+            if kind == Field::Username && registration::revealed_candidate(field) {
+                Field::Password
+            } else {
+                kind
+            }
+        })
+        .or_else(|error| {
+            if (protected_field(field) || registration::revealed_candidate(field))
+                && otp::hint(&input_hint(field)) == otp::Hint::Other
+                && registration::eligible(field)
+            {
+                Ok(Field::Password)
+            } else {
+                Err(error)
+            }
+        });
+    Classification { usual: usual_kind, resolved }
+}
+
 fn probe_with_kind(e: &IUIAutomationElement, result: Result<Field, &'static str>) -> Result<Field, &'static str> {
     if !matches!(result, Err("未识别为登录账号或密码框" | "焦点不是标准编辑框")) {
         return result;
@@ -770,7 +798,11 @@ impl Target {
     }
 
     pub fn title_hint(&self) -> String {
-        strip_browser_title_suffix(&get_window_title(self.hwnd)).to_ascii_lowercase()
+        Self::window_title_hint(self.hwnd)
+    }
+
+    pub(super) fn window_title_hint(hwnd: HWND) -> String {
+        strip_browser_title_suffix(&get_window_title(hwnd)).to_ascii_lowercase()
     }
 
     pub fn match_kind(&self, cipher: &VaultCipher, title: &str) -> Option<Match> {
@@ -810,38 +842,23 @@ impl Target {
     ) -> Result<Self, &'static str> {
         trace.stage("焦点复核")?;
         unsafe {
-            let field = if let Some(field) = trace.focused.take() {
+            let (field, classification) = if let Some((field, kind)) = trace.focused.take() {
                 if GetForegroundWindow()!=hwnd || !field.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool()) {
                     return Err("输入焦点已变化");
                 }
-                field
+                (field, kind)
             } else {
                 // 快捷窗直接调用，不经过异步识别。
                 if is_target_elevated_above_self(pid) {
                     return Err("浏览器权限高于 LiteWarden");
                 }
-                uia.GetFocusedElement().map_err(|_| "无法读取焦点控件")?
+                let input = uia.GetFocusedElement().map_err(|_| "无法读取焦点控件")?;
+                let kind = classify_focus(&input);
+                (input, kind)
             };
             trace.stage("控件类型")?;
-            let usual_kind = probe_kind(&field);
-            let kind = usual_kind
-                .map(|kind| {
-                    if kind == Field::Username && registration::revealed_candidate(&field) {
-                        Field::Password
-                    } else {
-                        kind
-                    }
-                })
-                .or_else(|error| {
-                    if (protected_field(&field) || registration::revealed_candidate(&field))
-                        && otp::hint(&input_hint(&field)) == otp::Hint::Other
-                        && registration::eligible(&field)
-                    {
-                        Ok(Field::Password)
-                    } else {
-                        Err(error)
-                    }
-                })?;
+            let usual_kind = classification.usual;
+            let kind = classification.resolved?;
             trace.stage("文档")?;
             trace.kind = Some(kind);
             let root = uia

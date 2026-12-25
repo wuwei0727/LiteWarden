@@ -3,7 +3,8 @@ use super::super::window_probe::is_target_elevated_above_self;
 use super::*;
 use windows::{Win32::Foundation::POINT, core::AgileReference};
 type FieldRef = AgileReference<IUIAutomationElement>;
-type ResultRef = Result<FieldRef, &'static str>;
+type Classified<T> = (T, target::Classification);
+type ResultRef = Result<Classified<FieldRef>, &'static str>;
 const LIMIT: Duration = Duration::from_millis(320);
 pub(super) const SLOW: &str = "焦点读取超时";
 pub(super) const BUSY: &str = "焦点工作线程繁忙";
@@ -75,7 +76,14 @@ impl Job {
         if !self.current() {
             return Err(probe::STALE);
         }
-        AgileReference::new(&field.ok_or("无法读取焦点控件")?).map_err(|_| "焦点控件传递失败")
+        let field = field.ok_or("无法读取焦点控件")?;
+        // 属性查询也可能卡在浏览器进程，和焦点读取共享同一超时。
+        let kind = target::classify_focus(&field);
+        if !self.current() {
+            return Err(probe::STALE);
+        }
+        let reference = AgileReference::new(&field).map_err(|_| "焦点控件传递失败")?;
+        Ok((reference, kind))
     }
 }
 
@@ -87,6 +95,7 @@ fn worker(rx: mpsc::Receiver<Job>) {
     }
     if let Ok(uia) = super::super::browser_url::automation() {
         for job in rx {
+            let _budget = probe::Budget::begin(&uia, job.started);
             let result = job.read(&uia);
             let _ = job.reply.send(result);
         }
@@ -158,13 +167,13 @@ impl Reader {
         &mut self,
         hwnd: HWND,
         pid: u32,
-    ) -> Option<Result<IUIAutomationElement, &'static str>> {
+    ) -> Option<Result<Classified<IUIAutomationElement>, &'static str>> {
         let hwnd = hwnd.0 as isize;
         let started = Instant::now();
         if let Some(p) = &self.pending {
             let result = p.poll(hwnd, pid, started)?;
             self.pending = None;
-            return Some(result.and_then(|r| r.resolve().map_err(|_| "焦点控件传递失败")));
+            return Some(result.and_then(|(r, kind)| r.resolve().map(|e| (e, kind)).map_err(|_| "焦点控件传递失败")));
         }
         let point = CLICK
             .lock()
@@ -201,6 +210,37 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "需要 Windows UI Automation"]
+    fn inspect_browser_focus_worker() {
+        let handle: isize = std::env::var("LW_TEST_HWND").unwrap().parse().unwrap();
+        let expected = match std::env::var("LW_TEST_FIELD").unwrap().as_str() {
+            "username" => Field::Username,
+            "password" => Field::Password,
+            "totp" => Field::Totp,
+            _ => panic!("unknown test field"),
+        };
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let hwnd = HWND(handle as _);
+            assert_eq!(GetForegroundWindow(), hwnd);
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut reader = Reader::new();
+            let start = Instant::now();
+            loop {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                assert_eq!(GetForegroundWindow(), hwnd);
+                if let Some(Ok((field, kind))) = reader.poll(hwnd, pid) {
+                    assert!(field.CurrentHasKeyboardFocus().unwrap().as_bool());
+                    assert_eq!(kind.usual, Ok(expected));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            CoUninitialize();
+        }
+    }
     #[test]
     #[ignore = "需要 Windows UI Automation"]
     fn focus_reference_crosses_real_mta_threads() {
