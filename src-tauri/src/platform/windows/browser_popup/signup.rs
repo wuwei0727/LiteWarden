@@ -89,6 +89,7 @@ impl Signup {
             password: self.password.take()?,
             partial: true,
             manual_change: false,
+            login_reminder: false,
             edit: None,
         });
         self.draft_id = Some(id);
@@ -192,14 +193,17 @@ impl Popup {
         if replacing && filled {
             self.data.generation = self.data.generation.wrapping_add(1);
         }
-        let complete = filled
-            && (!self.target.registration_pair()
-                || self
-                    .target
-                    .follow_registration_focus(uia)
-                    .and_then(|_| self.target.registration_input(uia, true))
-                    .and_then(|input| input.write(&draft.password))
-                    .is_some());
+        let complete = if filled && self.target.registration_pair() {
+            match self.target.complete_pair(uia, &draft.password) {
+                Ok(()) => true,
+                Err(reason) => {
+                    crate::diag_log::warn("browser-popup", &format!("确认密码未同步：{reason}"));
+                    false
+                }
+            }
+        } else {
+            filled
+        };
         let _ = self.target.follow_registration_focus(uia);
         draft.partial = !complete;
         self.data.mode = if complete {
@@ -232,11 +236,16 @@ mod tests {
         let mut signup = Signup::default();
         signup.generate(PasswordOptions::default());
         let mut drafts = vec![];
-        let draft = signup.prepare(&mut drafts, "example.test".into(), "demo".into()).unwrap();
+        let draft = signup
+            .prepare(&mut drafts, "example.test".into(), "demo".into())
+            .unwrap();
         let original = draft.password.clone();
         draft.edit = Some(crate::state::RegistrationEdit {
-            name: "test".into(), username: "user".into(), password: original.to_string(),
-            uri: "https://example.test".into(), folder_id: None,
+            name: "test".into(),
+            username: "user".into(),
+            password: original.to_string(),
+            uri: "https://example.test".into(),
+            folder_id: None,
         });
         let next = Zeroizing::new("test-replacement".to_owned());
         assert!(!write_first(draft, Some(next.clone()), |_| false));
@@ -284,7 +293,9 @@ mod tests {
         };
         let mut drafts = vec![];
         for _ in 0..2 {
-            let draft = signup.prepare(&mut drafts, "example.test".into(), "demo".into()).unwrap();
+            let draft = signup
+                .prepare(&mut drafts, "example.test".into(), "demo".into())
+                .unwrap();
             assert!(draft.password.as_str() == sample);
             assert!(!draft.manual_change);
         }

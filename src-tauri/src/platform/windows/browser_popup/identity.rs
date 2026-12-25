@@ -58,6 +58,10 @@ impl Kind {
         })
     }
 
+    pub fn unique_in(self, fields: &[Self]) -> bool {
+        fields.iter().filter(|&&k| k == self).count() == 1
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::First => "名",
@@ -115,6 +119,15 @@ impl Kind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_fields_are_skipped_even_when_one_is_empty() {
+        let fields = [Kind::Email, Kind::First, Kind::Email, Kind::City];
+        assert!(!Kind::Email.unique_in(&fields));
+        assert!(Kind::First.unique_in(&fields));
+        assert!(Kind::City.unique_in(&fields));
+        assert!(!Kind::Phone.unique_in(&fields));
+    }
+
     #[test]
     fn identity_parts_stay_separate() {
         assert_eq!(Kind::detect("Tel"), Some(Kind::Phone));

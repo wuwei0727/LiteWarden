@@ -114,7 +114,13 @@ $FullManifest = $ManifestRaw -replace '\s*<uap10:AllowExternalContent>true</uap1
 [System.IO.File]::WriteAllText((Join-Path $StageDir "AppxManifest.xml"), $FullManifest, [System.Text.UTF8Encoding]::new($false))
 
 Copy-Item $AssetsDir (Join-Path $StageDir "Assets") -Recurse
-Copy-Item $ReleaseExe (Join-Path $StageDir "litewarden.exe")
+# Explorer requires a signed executable to keep the tray GUID across versioned MSIX paths.
+$StagedExe = Join-Path $StageDir "litewarden.exe"
+Copy-Item $ReleaseExe $StagedExe
+& $SignTool sign /fd SHA256 /sha1 $Cert.Thumbprint $StagedExe | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "Failed to sign the packaged LiteWarden executable" }
+& $SignTool verify /pa $StagedExe | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "Failed to verify the packaged LiteWarden executable" }
 
 # 4. Pack and sign full MSIX
 $MsixOut = Join-Path $BuildDir "LiteWarden_${AppBaseVersion}_x64.msix"

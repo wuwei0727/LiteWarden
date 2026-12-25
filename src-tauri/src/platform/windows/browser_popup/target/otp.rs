@@ -32,10 +32,13 @@ pub(super) fn hint(text: &str) -> Hint {
         "securitycode",
         "2fa",
         "twofactor",
+        "secondfactor",
         "mfacode",
         "验证码",
         "动态码",
         "双重验证",
+        "双因素认证",
+        "两步验证",
         "二步验证",
     ]) || s.replace("forgotpassword", "").contains("otp");
     if has(&[
@@ -43,6 +46,8 @@ pub(super) fn hint(text: &str) -> Hint {
         "recoverycode",
         "backupcode",
         "恢复码",
+        "恢复代码",
+        "恢复代碼",
         "备用码",
         "备份码",
         "图形验证",
@@ -75,8 +80,12 @@ pub(super) fn hint(text: &str) -> Hint {
     }
     if !strong
         && !generic
-        && (1..=6)
-            .any(|i| s.contains(&format!("digit{i}of6")) || s.contains(&format!("第{i}位共6位")))
+        && (1..=6).any(|i| {
+            s.contains(&format!("digit{i}of6"))
+                || s.contains(&format!("第{i}位共6位"))
+                || s == format!("{i}of6")
+                || s == format!("第{i}格共6格")
+        })
     {
         return Hint::Digit;
     }
@@ -92,10 +101,11 @@ pub(super) fn hint(text: &str) -> Hint {
 #[derive(Clone)]
 pub(in super::super) struct Codes {
     items: Vec<IUIAutomationElement>,
+    rects: Vec<RECT>,
     pub automatic: bool,
 }
 
-fn empty(e: &IUIAutomationElement) -> bool {
+pub(super) fn empty(e: &IUIAutomationElement) -> bool {
     !protected_field(e)
         && unsafe {
             value_pattern(e).is_some_and(|v| v.CurrentValue().is_ok_and(|text| text.is_empty()))
@@ -126,8 +136,163 @@ fn adjacent(a: RECT, b: RECT) -> bool {
         && (w - (b.right - b.left)).abs() <= w / 3
 }
 
+// 非标准名称仅用于进入分格探测，不能单独证明这是验证码。
+fn digit_shape(r: RECT, label: &str) -> bool {
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    h > 0
+        && w > 0
+        && w <= h * 2
+        && h <= w * 3
+        && hint(&format!("{label} verification code")) != Hint::Excluded
+        && ![
+            "search",
+            "搜索",
+            "password",
+            "密码",
+            "pin code",
+            "card number",
+            "银行卡",
+        ]
+        .iter()
+        .any(|word| label.contains(word))
+}
+
+pub(super) fn possible_digit(e: &IUIAutomationElement, label: &str) -> bool {
+    unsafe {
+        e.CurrentBoundingRectangle()
+            .is_ok_and(|r| digit_shape(r, label))
+    }
+}
+
+// 上方可有标题或多行说明，下方只取紧邻的辅助文字，排除切换验证方式的链接。
+fn label_gap(first: RECT, last: RECT, r: RECT) -> Option<i32> {
+    let h = first.bottom - first.top;
+    if h <= 0 || r.right <= first.left || r.left >= last.right || r.bottom <= r.top {
+        return None;
+    }
+    let above = first.top - r.bottom;
+    let below = r.top - first.bottom;
+    if (0..=2 * h).contains(&above) {
+        Some(above)
+    } else if (0..=h / 2).contains(&below) {
+        Some(below)
+    } else {
+        None
+    }
+}
+
+// 单框可能没有 autocomplete。只有同时具备双因素标题和登录挑战说明才提升置信度。
+#[derive(Default)]
+struct ChallengeText {
+    title: bool,
+    prompt: bool,
+    excluded: bool,
+}
+
+impl ChallengeText {
+    fn observe(&mut self, text: &str, close: bool) {
+        let s: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+        self.excluded |= hint(&format!("{text} verification code")) == Hint::Excluded;
+        self.title |= s.contains("twofactorauthentication") || s.contains("multifactorauthentication");
+        self.prompt |= close && s.contains("secondfactor")
+            && (s.contains("required") || s.contains("enter"))
+            && (s.contains("login") || s.contains("signin"));
+    }
+
+    fn qualifies(&self) -> bool {
+        self.title && self.prompt && !self.excluded
+    }
+}
+
+fn nearby_hint(labels: impl Iterator<Item = (i32, Hint)>) -> Option<Hint> {
+    let mut nearest = None;
+    for (gap, h) in labels {
+        if h == Hint::Excluded {
+            return Some(h);
+        }
+        if !matches!(h, Hint::Authenticator | Hint::Manual) {
+            continue;
+        }
+        if nearest.is_none_or(|(d, _)| gap < d || (gap == d && h == Hint::Authenticator)) {
+            nearest = Some((gap, h));
+        }
+    }
+    nearest.map(|(_, h)| h)
+}
+
+pub(super) fn wide_candidate(r: RECT, label: &str) -> bool {
+    let h = r.bottom - r.top;
+    let w = r.right - r.left;
+    h > 0
+        && w > 2 * h
+        && w <= 20 * h
+        && hint(label) == Hint::Other
+        && digit_shape(
+            RECT {
+                right: r.left + h,
+                ..r
+            },
+            label,
+        )
+        && ![
+            "name",
+            "address",
+            "邮编",
+            "地址",
+            "姓名",
+            "credit",
+            "coupon",
+            "邀请码",
+            "优惠码",
+        ]
+        .iter()
+        .any(|k| label.contains(k))
+}
+
+fn part(code: &str, count: usize, i: usize) -> Option<&str> {
+    match count {
+        1 if i == 0 => Some(code),
+        6 if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) && i < 6 => {
+            Some(&code[i..i + 1])
+        }
+        _ => None,
+    }
+}
+
+fn matches_progress(
+    code: &str,
+    count: usize,
+    sent: usize,
+    mut matches: impl FnMut(usize, &str) -> bool,
+) -> bool {
+    sent <= count
+        && matches!(count, 1 | 6)
+        && (0..count).all(|i| {
+            part(code, count, i).is_some_and(|v| matches(i, if i < sent { v } else { "" }))
+        })
+}
+
+fn value_is(e: &IUIAutomationElement, expected: &str) -> bool {
+    !protected_field(e)
+        && value_pattern(e)
+            .and_then(|p| unsafe { p.CurrentValue().ok() })
+            .is_some_and(|s| s.as_wide().iter().copied().eq(expected.encode_utf16()))
+}
+
+fn otp_visible(r: RECT) -> bool {
+    r.right - r.left > 2 && r.bottom - r.top > 2
+}
+
+#[test]
+fn otp_ignores_tiny_helper_but_keeps_six_boxes() {
+    let widths = [1, 65, 65, 65, 65, 65, 65];
+    assert_eq!(widths.into_iter().filter(|&side| otp_visible(RECT {
+        left: 0, top: 0, right: side, bottom: side,
+    })).count(), 6);
+}
+
 impl Target {
-    // 只看同一文档内紧贴六格上方、水平重叠的最近说明，忽略下方的其他验证方式。
     fn heading(&self, uia: &IUIAutomation, first: RECT, last: RECT) -> Option<Hint> {
         unsafe {
             let text = uia
@@ -136,40 +301,88 @@ impl Target {
                     &VARIANT::from(UIA_TextControlTypeId.0),
                 )
                 .ok()?;
-            let labels = self.docs[0].FindAll(TreeScope_Descendants, &text).ok()?;
+            let cache = uia.CreateCacheRequest().ok()?;
+            cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+            cache.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
+            cache.AddProperty(UIA_NamePropertyId).ok()?;
+            let labels = self.docs[0].FindAllBuildCache(TreeScope_Descendants, &text, &cache).ok()?;
             let n = labels.Length().ok()?;
             if n > 128 {
                 return None;
             }
-            let mut nearest = None;
+            let mut nearby = Vec::new();
+            let mut challenge = ChallengeText::default();
+            let height = first.bottom - first.top;
+            let wide = first == last && first.right - first.left > 2 * height;
             for i in 0..n {
+                probe::check().ok()?;
                 let e = labels.GetElement(i).ok()?;
-                let r = e.CurrentBoundingRectangle().ok()?;
-                let gap = first.top - r.bottom;
-                if gap < 0
-                    || gap > 2 * (first.bottom - first.top)
-                    || r.right <= first.left
-                    || r.left >= last.right
-                    || r.bottom <= r.top
-                    || e.CurrentIsOffscreen().ok()?.as_bool()
-                    || !self.same_documents(uia, &e)
+                let bounds = e.CachedBoundingRectangle().ok()?;
+                let gap = label_gap(first, last, bounds);
+                let above = first.top - bounds.bottom;
+                if gap.is_none() && !(wide && (0..=4 * height).contains(&above)
+                    && bounds.right > first.left && bounds.left < first.right) {
+                    continue;
+                }
+                if e.CachedIsOffscreen().ok()?.as_bool() || !self.same_documents(uia, &e) {
+                    continue;
+                }
+                let name = e.CachedName().ok()?.to_string();
+                let normalized = name.to_lowercase();
+                if [
+                    "改用",
+                    "切换至",
+                    "其他方式",
+                    "try another",
+                    "instead",
+                    "switch to",
+                ]
+                .iter()
+                .any(|word| normalized.contains(word))
                 {
                     continue;
                 }
-                let h = hint(&e.CurrentName().ok()?.to_string());
-                if h == Hint::Excluded {
-                    return None;
+                if wide {
+                    challenge.observe(&name, gap.is_some() && above >= 0);
                 }
-                if nearest.is_none_or(|(d, _)| gap < d) {
-                    nearest = Some((gap, h));
-                }
+                let Some(gap) = gap else { continue };
+                let h = if hint(&format!("{name} verification code")) == Hint::Excluded {
+                    Hint::Excluded
+                } else {
+                    hint(&name)
+                };
+                nearby.push((gap, h));
             }
-            nearest.map(|(_, h)| h)
+            if challenge.qualifies() {
+                return Some(Hint::Authenticator);
+            }
+            nearby_hint(nearby.into_iter())
         }
     }
 
     pub(super) fn code_fields(&self, uia: &IUIAutomation) -> Option<Codes> {
-        let edits = self.form_edits(uia)?;
+        self.scan_codes(uia, true)
+    }
+
+    fn scan_codes(&self, uia: &IUIAutomation, require_empty: bool) -> Option<Codes> {
+        let reject = |reason: &str| {
+            crate::diag_log::debug("browser-popup", &format!("动态码控件探测失败：{reason}"));
+            None
+        };
+        let Some(mut edits) = self.form_edits(uia) else {
+            return reject("无法枚举同文档表单控件");
+        };
+        let custom = unsafe { self.field.CurrentControlType().ok()? != UIA_EditControlTypeId };
+        edits.retain(|e| unsafe { e.CurrentBoundingRectangle().map(otp_visible).unwrap_or(true) });
+        // 某些表单的 UIA 枚举不包含正在编辑的控件，直接复核同文档的焦点框。
+        if edits.is_empty() && self.same_documents(uia, &self.field)
+            && probe_kind(&self.field) == Ok(Field::Totp)
+            && unsafe { self.field.CurrentBoundingRectangle().is_ok_and(otp_visible) }
+        {
+            edits.push(self.field.clone());
+            crate::diag_log::debug("browser-popup", "动态码枚举为空，已复核原焦点");
+        }
+        let single = edits.len() == 1;
         let walker = unsafe { uia.RawViewWalker().ok()? };
         let parent = unsafe { walker.GetParentElement(&self.field).ok()? };
         let mut items = Vec::new();
@@ -181,17 +394,25 @@ impl Target {
                 .unwrap_or_default()
         };
         if hint(&format!("{group} verification code")) == Hint::Excluded {
-            return None;
+            return reject("分组提示为其他验证方式");
         }
         let mut strong = hint(&group) == Hint::Authenticator;
         let mut digit = false;
         let mut unnamed = false;
         for e in edits {
-            match hint(&input_hint(&e)) {
-                Hint::Excluded => return None,
-                Hint::Other if anonymous(&e) && field_kind(&e).ok() == Some(Field::Totp) => {
-                    unnamed = true;
-                }
+            probe::check().ok()?;
+            let label = input_hint(&e);
+            let role = hint(&label);
+            let kind = field_with_hint(&e, Some(label));
+            let focused = same(uia, &e, &self.field);
+            let candidate = if focused || single || role != Hint::Other {
+                probe_with_kind(&e, kind)
+            } else {
+                kind
+            };
+            match role {
+                Hint::Excluded => return reject("字段属于其他验证方式"),
+                Hint::Other if candidate == Ok(Field::Totp) => unnamed = true,
                 Hint::Other => continue,
                 Hint::Authenticator => strong = true,
                 Hint::Digit => {
@@ -199,43 +420,141 @@ impl Target {
                 }
                 Hint::Manual => (),
             }
-            if field_kind(&e).ok()? != Field::Totp || !empty(&e) {
-                return None;
+            if candidate.ok()? != Field::Totp || (require_empty && !empty(&e)) {
+                return reject("候选类型变化或已有内容");
             }
             items.push(e);
         }
         if !items.iter().any(|e| same(uia, e, &self.field)) {
-            return None;
+            crate::diag_log::debug("browser-popup", &format!("动态码候选数量={} 单框={single}", items.len()));
+            return reject("原焦点不在可写候选组");
         }
         // 逐格核对同组关系、尺寸和位置。
         if items.len() == 6 {
+            // 部分组件给每一个格子单独包一层容器。仍要求同一表单、共同分组和完整的一行。
+            let mut wrapped = false;
             let mut last: Option<RECT> = None;
             for e in &items {
                 let p = unsafe { walker.GetParentElement(e).ok()? };
                 let r = unsafe { e.CurrentBoundingRectangle().ok()? };
-                if !same(uia, &parent, &p)
-                    || r.right - r.left > 2 * (r.bottom - r.top)
+                if !same(uia, &parent, &p) {
+                    let group_root = unsafe { walker.GetParentElement(&parent).ok()? };
+                    let other_root = unsafe { walker.GetParentElement(&p).ok()? };
+                    if !same(uia, &group_root, &other_root) || same(uia, &group_root, &self.docs[0])
+                    {
+                        return reject("分格不在同一组");
+                    }
+                    let name = unsafe { p.CurrentName().ok()?.to_string() };
+                    if hint(&format!("{name} verification code")) == Hint::Excluded {
+                        return reject("子容器提示为其他验证方式");
+                    }
+                    wrapped = true;
+                }
+                if r.right - r.left > 2 * (r.bottom - r.top)
                     || last.is_some_and(|prev| !adjacent(prev, r))
                 {
-                    return None;
+                    return reject("分格尺寸、排列或间距不符");
                 }
                 last = Some(r);
             }
-            if (unnamed || digit) && !matches!(hint(&group), Hint::Manual | Hint::Authenticator) {
+            let needs_label = wrapped
+                || ((unnamed || digit)
+                    && !matches!(hint(&group), Hint::Manual | Hint::Authenticator));
+            if needs_label || !strong {
                 let first = unsafe { items[0].CurrentBoundingRectangle().ok()? };
-                match self.heading(uia, first, last?)? {
-                    Hint::Authenticator => strong = true,
-                    Hint::Manual => (),
-                    _ => return None,
+                match self.heading(uia, first, last?) {
+                    Some(Hint::Authenticator) => strong = true,
+                    Some(Hint::Manual) => strong = false,
+                    Some(Hint::Excluded) => return reject("邻近说明为其他验证方式"),
+                    _ if needs_label => return reject("分格缺少验证说明"),
+                    _ => (),
                 }
             }
-        } else if items.len() != 1 || digit || unnamed {
-            return None;
+        } else if items.len() != 1 || digit {
+            return reject("分格数量不完整");
+        } else if unnamed || !strong {
+            let r = unsafe { self.field.CurrentBoundingRectangle().ok()? };
+            match self.heading(uia, r, r) {
+                Some(Hint::Excluded) => return reject("邻近说明为其他验证方式"),
+                Some(Hint::Authenticator) if single => strong = true,
+                Some(Hint::Authenticator) if unnamed => strong = false,
+                Some(Hint::Manual) if unnamed => strong = false,
+                _ if unnamed && !(strong && single) => return reject("单框缺少验证器说明"),
+                _ => (),
+            }
+        }
+        let rects = items
+            .iter()
+            .map(|e| unsafe { e.CurrentBoundingRectangle().ok() })
+            .collect::<Option<Vec<_>>>()?;
+        if require_empty {
+            crate::diag_log::debug(
+                "browser-popup",
+                &format!(
+                    "动态码控件已核验 数量={} 自定义={custom} 验证器={strong}",
+                    items.len()
+                ),
+            );
         }
         Some(Codes {
+            rects,
             items,
             automatic: strong,
         })
+    }
+
+    // 仅恢复同一文档、同一组位置和已写前缀的重绘控件。绝不重放已经发送的字符。
+    fn rebind_codes(
+        &self,
+        uia: &IUIAutomation,
+        expected: &Codes,
+        code: &str,
+        sent: usize,
+        automatic: bool,
+    ) -> Result<Codes, &'static str> {
+        if unsafe { GetForegroundWindow() } != self.hwnd {
+            return Err("前台窗口变化");
+        }
+        self.validate_source()?;
+        let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| "焦点不可读")?;
+        if !self.same_documents(uia, &focus) || probe_kind(&focus) != Ok(Field::Totp) {
+            return Err("焦点已离开动态码组");
+        }
+        let mut fresh = self.clone();
+        fresh.field = focus;
+        let actual = fresh.scan_codes(uia, false).ok_or("重绘后无法确认控件组")?;
+        if actual.rects != expected.rects || (automatic && !actual.automatic) {
+            return Err("重绘后布局或验证方式变化");
+        }
+        if !matches_progress(code, actual.items.len(), sent, |i, v| {
+            value_is(&actual.items[i], v)
+        }) {
+            return Err("已写内容不一致或后续格已有输入");
+        }
+        Ok(actual)
+    }
+
+    pub(in super::super) fn code_count(&self) -> usize {
+        self.codes.as_ref().map_or(0, |c| c.items.len())
+    }
+
+    // 全部写入后的回读失败不等同于控件拒写，也不能据此判断服务端验证成功。
+    fn after_send(&self, fields: &Codes) -> &'static str {
+        match document_pair(&self.docs) {
+            None => "已完整发送，原文档不可读",
+            Some((page, input)) if page != self.page || input != self.input_page => {
+                "已完整发送，页面已切换"
+            }
+            _ if fields.items.iter().all(empty) => "已完整发送，输入框已清空",
+            _ if fields
+                .items
+                .iter()
+                .any(|e| unsafe { e.CurrentBoundingRectangle().is_err() }) =>
+            {
+                "已完整发送，原控件已失效"
+            }
+            _ => "已完整发送，回读不一致或控件重绘",
+        }
     }
 
     pub(in super::super) fn write_code(
@@ -243,44 +562,149 @@ impl Target {
         uia: &IUIAutomation,
         code: &str,
         automatic: bool,
-    ) -> Option<()> {
-        let expected = self.codes.as_ref()?;
-        let actual = self.code_fields(uia)?;
-        if !self.current(uia)
-            || (automatic && !actual.automatic)
-            || expected.items.len() != actual.items.len()
-            || !expected
-                .items
-                .iter()
-                .zip(&actual.items)
-                .all(|(a, b)| same(uia, a, b))
-        {
-            return None;
-        }
-        let split = actual.items.len() == 6;
-        if split && (code.len() != 6 || !code.is_ascii()) {
-            return None;
-        }
-        for (i, e) in actual.items.iter().enumerate() {
-            let focus = unsafe { uia.GetFocusedElement().ok()? };
+        start: usize,
+        deadline: std::time::Instant,
+    ) -> Result<(), (&'static str, usize)> {
+        let expected = self.codes.as_ref().ok_or(("缺少原控件组", 0))?;
+        let mut actual = self
+            .rebind_codes(uia, expected, code, start, automatic)
+            .map_err(|r| (r, start))?;
+        let count = actual.items.len();
+        // 单一输入框（包括视觉分格）一次写入完整值。独立分格从已确认的前缀之后开始。
+        for i in start..count {
+            let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| ("焦点读取失败", i))?;
+            if !actual.items.iter().any(|x| same(uia, x, &focus))
+                || unsafe { actual.items[i].CurrentBoundingRectangle().ok() }
+                    != Some(expected.rects[i])
+            {
+                actual = self
+                    .rebind_codes(uia, expected, code, i, automatic)
+                    .map_err(|r| (r, i))?;
+                crate::diag_log::debug("browser-popup", "动态码组已重新核验，继续剩余格");
+            }
+            let e = &actual.items[i];
+            if !self.same_documents(uia, e) || probe_kind(e) != Ok(Field::Totp) {
+                return Err(("目标文档或字段变化", i));
+            }
+            if !empty(e) {
+                return Err(("目标不为空或不可读取", i));
+            }
+            if i > 0
+                && !value_is(
+                    &actual.items[i - 1],
+                    part(code, count, i - 1).ok_or(("分格索引异常", i))?,
+                )
+            {
+                return Err(("上一格被清空或已变化", i));
+            }
+            let writer = WritableInput::for_element(e).ok_or(("控件不可写", i))?;
+            self.validate_source().map_err(|r| (r, i))?;
+            let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| ("写入前焦点不可读", i))?;
             if unsafe { GetForegroundWindow() } != self.hwnd
                 || !actual.items.iter().any(|x| same(uia, x, &focus))
-                || !self.same_documents(uia, e)
-                || self.validate_page().is_err()
-                || field_kind(e).ok()? != Field::Totp
-                || !empty(e)
             {
-                return None;
+                return Err(("写入前焦点离开控件组", i));
             }
-            WritableInput::for_element(e)?.write(if split { &code[i..i + 1] } else { code })?;
+            let v = part(code, count, i).ok_or(("验证码和分格数量不符", i))?;
+            if std::time::Instant::now() >= deadline {
+                return Err(("动态码已到换码边界", i));
+            }
+            if start > 0
+                && !matches_progress(code, count, i, |j, value| value_is(&actual.items[j], value))
+            {
+                return Err(("恢复时用户已修改输入", i));
+            }
+            if unsafe { GetForegroundWindow() } != self.hwnd {
+                return Err(("前台窗口变化", i));
+            }
+            writer.write(v).ok_or(("控件拒绝写入", i))?;
+            if !value_is(e, v) {
+                // 框架有时下一帧才提交更新。只等待回读，不发送第二次写入。
+                std::thread::sleep(std::time::Duration::from_millis(32));
+                actual = self
+                    .rebind_codes(uia, expected, code, i + 1, automatic)
+                    .map_err(|r| {
+                        (
+                            if i + 1 == count {
+                                self.after_send(&actual)
+                            } else {
+                                r
+                            },
+                            i + 1,
+                        )
+                    })?;
+            }
         }
-        Some(())
+        if !matches_progress(code, count, count, |i, v| value_is(&actual.items[i], v)) {
+            return Err((self.after_send(&actual), count));
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_each_split_boundary_without_replaying_or_overwriting() {
+        let code = "082653";
+        assert_eq!(part(code, 1, 0), Some(code));
+        for sent in 1..6 {
+            let mut cells = vec![String::new(); 6];
+            for (i, cell) in cells.iter_mut().take(sent).enumerate() {
+                *cell = part(code, 6, i).unwrap().into();
+            }
+            for changed in 0..6 {
+                let mut modified = cells.clone();
+                modified[changed] = "9".into();
+                assert!(!matches_progress(code, 6, sent, |i, v| modified[i] == v));
+            }
+            assert!(!matches_progress("982653", 6, sent, |i, v| cells[i] == v));
+            let mut writes = Vec::new();
+            for next in sent..6 {
+                assert!(matches_progress(code, 6, next, |i, v| cells[i] == v));
+                cells[next] = part(code, 6, next).unwrap().into();
+                writes.push(next);
+            }
+            assert_eq!(writes, (sent..6).collect::<Vec<_>>());
+            assert_eq!(cells.concat(), code);
+        }
+    }
+
+    #[test]
+    fn replay_split_rerender_and_interruption() {
+        let code = "083294";
+        for count in [1, 6] {
+            let mut values = vec![String::new(); count];
+            for i in 0..count {
+                assert!(matches_progress(code, count, i, |j, v| values[j] == v));
+                values[i] = part(code, count, i).unwrap().to_owned();
+                let redrawn = values.clone();
+                assert!(matches_progress(code, count, i + 1, |j, v| redrawn[j] == v));
+                assert!(!matches_progress(code, count, i, |j, v| redrawn[j] == v));
+                assert!(!matches_progress(code, count, i + 1, |j, v| j != i && redrawn[j] == v));
+            }
+            values[0].clear();
+            assert!(!matches_progress(code, count, count, |j, v| values[j] == v));
+        }
+        assert!(part("01234567", 6, 0).is_none());
+        assert!(part(code, 5, 0).is_none());
+    }
+
+    #[test]
+    fn visual_single_input_is_only_a_candidate() {
+        let r = RECT {
+            left: 10,
+            right: 420,
+            top: 20,
+            bottom: 80,
+        };
+        assert!(wide_candidate(r, "edit textbox"));
+        for label in ["password", "搜索", "sms", "邮箱", "credit card", "恢复代码"] {
+            assert!(!wide_candidate(r, label));
+        }
+    }
+
     #[test]
     fn split_inputs_must_be_close_and_aligned() {
         let a = RECT {
@@ -310,6 +734,135 @@ mod tests {
     }
 
     #[test]
+    fn named_digits_and_nearby_instructions() {
+        let first = RECT {
+            left: 10,
+            right: 70,
+            top: 200,
+            bottom: 260,
+        };
+        let last = RECT {
+            left: 360,
+            right: 420,
+            ..first
+        };
+        for name in ["", "input_1", "第一个输入格", "digit-4"] {
+            assert!(digit_shape(first, name));
+        }
+        for name in ["sms", "搜索", "password", "恢复代码", "邮箱"] {
+            assert!(!digit_shape(first, name));
+        }
+        let above = RECT {
+            left: 20,
+            right: 400,
+            top: 100,
+            bottom: 155,
+        };
+        let below = RECT {
+            top: 270,
+            bottom: 290,
+            ..above
+        };
+        assert_eq!(label_gap(first, last, above), Some(45));
+        assert_eq!(label_gap(first, last, below), Some(10));
+        assert_eq!(
+            label_gap(
+                first,
+                last,
+                RECT {
+                    top: 320,
+                    bottom: 365,
+                    ..above
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            label_gap(
+                first,
+                last,
+                RECT {
+                    left: 430,
+                    right: 650,
+                    ..above
+                }
+            ),
+            None
+        );
+        for text in [
+            "通过双因素验证器（TOTP）应用获取验证码",
+            "输入由您的身份验证器应用生成的代码。",
+            "Use your authenticator app",
+        ] {
+            assert_eq!(
+                nearby_hint([(1, Hint::Other), (10, hint(text))].into_iter()),
+                Some(Hint::Authenticator)
+            );
+        }
+        assert_eq!(
+            nearby_hint([(10, Hint::Authenticator), (20, hint("恢复代码"))].into_iter()),
+            Some(Hint::Excluded)
+        );
+        assert_eq!(nearby_hint([(10, Hint::Other)].into_iter()), None);
+    }
+
+    #[test]
+    fn delayed_six_digit_instructions_on_different_layouts() {
+        for (size, spacing, below) in [(80, 12, false), (100, 9, true), (36, 6, false)] {
+            let row: Vec<_> = (0..6)
+                .map(|i| {
+                    let left = 50 + i * (size + spacing);
+                    RECT {
+                        left,
+                        top: 300,
+                        right: left + size,
+                        bottom: 300 + size,
+                    }
+                })
+                .collect();
+            assert!(
+                row.iter()
+                    .enumerate()
+                    .all(|(i, r)| digit_shape(*r, &format!("field-{i}")))
+            );
+            assert!(row.windows(2).all(|w| adjacent(w[0], w[1])));
+            let top = if below {
+                row[0].bottom + 8
+            } else {
+                row[0].top - size - 18
+            };
+            let text = RECT {
+                left: 52,
+                right: row[5].right,
+                top,
+                bottom: top + 18,
+            };
+            let gap = label_gap(row[0], row[5], text).unwrap();
+            for (label, expected) in [
+                ("", None),
+                ("验证码", Some(Hint::Manual)),
+                ("使用验证器应用获取代码", Some(Hint::Authenticator)),
+                ("短信验证码", Some(Hint::Excluded)),
+            ] {
+                assert_eq!(nearby_hint([(gap, hint(label))].into_iter()), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn single_box_needs_two_nearby_signals_and_no_alternate_delivery() {
+        let mut labels = ChallengeText::default();
+        labels.observe("Two-Factor Authentication", false);
+        assert!(!labels.qualifies());
+        labels.observe("Your second factor is required to complete login.", false);
+        assert!(!labels.qualifies());
+        labels.observe("Your second factor is required to complete login.", true);
+        assert!(labels.qualifies());
+        labels.observe("Sent by SMS", true);
+        assert!(!labels.qualifies());
+    }
+
+    #[test]
     fn ambiguous_codes_never_trigger_automatic_fill() {
         for s in [
             "OTP",
@@ -336,7 +889,57 @@ mod tests {
             assert_eq!(hint(s), Hint::Authenticator);
         }
         assert_eq!(hint("Digit 3 of 6"), Hint::Digit);
+        assert_eq!(hint("2 of 6"), Hint::Digit);
+        assert_eq!(hint("第 6 格，共 6 格"), Hint::Digit);
+        assert_eq!(hint("7 of 6"), Hint::Other);
         assert_eq!(hint("Digit 3 of 4"), Hint::Other);
         assert_eq!(hint("Password Forgot Password?"), Hint::Other);
+    }
+}
+
+#[test]
+#[ignore = "只读核验 LW_TEST_HWND 前台浏览器中聚焦的六格验证器，不填入或提交"]
+fn inspect_segmented_authenticator() {
+    inspect_authenticator(6);
+}
+
+#[test]
+#[ignore = "只读核验 LW_TEST_HWND 前台浏览器中的单框验证器，不填入或提交"]
+fn inspect_single_authenticator() {
+    inspect_authenticator(1);
+}
+
+#[cfg(test)]
+fn inspect_authenticator(expected: usize) {
+    use windows::Win32::System::Com::*;
+    let raw: isize = std::env::var("LW_TEST_HWND").unwrap().parse().unwrap();
+    let hwnd = HWND(raw as _);
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+        for _ in 0..3 {
+            assert_eq!(GetForegroundWindow(), hwnd);
+            let root = uia.ElementFromHandle(hwnd).unwrap();
+            let field = uia.GetFocusedElement().unwrap();
+            let docs = documents(&uia, &root, &field).unwrap();
+            let page = document_url(docs.last().unwrap()).unwrap();
+            let input_page = document_url(&docs[0]).unwrap();
+            let target = Target {
+                hwnd, page, input_page, kind: probe_kind(&field).unwrap(),
+                rect: field.CurrentBoundingRectangle().unwrap(),
+                docs, bar: address_bar(&uia, &root).unwrap(), root, field,
+                registration: None, codes: None, pair: None,
+                paired_username: None, verified_pair: None,
+            };
+            assert_eq!(target.kind, Field::Totp);
+            let start = std::time::Instant::now();
+            let _budget = probe::Budget::begin(&uia, start);
+            probe::track(hwnd, &target.field);
+            let codes = target.scan_codes(&uia, false).expect("验证码控件识别失败");
+            eprintln!("scan_ms={}", start.elapsed().as_millis());
+            probe::check().unwrap();
+            assert_eq!(codes.items.len(), expected);
+            assert!(codes.automatic);
+        }
     }
 }

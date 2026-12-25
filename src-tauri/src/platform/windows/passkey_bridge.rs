@@ -16,7 +16,7 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, FlushFileBuffers, ReadFile, WriteFile,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
@@ -80,6 +80,7 @@ pub enum BridgeResponse {
         authenticator_data: Vec<u8>,
         signature_der: Vec<u8>,
         user_handle: Vec<u8>,
+        hello_label: String,
         user_name: String,
         user_display_name: String,
         error: Option<String>,
@@ -207,6 +208,12 @@ fn send_frame<T: Serialize>(pipe: HANDLE, value: &T) -> Result<(), String> {
     write_all_pipe(pipe, &payload)
 }
 
+fn send_response(pipe: HANDLE, response: &BridgeResponse) -> Result<(), String> {
+    send_frame(pipe, response)?;
+    // DisconnectNamedPipe 会丢弃未读响应。只在独立连接线程等待客户端读完。
+    unsafe { FlushFileBuffers(pipe) }.map_err(|e| format!("等待代理读取响应失败 hr={:?}", e.code()))
+}
+
 fn recv_frame<T: for<'de> Deserialize<'de>>(pipe: HANDLE) -> Result<T, String> {
     let mut len_buf = [0u8; 4];
     read_exact_pipe(pipe, &mut len_buf)?;
@@ -216,7 +223,7 @@ fn recv_frame<T: for<'de> Deserialize<'de>>(pipe: HANDLE) -> Result<T, String> {
     }
     let mut payload = vec![0u8; len];
     read_exact_pipe(pipe, &mut payload)?;
-    serde_json::from_slice(&payload).map_err(|e| format!("反序列化失败: {e}"))
+    serde_json::from_slice(&payload).map_err(|_| "管道消息格式错误".to_string())
 }
 
 /// 在管理员主进程启动安全命名管道服务器，响应来自普通权限 Passkey COM 代理的请求
@@ -271,7 +278,9 @@ where
             let h = HANDLE(raw_pipe as *mut _);
             if let Ok(req) = recv_frame::<BridgeRequest>(h) {
                 let resp = handler_clone(req);
-                let _ = send_frame(h, &resp);
+                if let Err(reason) = send_response(h, &resp) {
+                    super::passkey_plugin::log_plugin_event(&format!("桥接返回失败 {reason}"));
+                }
             }
             unsafe {
                 let _ = DisconnectNamedPipe(h);
@@ -283,6 +292,16 @@ where
 
 /// 普通权限代理端向管理员主进程发起桥接调用
 pub fn call_bridge(req: &BridgeRequest) -> Result<BridgeResponse, String> {
+    let result = call_once(req);
+    // 只重试无副作用的状态查询，不重复解锁、签名或注册。
+    if result.is_err() && matches!(req, BridgeRequest::Ping | BridgeRequest::GetStatus) {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        return call_once(req);
+    }
+    result
+}
+
+fn call_once(req: &BridgeRequest) -> Result<BridgeResponse, String> {
     let mut pipe = INVALID_HANDLE_VALUE;
     for attempt in 0..3 {
         let h = unsafe {
@@ -333,6 +352,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_client_receives_unlock_before_disconnect() {
+        let name = windows::core::HSTRING::from(format!(
+            r"\\.\pipe\LiteWardenTest-{}", uuid::Uuid::new_v4()
+        ));
+        let server = unsafe {
+            CreateNamedPipeW(
+                &name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1, 4096, 4096, 0, None,
+            )
+        };
+        assert_ne!(server, INVALID_HANDLE_VALUE);
+        let client = std::thread::spawn(move || unsafe {
+            let h = CreateFileW(&name, FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let result = recv_frame::<BridgeResponse>(h);
+            CloseHandle(h).unwrap();
+            result
+        });
+        unsafe {
+            assert!(ConnectNamedPipe(server, None).is_ok() || GetLastError() == ERROR_PIPE_CONNECTED);
+            let sent = send_response(server, &BridgeResponse::Unlocked {
+                ok: true, just_unlocked: false, skip_uv: false, hr: 0,
+            });
+            let _ = DisconnectNamedPipe(server);
+            CloseHandle(server).unwrap();
+            sent.unwrap();
+        }
+        assert!(matches!(client.join().unwrap().unwrap(), BridgeResponse::Unlocked {
+            ok: true, just_unlocked: false, skip_uv: false, hr: 0,
+        }));
+    }
+
+    #[test]
     fn bridge_messages_roundtrip_json() {
         let req = BridgeRequest::MakeCredential {
             rp_id: "example.com".into(),
@@ -359,13 +412,14 @@ mod tests {
             authenticator_data: vec![7, 8],
             signature_der: vec![9, 10],
             user_handle: vec![1, 2],
+            hello_label: "local".into(),
             user_name: "demo@example.com".into(),
             user_display_name: "Demo".into(),
             error: None,
         };
         let resp_bytes = serde_json::to_vec(&resp).unwrap();
         let resp_dec: BridgeResponse = serde_json::from_slice(&resp_bytes).unwrap();
-        assert!(matches!(resp_dec, BridgeResponse::GetAssertionResult { ok: true, .. }));
+        assert!(matches!(resp_dec, BridgeResponse::GetAssertionResult { ok: true, hello_label, user_name, .. } if hello_label == "local" && user_name == "demo@example.com"));
     }
 
     #[test]

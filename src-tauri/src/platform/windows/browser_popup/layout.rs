@@ -1,5 +1,6 @@
 use windows::Win32::Foundation::RECT;
 
+#[derive(Clone)]
 pub(super) struct Layout {
     field: RECT,
     content: Option<RECT>,
@@ -62,6 +63,12 @@ impl Layout {
             anchor,
             controls,
         }
+    }
+
+    pub fn for_field(&self, field: RECT) -> Option<Self> {
+        self.controls
+            .contains(&field)
+            .then(|| Self::new(field, self.content, self.controls.clone()))
     }
 
     pub fn width(&self) -> i32 {
@@ -256,6 +263,20 @@ mod tests {
             right: left + w,
             bottom: top + h,
         }
+    }
+
+    #[test]
+    fn cached_layout_tracks_three_fields_and_rejects_moved_controls() {
+        let fields = [
+            rect(20, 30, 300, 40),
+            rect(20, 90, 300, 40),
+            rect(20, 150, 300, 40),
+        ];
+        let layout = Layout::new(fields[0], None, fields.to_vec());
+        for field in fields {
+            assert_eq!(layout.for_field(field).unwrap().anchor, field);
+        }
+        assert!(layout.for_field(rect(20, 160, 300, 40)).is_none());
     }
 
     #[test]

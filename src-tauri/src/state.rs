@@ -44,6 +44,7 @@ pub struct RegistrationDraft {
     pub password: zeroize::Zeroizing<String>,
     pub partial: bool,
     pub manual_change: bool,
+    pub login_reminder: bool,
     pub edit: Option<RegistrationEdit>,
 }
 
@@ -2114,6 +2115,7 @@ pub async fn perform_delete_cipher_passkey(
 #[cfg(windows)]
 #[derive(Debug, Clone)]
 pub struct PluginCredentialMeta {
+    pub discoverable: bool,
     pub credential_id_bytes: Vec<u8>,
     pub rp_id: String,
     pub rp_name: String,
@@ -2141,12 +2143,20 @@ pub async fn is_vault_unlocked(state: &AppState) -> bool {
 pub async fn collect_plugin_passkey_metadata(
     state: &AppState,
 ) -> Result<Vec<PluginCredentialMeta>, String> {
-    let user_key = {
+    plugin_metadata(state, true).await
+}
+
+#[cfg(windows)]
+pub(crate) async fn plugin_metadata(
+    state: &AppState,
+    strict: bool,
+) -> Result<Vec<PluginCredentialMeta>, String> {
+    let (user_key, session_id) = {
         let guard = state.session.lock().await;
         let session = guard
             .as_ref()
             .ok_or_else(|| "密码库处于锁定状态".to_string())?;
-        session.user_key.clone()
+        (session.user_key.clone(), session.session_id)
     };
 
     let raw_sync = load_cached_raw_sync(state)?;
@@ -2166,8 +2176,12 @@ pub async fn collect_plugin_passkey_metadata(
             continue;
         }
         let Ok(eff_key) = resolve_cipher_effective_key(&raw_sync, raw_cipher, &user_key) else {
+            if strict { return Err("无法读取完整的通行密钥列表".into()); }
             continue;
         };
+        let login = raw_cipher.login.as_ref()
+            .and_then(|l| l.username.as_deref())
+            .and_then(|value| decrypt_string(value, &eff_key).ok());
         for raw_cred in creds {
             if let Ok(rec) = decrypt_passkey_record(raw_cred, &eff_key) {
                 let cred_bytes = credential_id_to_bytes(&rec.credential_id);
@@ -2182,27 +2196,31 @@ pub async fn collect_plugin_passkey_metadata(
                     .clone()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| rec.rp_id.clone());
-                let user_name = rec
-                    .user_name
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Passkey User".into());
-                let user_display_name = rec
-                    .user_display_name
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| user_name.clone());
+                let user_name = crate::platform::windows::passkey_plugin::candidates::account_label(
+                    login.as_deref(),
+                    rec.user_name.as_deref(),
+                    rec.user_display_name.as_deref(),
+                    &rec.rp_id,
+                );
+                let user_display_name = user_name.clone();
                 out.push(PluginCredentialMeta {
+                    discoverable: rec.discoverable,
                     credential_id_bytes: cred_bytes,
-                    rp_id: rec.rp_id.clone(),
+                    rp_id: rec.rp_id.to_ascii_lowercase(),
                     rp_name,
                     user_id_bytes,
                     user_name,
                     user_display_name,
                 });
+            } else if strict {
+                return Err("无法读取完整的通行密钥列表".into());
             }
         }
     }
+    if state.session.lock().await.as_ref().map(|s| s.session_id) != Some(session_id) {
+        return Err("密码库会话已变化".into());
+    }
+    crate::platform::windows::passkey_plugin::candidates::normalize(&mut out);
     Ok(out)
 }
 
@@ -2211,12 +2229,13 @@ pub async fn sign_passkey_for_plugin(
     state: &AppState,
     rp_id: &str,
     client_data_hash: &[u8],
-    allowed_cred_ids: &[Vec<u8>],
+    selected_id: &[u8],
+    session_id: Uuid,
 ) -> Result<PluginAssertionOutput, String> {
     let user_key = {
         let guard = state.session.lock().await;
         let session = guard
-            .as_ref()
+            .as_ref().filter(|s| s.session_id == session_id)
             .ok_or_else(|| "密码库处于锁定状态，请先解锁 LiteWarden".to_string())?;
         session.user_key.clone()
     };
@@ -2248,9 +2267,7 @@ pub async fn sign_passkey_for_plugin(
                 continue;
             }
             let cred_bytes = credential_id_to_bytes(&rec.credential_id);
-            if !allowed_cred_ids.is_empty()
-                && !allowed_cred_ids.iter().any(|allowed| allowed == &cred_bytes)
-            {
+            if selected_id.is_empty() || selected_id != cred_bytes {
                 continue;
             }
 

@@ -100,8 +100,30 @@ pub(super) fn remember_quick(state: &AppState, step: &totp::QuickStep) {
 pub(super) struct Usage(std::collections::HashMap<String, (usize, u64)>);
 
 impl Usage {
+    // 使用记录只影响排序。数据库忙时不让监听线程等待，也不积压后台任务。
+    pub(super) fn for_popup(app: &AppHandle, target: &Target) -> Self {
+        static READER: OnceLock<mpsc::SyncSender<(AppHandle, String, mpsc::Sender<Usage>)>> = OnceLock::new();
+        let sender = READER.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<(AppHandle, String, mpsc::Sender<Usage>)>(1);
+            let _ = std::thread::Builder::new().name("lw-popup-usage".into()).spawn(move || {
+                for (app, key, reply) in rx {
+                    let _ = reply.send(Self::read(&app.state::<AppState>(), key));
+                }
+            });
+            tx
+        });
+        let (reply, rx) = mpsc::channel();
+        if sender.try_send((app.clone(), scope(&target.page, &target.input_page), reply)).is_err() {
+            return Self::default();
+        }
+        rx.recv_timeout(Duration::from_millis(35)).unwrap_or_default()
+    }
+
     pub(super) fn load(state: &AppState, target: &Target) -> Self {
-        let key = scope(&target.page, &target.input_page);
+        Self::read(state, scope(&target.page, &target.input_page))
+    }
+
+    fn read(state: &AppState, key: String) -> Self {
         let rows = state
             .open_store()
             .ok()
@@ -155,6 +177,10 @@ fn related(domains: &[(String, String)], cipher: &VaultCipher) -> usize {
 
 // 只作为用户点选的相关账号，不升级为改密或动态码的直接匹配。
 fn saved_parent(cipher: &VaultCipher, page: &tauri::Url) -> bool {
+    saved_domain(cipher, page, false)
+}
+
+pub(super) fn saved_domain(cipher: &VaultCipher, page: &tauri::Url, siblings: bool) -> bool {
     let Some(host) = page.domain() else { return false };
     if page.scheme() != "https" || !page.username().is_empty() || page.password().is_some() {
         return false;
@@ -174,7 +200,7 @@ fn saved_parent(cipher: &VaultCipher, page: &tauri::Url) -> bool {
             && saved.password().is_none()
             && saved.port() == page.port()
             && psl::domain_str(parent) == Some(base)
-            && (host == parent || host.strip_suffix(parent).is_some_and(|s| s.ends_with('.')))
+            && (siblings || host == parent || host.strip_suffix(parent).is_some_and(|s| s.ends_with('.')))
     };
     if cipher.uri_entries.is_empty() {
         cipher.uris.iter().any(|uri| matches(uri))
@@ -257,6 +283,7 @@ impl Row {
             smart: matches!(kind, Match::Smart(_)),
             other_port: kind.other_port(),
             kind,
+            profile_fields: vec![],
             hosts,
         }
     }
@@ -293,7 +320,12 @@ impl Popup {
         uia: &IUIAutomation,
         window: &WebviewWindow,
     ) -> Result<(), &'static str> {
-        self.validate(state, uia)?;
+        self.check_session(state)?;
+        if self.compact_login() {
+            self.target.prepare_login_search(uia, false)?;
+        } else {
+            self.target.validate(uia)?;
+        }
         let title = self.target.title_hint();
         let usage = Usage::load(state, &self.target);
         let domains = domains(&self.target);
@@ -330,10 +362,16 @@ impl Popup {
         candidates.sort_by_key(|(rank, _)| *rank);
         self.data.rows = candidates.into_iter().map(|(_, row)| row).collect();
         drop(guard);
+        // 排序期间可能已经切窗。展示前重新核对来源。
+        self.check_session(state)?;
+        if self.compact_login() {
+            self.target.prepare_login_search(uia, false)?;
+        }
         self.focus_panel(window)
     }
 
     pub(super) fn focus_panel(&mut self, window: &WebviewWindow) -> Result<(), &'static str> {
+        let login = self.compact_login();
         self.data.expanded = true;
         self.data.selected = None;
         ACTIVE_HWND.store(0, Ordering::Release);
@@ -354,6 +392,12 @@ impl Popup {
             if front != self.target.hwnd && !front.0.is_null() {
                 return Err("展开时已切换到其他窗口");
             }
+            // 系统可能拒绝程序化激活。保留列表供用户点选，不阻塞监听线程。
+            if wait_for_search_click(login, front == self.target.hwnd, retried) {
+                self.pending_search = true;
+                crate::diag_log::debug("browser-popup", "搜索列表已显示，等待点击激活");
+                return Ok(());
+            }
             if start.elapsed() >= Duration::from_millis(350) {
                 return Err("搜索窗口等待前台焦点超时");
             }
@@ -373,7 +417,7 @@ impl Popup {
         }
     }
 
-    fn compact_login(&self) -> bool {
+    pub(super) fn compact_login(&self) -> bool {
         !self.data.expanded
             && self.data.accounts.is_none()
             && matches!(self.data.mode, "username" | "password" | "both")
@@ -399,7 +443,13 @@ impl Popup {
         window: &WebviewWindow,
     ) -> Result<(), &'static str> {
         if self.data.expanded {
+            // 仅放宽展示条件。选择条目仍由 keep_visible 要求浮窗持有前台。
+            if self.pending_search && unsafe { GetForegroundWindow() } == self.target.hwnd {
+                self.check_session(state)?;
+                return self.target.prepare_login_search(uia, false);
+            }
             self.keep_visible(state, uia, window)?;
+            self.pending_search = false;
         } else {
             self.check_session(state)?;
             let control = self.target.display_focus(uia)?;
@@ -416,6 +466,9 @@ impl Popup {
                 }
             }
             if !retain_display(&mut self.focus_gap, Instant::now(), control) {
+                if control.is_some_and(page_surface) {
+                    return Err("焦点已回到网页空白处");
+                }
                 return Err("原登录框失焦超时");
             }
             if control.is_none() {
@@ -486,11 +539,19 @@ impl Popup {
             }
         }
         // 只观察原控件，连续两次稳定后才更新位置基准。写入本身不重试。
+        let mut restore = matches!(self.data.mode, "both" | "username" | "password");
         let mut last = None;
         let mut reason = "输入框位置未稳定";
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(500) {
             let sample = self.target.search_field_rect(uia);
+            if restore && matches!(sample, Err("原输入框未恢复焦点"))
+                && unsafe { GetForegroundWindow() } == self.target.hwnd
+            {
+                restore = false;
+                self.target.prepare_login_search(uia, true)?;
+                continue;
+            }
             reason = sample.as_ref().err().copied().unwrap_or("输入框位置未稳定");
             if let Some(rect) = stable_rect(&mut last, sample.ok()) {
                 self.target.rect = rect;
@@ -500,6 +561,18 @@ impl Popup {
         }
         Err(reason)
     }
+}
+
+fn wait_for_search_click(login: bool, original_browser: bool, retried: bool) -> bool {
+    login && original_browser && retried
+}
+
+#[test]
+fn delayed_activation_only_keeps_login_list_over_original_browser() {
+    assert!(wait_for_search_click(true, true, true));
+    assert!(!wait_for_search_click(true, false, true));
+    assert!(!wait_for_search_click(false, true, true));
+    assert!(!wait_for_search_click(true, true, false));
 }
 
 fn display_rect_ready(
@@ -521,17 +594,28 @@ fn display_rect_ready(
     }
 }
 
+// 网页空白处通常把焦点交给文档或窗格。只等一次短复核，避免页面重绘时闪退。
+pub(super) const PAGE_BLUR: Duration = Duration::from_millis(180);
+
+fn page_surface(kind: i32) -> bool {
+    kind == UIA_DocumentControlTypeId.0 || kind == UIA_PaneControlTypeId.0
+}
+
 fn retain_display(since: &mut Option<Instant>, now: Instant, control: Option<i32>) -> bool {
     let Some(kind) = control else {
         *since = None;
         return true;
     };
     let elapsed = now.duration_since(*since.get_or_insert(now));
+    if page_surface(kind) {
+        return elapsed < PAGE_BLUR;
+    }
     let list = [
         UIA_ListControlTypeId,
         UIA_ListItemControlTypeId,
         UIA_MenuItemControlTypeId,
         UIA_MenuControlTypeId,
+        UIA_ButtonControlTypeId, // 显隐切换后焦点可能停留在按钮上
     ]
     .iter()
     .any(|id| id.0 == kind);
@@ -577,11 +661,14 @@ mod tests {
     }
 
     #[test]
-    fn retries_stop_after_two_probes_and_never_retry_source_changes() {
+    fn bounded_focus_and_rect_retries_never_retry_source_changes() {
         assert!(probe_retry("输入框位置无效", 0).is_some());
         assert!(probe_retry("无法读取输入框位置", 1).is_some());
         assert!(probe_retry("无法读取输入框位置", 2).is_none());
-        assert!(probe_retry("输入焦点已变化", 0).is_none());
+        for (reason, limit) in [("输入焦点已变化", 6), ("已切换到其他编辑框", 3), ("焦点不是标准编辑框", 6)] {
+            assert!(probe_retry(reason, limit - 1).is_some());
+            assert!(probe_retry(reason, limit).is_none());
+        }
         assert!(probe_retry("地址栏与页面不一致", 0).is_none());
     }
 
@@ -601,6 +688,20 @@ mod tests {
     }
 
     #[test]
+    fn page_blur_closes_after_one_check_and_recovers_on_refocus() {
+        for kind in [UIA_PaneControlTypeId, UIA_DocumentControlTypeId] {
+            let start = Instant::now();
+            let mut gap = None;
+            let page = Some(kind.0);
+            assert!(retain_display(&mut gap, start, page));
+            assert!(retain_display(&mut gap, start + Duration::from_millis(120), None));
+            assert!(gap.is_none());
+            assert!(retain_display(&mut gap, start + PAGE_BLUR, page));
+            assert!(!retain_display(&mut gap, start + PAGE_BLUR * 2, page));
+        }
+    }
+
+    #[test]
     fn focus_grace_is_bounded_and_only_resets_on_return() {
         let start = Instant::now();
         let mut gap = None;
@@ -610,6 +711,10 @@ mod tests {
         assert!(retain_display(&mut gap, at(600), Some(0)));
         assert!(!retain_display(&mut gap, at(901), Some(0)));
         assert!(retain_display(&mut gap, at(902), None));
+        let mut eye = None;
+        assert!(retain_display(&mut eye, start, Some(UIA_ButtonControlTypeId.0)));
+        assert!(retain_display(&mut eye, at(1800), Some(UIA_ButtonControlTypeId.0)));
+        assert!(!retain_display(&mut eye, at(5100), Some(UIA_ButtonControlTypeId.0)));
         assert!(retain_display(&mut gap, at(910), list));
         assert!(retain_display(&mut gap, at(5000), list));
         assert!(!retain_display(&mut gap, at(5910), list));

@@ -258,8 +258,12 @@ impl Panel {
             generation: 0,
             codes: vec![],
             waiting: None,
+            reused: false,
             paired: visual.and_then(|f| f.label()).is_none(),
             changing: false,
+            code_hint: None,
+            remember_code: false,
+            login_account: None,
             field_label: visual.and_then(|f| f.label()),
             accounts: None,
             rows,
@@ -419,7 +423,7 @@ impl Panel {
         let current = panel.data.id;
         let valid = panel.valid(state, uia, true);
         let consumed = match msg {
-            Ok(Message::Choose(id, index, _)) if *id == current => {
+            Ok(Message::Choose(id, index, _, _)) if *id == current => {
                 hide_panel(window, false);
                 if panel.session.is_none() {
                     if valid && index.unwrap_or(0) == 0 {

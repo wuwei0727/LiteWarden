@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>LW-Reveal-83</title>
+<!-- Serve as https://lw-reveal.test/login in an isolated Chrome session.
+     Start chrome_revealed_login with LW_TEST_HWND, then toggle within 10 seconds. -->
+<style>input { display: block; width: 310px; height: 44px; margin: 16px; }</style>
+<form onsubmit="return false">
+  <label>Email<input type="email" autocomplete="username" value="fixture@example.test"></label>
+  <label>密码<input id="p" type="password" autocomplete="current-password" autofocus></label>
+  <button type="button" id="eye">显示密码</button>
+</form>
+<script>
+  document.querySelector("#eye").onclick = () => {
+    const field = document.querySelector("#p");
+    field.type = field.type === "password" ? "text" : "password";
+    field.focus();
+  };
+</script>

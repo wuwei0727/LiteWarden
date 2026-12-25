@@ -136,6 +136,46 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WindowEvent};
 
+fn create_main_tray<M: tauri::menu::ContextMenu>(
+    app: &tauri::App,
+    menu: &M,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const ID: &str = "main-tray";
+    const TIP: &str = "LiteWarden 密码管理器";
+    #[cfg(windows)]
+    if platform::windows::passkey_plugin::detect_msix_package_identity() {
+        // Windows 按 GUID 和签名发布者继承托盘偏好。不可随 MSIX 版本变更，
+        // 也不能让未签名的开发程序占用此 GUID。
+        const TRAY_GUID: u128 = 0x71ab8158_649c_438c_ad48_e08e004233d6;
+        // Tauri 2.13 未暴露 with_guid。沿用它的菜单和全局事件分发，
+        // 将非 Send 的原生图标保存在创建它的 UI 线程。
+        thread_local! {
+            static MAIN_TRAY: std::cell::OnceCell<tray_icon::TrayIcon> = const { std::cell::OnceCell::new() };
+        }
+        let mut builder = tray_icon::TrayIconBuilder::new()
+            .with_id(ID)
+            .with_guid(TRAY_GUID)
+            .with_tooltip(TIP)
+            .with_menu(menu.inner_context_owned())
+            .with_menu_on_left_click(false);
+        if let Some(icon) = app.default_window_icon() {
+            builder = builder.with_icon(icon.clone().try_into()?);
+        }
+        let tray = builder.build()?;
+        MAIN_TRAY.with(|slot| slot.set(tray)).map_err(|_| "托盘已初始化")?;
+        return Ok(());
+    }
+    let mut builder = TrayIconBuilder::with_id(ID)
+        .tooltip(TIP)
+        .menu(menu)
+        .show_menu_on_left_click(false);
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 fn default_app_data_dir() -> std::path::PathBuf {
     let dir = std::env::var_os("APPDATA")
         .map(std::path::PathBuf::from)
@@ -1069,6 +1109,16 @@ async fn login_vault_api_key(
 fn finish_vault_unlock(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     #[cfg(windows)]
     platform::windows::browser_popup::finish_unlock(window);
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<AppState>();
+            if let Ok(creds) = state::collect_plugin_passkey_metadata(&state).await {
+                let _ = platform::windows::passkey_plugin::sync_win11_passkey_credentials(&creds);
+            }
+        });
+    }
     #[cfg(not(windows))]
     let _ = window;
     let _ = app.emit("vault-unlocked", ());
@@ -3206,21 +3256,17 @@ pub fn run() {
                     &[&item_show, &item_qa, &item_sync, &item_lock, &sep, &item_quit],
                 )?;
 
-                let mut builder = TrayIconBuilder::with_id("main-tray")
-                    .tooltip("LiteWarden 密码管理器")
-                    .menu(&menu)
-                    .show_menu_on_left_click(false)
-                    .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        } = event
-                        {
-                            show_main_window(tray.app_handle());
-                        }
-                    })
-                    .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                create_main_tray(app, &menu)?;
+                app.on_tray_icon_event(|handle, event| {
+                    if event.id() == "main-tray" && matches!(event, TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }) {
+                        show_main_window(handle);
+                    }
+                });
+                app.on_menu_event(|app_handle, event| match event.id.as_ref() {
                         "tray-show" => show_main_window(app_handle),
                         "tray-quick-access" => {
                             #[cfg(windows)]
@@ -3259,11 +3305,6 @@ pub fn run() {
                         }
                         _ => {}
                     });
-
-                if let Some(icon) = app.default_window_icon() {
-                    builder = builder.icon(icon.clone());
-                }
-                let _ = builder.build(app)?;
             }
 
             if let Some(window) = app.get_webview_window("main") {

@@ -2,11 +2,15 @@ pub(crate) mod quick;
 mod otp;
 use super::identity::Kind;
 mod registration;
+#[path = "password_receipt.rs"]
+mod receipt;
+pub(super) use receipt::PasswordReceipt;
 
 use super::super::window_probe::{
     get_window_title, is_target_elevated_above_self, query_process_image,
 };
 use super::layout::Layout;
+use super::probe;
 use litewarden_core::{
     matcher::{PopupPortMatch, browser_popup_match, popup_title_score, strip_browser_title_suffix},
     models::VaultCipher,
@@ -176,12 +180,86 @@ impl WritableInput {
     }
 }
 
+// 批量填写只接受明确的表单或对话框边界，不能把整页的编辑框拼在一起。
+fn profile_scope(uia: &IUIAutomation, input: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+    unsafe {
+        let walker = uia.RawViewWalker().ok()?;
+        let mut node = input.clone();
+        for _ in 0..32 {
+            probe::check().ok()?;
+            node = walker.GetParentElement(&node).ok()?;
+            if node.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
+                break;
+            }
+            let role = node.CurrentAriaRole().ok()?.to_string().to_ascii_lowercase();
+            if matches!(role.as_str(), "form" | "dialog" | "alertdialog") {
+                return Some(node);
+            }
+        }
+        None
+    }
+}
+
+fn empty_profile_field(input: &IUIAutomationElement, kind: Kind) -> bool {
+    identity_kind(input) == Some(kind) && registration::eligible(input)
+        && value_pattern(input).and_then(|p| unsafe { p.CurrentValue().ok() })
+            .is_some_and(|v| v.is_empty())
+}
+
+pub(super) struct ProfilePlan {
+    scope: IUIAutomationElement,
+    fields: Vec<(Kind, IUIAutomationElement)>,
+}
+
+impl ProfilePlan {
+    pub(super) fn labels(&self, profile: &litewarden_core::models::VaultIdentity) -> Vec<&'static str> {
+        self.fields.iter().filter_map(|(kind, _)| {
+            kind.value(profile).filter(|v| !v.contains('\0')).map(|_| kind.label())
+        }).collect()
+    }
+}
+
+// 仅在焦点已离开原输入框时调用。弹出列表不能授权恢复焦点或写入。
+fn search_focus_allowed(
+    kind: UIA_CONTROLTYPE_ID,
+    restore: bool,
+    in_document: impl FnOnce() -> bool,
+) -> bool {
+    if !restore {
+        return kind != UIA_EditControlTypeId;
+    }
+    (kind == UIA_DocumentControlTypeId || kind == UIA_PaneControlTypeId) && in_document()
+}
+
+#[test]
+fn showing_search_does_not_authorize_refocusing_or_switching_fields() {
+    for kind in [UIA_ButtonControlTypeId, UIA_MenuItemControlTypeId, UIA_ListItemControlTypeId] {
+        assert!(search_focus_allowed(kind, false, || false));
+        assert!(!search_focus_allowed(kind, true, || true));
+    }
+    assert!(!search_focus_allowed(UIA_EditControlTypeId, false, || true));
+}
+
+#[test]
+fn search_only_recovers_from_the_original_page_surface() {
+    for kind in [UIA_DocumentControlTypeId, UIA_PaneControlTypeId] {
+        assert!(search_focus_allowed(kind, true, || true));
+        assert!(!search_focus_allowed(kind, true, || false));
+    }
+    for kind in [UIA_EditControlTypeId, UIA_ButtonControlTypeId, UIA_ListItemControlTypeId] {
+        assert!(!search_focus_allowed(kind, true, || true));
+    }
+}
+
 fn identity_kind(element: &IUIAutomationElement) -> Option<Kind> {
     if protected_field(element) {
         return None;
     }
-    let hint = input_hint(element);
-    if otp::hint(&hint) != otp::Hint::Other
+    identity_from_hint(element, &input_hint(element))
+}
+
+fn identity_from_hint(element: &IUIAutomationElement, hint: &str) -> Option<Kind> {
+    if otp::hint(hint) != otp::Hint::Other
         || [
             "search",
             "otp",
@@ -215,7 +293,40 @@ fn identity_kind(element: &IUIAutomationElement) -> Option<Kind> {
     }
 }
 
+// 只在探测验证码时放宽控件类型。后续必须通过同文档、布局及验证器说明检查。
+pub(super) fn probe_kind(e: &IUIAutomationElement) -> Result<Field, &'static str> {
+    probe_with_kind(e, field_kind(e))
+}
+
+fn probe_with_kind(e: &IUIAutomationElement, result: Result<Field, &'static str>) -> Result<Field, &'static str> {
+    if !matches!(result, Err("未识别为登录账号或密码框" | "焦点不是标准编辑框")) {
+        return result;
+    }
+    unsafe {
+        let custom = e.CurrentControlType().ok() != Some(UIA_EditControlTypeId);
+        if custom && (!e.CurrentAriaRole().is_ok_and(|v| v.to_string().eq_ignore_ascii_case("textbox"))
+            || !e.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
+            || !e.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool())
+            || !e.CurrentIsKeyboardFocusable().is_ok_and(|v| v.as_bool())
+            || WritableInput::for_element(e).is_none()) {
+            return result;
+        }
+        if protected_field(e) || registration::revealed_candidate(e) { return result; }
+        let label = input_hint(e);
+        let Ok(rect) = e.CurrentBoundingRectangle() else { return result };
+        if otp::wide_candidate(rect, &label)
+            || (custom && matches!(otp::hint(&label), otp::Hint::Authenticator | otp::Hint::Manual)) {
+            return Ok(Field::Totp);
+        }
+    }
+    result
+}
+
 pub(super) fn field_kind(element: &IUIAutomationElement) -> Result<Field, &'static str> {
+    field_with_hint(element, None)
+}
+
+fn field_with_hint(element: &IUIAutomationElement, known: Option<String>) -> Result<Field, &'static str> {
     unsafe {
         if element.CurrentControlType().ok() != Some(UIA_EditControlTypeId) {
             return Err("焦点不是标准编辑框");
@@ -229,8 +340,8 @@ pub(super) fn field_kind(element: &IUIAutomationElement) -> Result<Field, &'stat
             return Err("输入框不可见、禁用或无法聚焦");
         }
         WritableInput::for_element(element).ok_or("输入框只读或不支持写入")?;
-        let hint = input_hint(element);
-        if let Some(k) = identity_kind(element) {
+        let hint = known.unwrap_or_else(|| input_hint(element));
+        if !protected_field(element) && let Some(k) = identity_from_hint(element, &hint) {
             return Ok(match k {
                 Kind::Email | Kind::Phone => Field::Username,
                 _ => Field::Identity(k),
@@ -245,7 +356,7 @@ pub(super) fn field_kind(element: &IUIAutomationElement) -> Result<Field, &'stat
             otp::Hint::Other
                 if !protected_field(element)
                     && classify(false, &hint).is_none()
-                    && otp::anonymous(element) =>
+                    && otp::possible_digit(element, &hint) =>
             {
                 Ok(Field::Totp)
             }
@@ -320,6 +431,7 @@ fn documents(
         let mut node = field.clone();
         let mut docs = Vec::new();
         for _ in 0..64 {
+            probe::check().ok()?;
             node = walker.GetParentElement(&node).ok()?;
             if same(uia, &node, root) {
                 return (!docs.is_empty()).then_some(docs);
@@ -379,6 +491,96 @@ fn match_site(
     }
     let outer = matches(page).map(|port| rank(port, page.origin() != input.origin()));
     direct.into_iter().chain(outer).min()
+}
+
+// 短信、邮件等不允许自动续填的验证方式同样需要推迟保存。
+fn verification_hint(label: &str) -> bool {
+    let text = label.to_lowercase();
+    let normalized: String = text.chars().filter(|c| c.is_alphanumeric()).collect();
+    matches!(otp::hint(&text), otp::Hint::Authenticator | otp::Hint::Manual | otp::Hint::Digit)
+        || ["smscode", "emailcode", "短信", "验证码", "校验码", "安全码", "认证码",
+            "双因素", "两步验证", "二次验证", "身份验证", "多因素", "令牌", "口令",
+            "twofactor", "twostep", "onetime", "multifactor", "authenticationcode",
+            "securitycode", "verificationcode", "backupcode", "recoverycode"]
+            .iter().any(|term| normalized.contains(term))
+        || text.split(|c: char| !c.is_alphanumeric()).any(|part| matches!(part, "mfa" | "2fa" | "otp" | "totp"))
+}
+
+// 无输入框的验证页只阻止保存提醒，不据此授权写入。避免把设置页的通行密钥入口当作挑战。
+fn challenge_prompt(label: &str) -> bool {
+    let s: String = label.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|t| s.contains(t));
+    (has(&["安全密钥", "通行密钥", "安全金钥", "passkey", "securitykey", "webauthn"])
+        && has(&["验证", "插入", "触摸", "使用", "登录", "verify", "authenticate", "useyour", "insert", "touch", "signin", "challenge", "failed"]))
+        || has(&["请扫码", "扫码登录", "扫描二维码", "扫描此二维码", "请在手机", "在手机上确认",
+            "手机确认登录", "批准登录", "等待确认登录", "验证失败请重试", "验证您的身份",
+            "使用安全金钥", "安全密钥验证失败", "等待手机确认", "请打开验证器",
+            "useapasskey", "useasecuritykey", "verifyitsyou", "checkyourauthenticator",
+            "scantheqrcode", "scanthisqrcode", "scanaqrcode", "checkyourphone",
+            "approvethesignin", "approvethislogin", "verifyyouridentity", "confirmonyourphone"])
+}
+
+fn visible_challenge(uia: &IUIAutomation, doc: &IUIAutomationElement) -> windows::core::Result<bool> {
+    unsafe {
+        let text = uia.CreatePropertyCondition(UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_TextControlTypeId.0))?;
+        let cache = uia.CreateCacheRequest()?;
+        cache.AddProperty(UIA_IsOffscreenPropertyId)?;
+        cache.AddProperty(UIA_NamePropertyId)?;
+        let items = doc.FindAllBuildCache(TreeScope_Descendants, &text, &cache)?;
+        for i in 0..items.Length()?.min(64) {
+            let item = items.GetElement(i)?;
+            if !item.CachedIsOffscreen()?.as_bool() && challenge_prompt(&item.CachedName()?.to_string()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+// 单个验证码输入框有时没有可访问名称，只在其上方给出验证说明。
+fn verification_label(uia: &IUIAutomation, doc: &IUIAutomationElement, input: RECT) -> bool {
+    let probe = || -> windows::core::Result<bool> {
+        unsafe {
+            let text = uia.CreatePropertyCondition(UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_TextControlTypeId.0))?;
+            let cache = uia.CreateCacheRequest()?;
+            cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
+            let items = doc.FindAllBuildCache(TreeScope_Descendants, &text, &cache)?;
+            for i in 0..items.Length()?.min(64) {
+                let item = items.GetElement(i)?;
+                let r = item.CachedBoundingRectangle()?;
+                let gap = input.top - r.bottom;
+                if gap >= 0 && gap <= 4 * (input.bottom - input.top)
+                    && r.bottom > r.top && r.right > input.left && r.left < input.right
+                    && verification_hint(&item.CurrentName()?.to_string())
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    };
+    probe().unwrap_or(false)
+}
+
+fn document_edits(
+    uia: &IUIAutomation, doc: &IUIAutomationElement,
+) -> Option<Vec<IUIAutomationElement>> {
+    unsafe {
+        let edit = uia
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_EditControlTypeId.0),
+            )
+            .ok()?;
+        let edits = doc.FindAll(TreeScope_Descendants, &edit).ok()?;
+        let count = edits.Length().ok()?;
+        if count > 32 {
+            return None;
+        }
+        (0..count).map(|i| edits.GetElement(i).ok()).collect()
+    }
 }
 
 fn document_url(doc: &IUIAutomationElement) -> Option<Url> {
@@ -484,6 +686,7 @@ fn native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAut
             let bar = bars.GetElement(i).ok()?;
             let mut node = bar.clone();
             for _ in 0..20 {
+                probe::check().ok()?;
                 node = walker.GetParentElement(&node).ok()?;
                 if node.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
                     break;
@@ -509,6 +712,9 @@ fn native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAut
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoginStatus { Present, Replacement, Invalid, Verification, Pending, OtherOrigin, Gone }
+
 #[derive(Clone)]
 pub(super) struct Target {
     pub hwnd: HWND,
@@ -524,6 +730,7 @@ pub(super) struct Target {
     pub codes: Option<otp::Codes>,
     pair: Option<IUIAutomationElement>,
     pub paired_username: Option<String>,
+    verified_pair: Option<(IUIAutomationElement, IUIAutomationElement)>,
 }
 
 // 只保留刚写入的控件引用，不读取密码框内容，也不保留候选账号或网址。
@@ -539,15 +746,15 @@ impl FilledInputs {
         Some(Self { hwnd: HWND(hwnd as _), first: account.clone(), password: Some(password.clone()) })
     }
 
-    pub fn has_focus(&self, uia: &IUIAutomation) -> bool {
+    pub fn has_focus(&self) -> bool {
         unsafe {
             GetForegroundWindow() == self.hwnd
-                && uia
-                    .GetFocusedElement()
-                    .is_ok_and(|focus| self.contains(uia, &focus))
+                && std::iter::once(&self.first).chain(&self.password)
+                    .any(|e|e.CurrentHasKeyboardFocus().is_ok_and(|v|v.as_bool()))
         }
     }
 
+    #[cfg(test)]
     fn contains(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> bool {
         same(uia, &self.first, input) || self.password.as_ref().is_some_and(|p| same(uia, p, input))
     }
@@ -598,16 +805,33 @@ impl Target {
         pid: u32,
         trace: &mut super::Attempt,
         mut previous: impl Iterator<Item = &'a Target>,
+        known_login: Option<&Target>,
+        cached: Option<&Target>,
     ) -> Result<Self, &'static str> {
-        if is_target_elevated_above_self(pid) {
-            return Err("浏览器权限高于 LiteWarden");
-        }
+        trace.stage("焦点复核")?;
         unsafe {
-            let field = uia.GetFocusedElement().map_err(|_| "无法读取焦点控件")?;
-
-            // 详细排错时也尝试定位未识别控件所在文档，绝不读取输入值。
-            let usual_kind = field_kind(&field);
+            let field = if let Some(field) = trace.focused.take() {
+                if GetForegroundWindow()!=hwnd || !field.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool()) {
+                    return Err("输入焦点已变化");
+                }
+                field
+            } else {
+                // 快捷窗直接调用，不经过异步识别。
+                if is_target_elevated_above_self(pid) {
+                    return Err("浏览器权限高于 LiteWarden");
+                }
+                uia.GetFocusedElement().map_err(|_| "无法读取焦点控件")?
+            };
+            trace.stage("控件类型")?;
+            let usual_kind = probe_kind(&field);
             let kind = usual_kind
+                .map(|kind| {
+                    if kind == Field::Username && registration::revealed_candidate(&field) {
+                        Field::Password
+                    } else {
+                        kind
+                    }
+                })
                 .or_else(|error| {
                     if (protected_field(&field) || registration::revealed_candidate(&field))
                         && otp::hint(&input_hint(&field)) == otp::Hint::Other
@@ -617,16 +841,8 @@ impl Target {
                     } else {
                         Err(error)
                     }
-                })
-                .inspect_err(|_| {
-                    if crate::diag_log::is_verbose()
-                        && let Ok(root) = uia.ElementFromHandle(hwnd)
-                        && let Some(docs) = documents(uia, &root, &field)
-                        && let Some(page) = docs.last().and_then(document_url)
-                    {
-                        trace.record_site(&page, docs.first().and_then(document_url).as_ref());
-                    }
                 })?;
+            trace.stage("文档")?;
             trace.kind = Some(kind);
             let root = uia
                 .ElementFromHandle(hwnd)
@@ -645,7 +861,16 @@ impl Target {
                 })?
             };
             trace.record_site(&page, Some(&input_page));
-            let bar = address_bar(uia, &root).ok_or("未识别到浏览器地址栏")?;
+            trace.stage("地址栏")?;
+            // 只复用原生地址栏句柄；来源、地址值和表单仍按本次焦点重新校验。
+            let same_document = cached.filter(|c| kind == Field::Password && c.hwnd == hwnd && c.page == page
+                && c.input_page == input_page && same(uia,&root,&c.root)
+                && c.docs.len() == docs.len() && c.docs.iter().zip(&docs).all(|(a,b)|same(uia,a,b)));
+            let bar = same_document.filter(|c| c.bar.CurrentHasKeyboardFocus().is_ok_and(|v| !v.as_bool())
+                && c.bar.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()))
+                .map(|c|c.bar.clone()).or_else(||address_bar(uia,&root))
+                .ok_or("未识别到浏览器地址栏")?;
+            trace.stage("表单")?;
             let rect = field
                 .CurrentBoundingRectangle()
                 .map_err(|_| "无法读取输入框位置")?;
@@ -666,12 +891,22 @@ impl Target {
                 codes: None,
                 pair: None,
                 paired_username: None,
+                verified_pair: None,
             };
+            if matches!(kind, Field::Username | Field::Password)
+                && let Some(old) = known_login
+            {
+                target.remember_login_pair(uia, old);
+            }
             if kind == Field::Totp {
+                probe::begin_code_stage()?;
+                if !otp::empty(&target.field) {
+                    return Err("动态码框已有内容或无法确认空值");
+                }
                 target.codes = Some(
                     target
                         .code_fields(uia)
-                        .ok_or("验证码框非空、分格不明确或验证方式不支持")?,
+                        .ok_or("动态码分格尚未就绪")?,
                 );
             } else if kind == Field::Username {
                 match target.find_pair(uia) {
@@ -688,15 +923,61 @@ impl Target {
                 target.registration = previous
                     .find(|old| target.same_registration_field(uia, old))
                     .and_then(|old| old.registration.clone());
-                target.registration = target.detect_registration(uia)?;
-                if target.registration.is_none() {
+                target.registration = match same_document.and_then(|old| target.cached_group(uia, old)) {
+                    Some(group) => {
+                        trace.reused_group = true;
+                        trace.stage("复用密码组")?;
+                        Some(group)
+                    }
+                    None => target.detect_registration(uia)?,
+                };
+                if target.registration.is_none() && !target.verified_reveal(uia, &target.field) {
                     usual_kind?;
                 }
             }
             trace.kind = Some(target.kind);
-            target.refresh_display_rect(uia)?;
             Ok(target)
         }
+    }
+
+    // 只继承此前在同一文档确认过的受保护密码框和配对账号，不按名称猜测普通文本框。
+    fn remember_login_pair(&mut self, uia: &IUIAutomation, old: &Self) {
+        if old.kind == Field::Password && old.registration.is_none()
+            && self.hwnd == old.hwnd && self.page == old.page && self.input_page == old.input_page
+            && self.page.origin() == self.input_page.origin()
+            && let Some(account) = &old.pair
+            && same(uia, &self.field, if self.kind == Field::Username { account } else { &old.field })
+            && old.same_documents(uia, &self.field)
+        {
+            self.verified_pair = Some((account.clone(), old.field.clone()));
+        }
+    }
+
+    fn verified_reveal(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> bool {
+        self.verified_pair.as_ref().is_some_and(|(_, password)| same(uia, password, input))
+            && !protected_field(input) && registration::login_label(input)
+            && registration::eligible(input) && otp::hint(&input_hint(input)) == otp::Hint::Other
+            && self.check_login_pair(input).is_ok()
+    }
+
+    fn checked_kind(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> Result<Field, &'static str> {
+        if self.verified_reveal(uia, input) {
+            self.find_pair(uia)?;
+            return Ok(Field::Password);
+        }
+        if self.kind == Field::Totp { return probe_kind(input); }
+        field_kind(input)
+    }
+
+    pub(super) fn paired_password_focused(&self, uia: &IUIAutomation) -> bool {
+        self.kind == Field::Username && self.registration.is_none()
+            && unsafe { GetForegroundWindow() } == self.hwnd
+            && self.validate_source().is_ok()
+            && self.pair.as_ref().is_some_and(|password| {
+                protected_field(password)
+                    && unsafe { uia.GetFocusedElement() }.is_ok_and(|f| same(uia, &f, password))
+                    && self.same_documents(uia, password)
+            })
     }
 
     fn same_documents(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> bool {
@@ -713,6 +994,7 @@ impl Target {
             let walker = uia.RawViewWalker().ok()?;
             let mut node = self.field.clone();
             for _ in 0..64 {
+                probe::check().ok()?;
                 node = walker.GetParentElement(&node).ok()?;
                 let kind = node.CurrentControlType().ok()?;
                 if kind == UIA_DocumentControlTypeId {
@@ -737,8 +1019,15 @@ impl Target {
                 .and_then(|d| d.CurrentBoundingRectangle().ok())
                 .filter(|r| r.left < r.right && r.top < r.bottom)
         };
+        // 已确认的多格密码表单只需避开本组输入框，不遍历整页按钮和链接。
+        if self.registration_pair() {
+            return Layout::new(self.rect, content, self.password_rects());
+        }
         let dialog = self.enclosing_dialog(uia);
         let scope = dialog.as_ref().unwrap_or(&self.docs[0]);
+        if probe::check().is_err() {
+            return Layout::new(self.rect,content,Vec::new());
+        }
         let mut layout = Layout::new(
             self.rect,
             content,
@@ -782,22 +1071,11 @@ impl Target {
     }
 
     // 有些浏览器对 IsPassword 条件查询返回空结果，改为逐个核对可见编辑框。
-    fn visible_edits(&self, uia: &IUIAutomation) -> Option<Vec<IUIAutomationElement>> {
+    fn visible_edits(&self, uia: &IUIAutomation, scope: &IUIAutomationElement) -> Option<Vec<IUIAutomationElement>> {
         unsafe {
-            let edit = uia
-                .CreatePropertyCondition(
-                    UIA_ControlTypePropertyId,
-                    &VARIANT::from(UIA_EditControlTypeId.0),
-                )
-                .ok()?;
-            let edits = self.docs[0].FindAll(TreeScope_Descendants, &edit).ok()?;
-            let count = edits.Length().ok()?;
-            if count > 32 {
-                return None;
-            }
             let mut visible = Vec::new();
-            for i in 0..count {
-                let input = edits.GetElement(i).ok()?;
+            for input in document_edits(uia, scope)? {
+                probe::check().ok()?;
                 if input.CurrentIsOffscreen().ok()?.as_bool()
                     || !input.CurrentIsEnabled().ok()?.as_bool()
                 {
@@ -821,7 +1099,7 @@ impl Target {
     }
 
     fn account_value(input: &IUIAutomationElement) -> Result<String, &'static str> {
-        if protected_field(input) || field_kind(input)? != Field::Username {
+        if protected_field(input) || registration::revealed_candidate(input) || field_kind(input)? != Field::Username {
             return Err("未确认配对账号框");
         }
         value_pattern(input)
@@ -847,7 +1125,7 @@ impl Target {
         let passwords: Vec<_> = edits
             .iter()
             .enumerate()
-            .filter(|(_, e)| protected_field(e))
+            .filter(|(_, e)| protected_field(e) || registration::revealed_candidate(e))
             .collect();
         let (pos, input) = match passwords.as_slice() {
             [] => return Err("未找到可见密码框"),
@@ -865,12 +1143,18 @@ impl Target {
         if edits
             .iter()
             .enumerate()
-            .any(|(i, e)| i != account && field_kind(e) == Ok(Field::Username))
+            .any(|(i, e)| i != account && i != pos && field_kind(e) == Ok(Field::Username))
         {
             return Err("同一表单含多个账号框");
         }
         self.check_login_pair(input)?;
-        if field_kind(input)? != Field::Password {
+        if !protected_field(input) {
+            if !self.verified_reveal(uia, input)
+                || !self.verified_pair.as_ref().is_some_and(|(a, _)| same(uia, a, &edits[account]))
+            {
+                return Err("明文登录框与原账号或密码框不一致");
+            }
+        } else if field_kind(input)? != Field::Password {
             return Err("目标未识别为密码框");
         }
         let upper = unsafe { edits[account].CurrentBoundingRectangle() }
@@ -894,6 +1178,192 @@ impl Target {
         self.pair.is_some()
     }
 
+    // 将从账号框、密码框识别到的同一组控件统一成以密码框为目标。
+    pub(super) fn login_pair(&self) -> Option<Self> {
+        if self.page.origin() != self.input_page.origin() || self.registration.is_some() {
+            return None;
+        }
+        let pair = self.pair.as_ref()?;
+        let mut login = self.clone();
+        if self.kind == Field::Username {
+            login.pair = Some(self.field.clone());
+            login.field = pair.clone();
+            login.kind = Field::Password;
+        }
+        (login.kind == Field::Password && (protected_field(&login.field)
+            || login.verified_pair.is_some() && registration::login_label(&login.field))).then_some(login)
+    }
+
+    pub(super) fn login_account(&self) -> Option<String> {
+        let value = Self::account_value(self.pair.as_ref()?).ok()?;
+        Some(value.trim().to_owned())
+    }
+
+    pub(super) fn same_login(&self, uia: &IUIAutomation, other: &Self) -> bool {
+        self.hwnd == other.hwnd && self.input_page.origin() == other.input_page.origin()
+            && same(uia, &self.field, &other.field)
+            && self.pair.as_ref().zip(other.pair.as_ref()).is_some_and(|(a,b)| same(uia, a, b))
+    }
+
+    pub(super) fn login_field(&self) -> &IUIAutomationElement {
+        &self.field
+    }
+
+    // 仅切换同一登录组的显示。实际写入仍经 checked_login_input 重新枚举。
+    pub(super) fn switched_login(&self, uia: &IUIAutomation) -> Option<Self> {
+        if self.registration.is_some() || self.page.origin() != self.input_page.origin() {
+            return None;
+        }
+        let mut next = self.clone();
+        let other = next.pair.take()?;
+        if !unsafe { other.CurrentHasKeyboardFocus().ok()? }.as_bool()
+            || !self.same_documents(uia, &other) { return None; }
+        next.pair = Some(std::mem::replace(&mut next.field, other));
+        next.kind = match self.kind {
+            Field::Password => Field::Username,
+            Field::Username => Field::Password,
+            _ => return None,
+        };
+        if field_kind(&next.field).ok()? != next.kind { return None; }
+        let login = next.login_pair()?;
+        if !protected_field(&login.field) || field_kind(login.pair.as_ref()?).ok()? != Field::Username {
+            return None;
+        }
+        login.check_login_pair(&login.field).ok()?;
+        next.paired_username = if next.kind == Field::Password { Some(login.login_account()?) } else { None };
+        next.refresh_display_rect(uia).ok()?;
+        Some(next)
+    }
+
+    // 页面跳转后旧控件可能仍报告原来的坐标。以当前文档中的控件为准。
+    pub(super) fn login_status(&self, uia: &IUIAutomation, edited: bool) -> LoginStatus {
+        use LoginStatus::*;
+        unsafe {
+            if GetForegroundWindow() != self.hwnd {
+                return Pending;
+            }
+            let Ok(root) = uia.ElementFromHandle(self.hwnd) else { return Pending };
+            if !same(uia, &root, &self.root) {
+                return OtherOrigin;
+            }
+            let address = |bar: &IUIAutomationElement| {
+                if bar.CurrentHasKeyboardFocus().ok()?.as_bool() { return None; }
+                value_pattern(bar)?.CurrentValue().ok().filter(|s| !s.is_empty())
+            };
+            let Some(bar) = address(&self.bar).or_else(|| address(&address_bar(uia, &root)?)) else {
+                return Pending;
+            };
+            if !address_matches(&self.page, &bar.to_string()) {
+                return OtherOrigin;
+            }
+            if !edited {
+                return Pending;
+            }
+            let mut chain = uia.GetFocusedElement().ok()
+                .and_then(|focus| documents(uia, &root, &focus)).unwrap_or_default();
+            if chain.len() > 1 {
+                let Some(input) = chain.first().and_then(document_url) else { return Pending };
+                if input.origin() != self.input_page.origin() { return OtherOrigin; }
+            }
+            let Some(doc) = chain.pop().or_else(|| {
+                    let cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_DocumentControlTypeId.0)).ok()?;
+                    root.FindFirst(TreeScope_Descendants, &cond).ok()
+                }) else { return Pending };
+            if !doc.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()) {
+                return Pending;
+            }
+            let Some(page) = document_url(&doc) else { return Pending };
+            if page.origin() != self.page.origin() {
+                return OtherOrigin;
+            }
+            let Some(fields) = document_edits(uia, &doc) else { return Pending };
+            // 这里仅判断是否仍处于验证步骤，不授权填码，也不读取输入值。
+            let mut anonymous_digits = 0;
+            let mut visible = 0;
+            let mut candidate = None;
+            let mut account_present = false;
+            for field in fields {
+                // 滚动出屏幕或提交中暂时禁用都不能当作登录成功。
+                let Ok(rect) = field.CurrentBoundingRectangle() else { return Pending };
+                if rect.right <= rect.left || rect.bottom <= rect.top { continue; }
+                if (same(uia, &field, &self.field) || protected_field(&field))
+                    && field.CurrentAriaProperties().is_ok_and(|props| props.to_string()
+                        .split(';').any(|v| v.trim().eq_ignore_ascii_case("invalid=true")))
+                {
+                    return Invalid;
+                }
+                if same(uia, &field, &self.field) {
+                    return Present;
+                }
+                visible += 1;
+                candidate = Some(rect);
+                if verification_hint(&input_hint(&field)) {
+                    return Verification;
+                }
+                if otp::anonymous(&field) {
+                    anonymous_digits += 1;
+                }
+                if protected_field(&field) || registration::revealed_candidate(&field) {
+                    return Replacement;
+                }
+                account_present |= self.pair.as_ref().is_some_and(|a| same(uia, a, &field));
+            }
+            if anonymous_digits >= 4
+                || (visible == 1 && candidate.is_some_and(|r| verification_label(uia, &doc, r)))
+                || (visible > 0 && (
+                verification_hint(&self.title_hint()) || verification_hint(page.path())
+                || verification_hint(page.fragment().unwrap_or_default())
+                || doc.CurrentName().is_ok_and(|name| verification_hint(&name.to_string()))
+            )) {
+                return Verification;
+            }
+            if (visible == 0 && (verification_hint(page.path())
+                || verification_hint(page.fragment().unwrap_or_default())))
+                || challenge_prompt(&self.title_hint()) || challenge_prompt(page.path())
+                || challenge_prompt(page.fragment().unwrap_or_default())
+                || doc.CurrentName().is_ok_and(|n| challenge_prompt(&n.to_string()))
+            {
+                return Verification;
+            }
+            match visible_challenge(uia, &doc) {
+                Ok(true) => return Verification,
+                Err(_) => return Pending,
+                Ok(false) => {}
+            }
+            if page == self.page && account_present {
+                return Pending;
+            }
+            if GetForegroundWindow() != self.hwnd || document_url(&doc).as_ref() != Some(&page) {
+                return Pending;
+            }
+            Gone
+        }
+    }
+
+    // 后台检查只跨线程传递 UIA 敏捷引用，不传密码、草稿或解锁会话。
+    pub(super) fn status_job(&self) -> Option<impl FnOnce(&IUIAutomation) -> LoginStatus + Send + 'static> {
+        use windows::core::AgileReference;
+        let field = AgileReference::new(&self.field).ok()?;
+        let root = AgileReference::new(&self.root).ok()?;
+        let bar = AgileReference::new(&self.bar).ok()?;
+        let pair = AgileReference::new(self.pair.as_ref()?).ok()?;
+        let hwnd = self.hwnd.0 as isize;
+        let page = self.page.clone();
+        let input_page = self.input_page.clone();
+        Some(move |uia: &IUIAutomation| {
+            let (Ok(field), Ok(root), Ok(bar), Ok(pair)) =
+                (field.resolve(), root.resolve(), bar.resolve(), pair.resolve())
+                else { return LoginStatus::Pending };
+            let target = Self {
+                hwnd: HWND(hwnd as _), page, input_page, field, root, bar, pair: Some(pair),
+                kind: Field::Password, docs: vec![], rect: RECT::default(), registration: None,
+                codes: None, paired_username: None, verified_pair: None,
+            };
+            target.login_status(uia, true)
+        })
+    }
+
     // 不轮询输入内容。仅在原浏览器的同一来源检查路由或表单是否已离开。
     pub fn registration_left(&self) -> bool {
         unsafe {
@@ -906,10 +1376,10 @@ impl Target {
             if !address_matches(&self.page, &address.to_string()) {
                 return false;
             }
-            if let Some((page, input)) = document_pair(&self.docs) {
-                if page != self.page || input != self.input_page {
-                    return true;
-                }
+            if let Some((page, input)) = document_pair(&self.docs)
+                && (page != self.page || input != self.input_page)
+            {
+                return true;
             }
             self.field.CurrentControlType().is_err()
                 || self
@@ -956,6 +1426,12 @@ impl Target {
                 return Err("已离开原浏览器窗口");
             }
             self.validate_source()?;
+            if self.field.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool()) {
+                return Ok(None);
+            }
+            if probe::scanning() {
+                return Err("输入焦点已变化");
+            }
             let Ok(focus) = uia.GetFocusedElement() else {
                 return Ok(Some(0));
             };
@@ -970,16 +1446,62 @@ impl Target {
         }
     }
 
+    // 点击展开可能早于失焦事件。只允许从原文档表面恢复，不依赖上次轮询的结果。
+    pub(super) fn prepare_login_search(&self, uia: &IUIAutomation, restore: bool) -> Result<(), &'static str> {
+        match self.validate(uia) {
+            Err("输入焦点已变化") => {}
+            other => return other,
+        }
+        self.validate_page()?;
+        let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| "无法确认输入焦点")?;
+        if same(uia, &focus, &self.field) {
+            return self.validate(uia);
+        }
+        let kind = unsafe { focus.CurrentControlType() }.map_err(|_| "无法确认输入焦点")?;
+        // 点击搜索时，浏览器菜单或 WebView 按钮也可能暂时获得焦点。
+        // 只展示时核对原锚点，不将临时焦点当作恢复或写入目标。
+        if !search_focus_allowed(kind, restore, || {
+            self.docs.first().is_some_and(|doc| same(uia, &focus, doc))
+                || self.same_documents(uia, &focus)
+        }) {
+            return Err("已离开原登录框");
+        }
+        crate::diag_log::debug("browser-popup", &format!(
+            "搜索焦点复核 控件类型={} 恢复={restore}", kind.0
+        ));
+        // 展开只核对锚点，避免浏览器异步 SetFocus 抢走搜索框焦点。
+        if restore {
+            self.refocus_login(uia, Some(&focus))
+        } else if self.same_documents(uia, &self.field)
+            && self.checked_kind(uia, &self.field)? == self.kind
+            && unsafe { GetForegroundWindow() } == self.hwnd
+        {
+            self.validate_page()
+        } else {
+            Err("原登录框已变化")
+        }
+    }
+
     // 仅响应用户明确点选。焦点落在其他编辑框、页面变化时不抢回焦点。
     pub fn restore_clicked_field(&self, uia: &IUIAutomation) -> Result<(), &'static str> {
         if self.display_focus(uia)?.is_none() {
             return Ok(());
         }
+        self.refocus_login(uia, None)
+    }
+
+    fn refocus_login(&self, uia: &IUIAutomation, expected: Option<&IUIAutomationElement>) -> Result<(), &'static str> {
         if !self.same_documents(uia, &self.field)
-            || field_kind(&self.field)? != self.kind
+            || self.checked_kind(uia, &self.field)? != self.kind
             || unsafe { GetForegroundWindow() } != self.hwnd
         {
             return Err("原登录框已变化");
+        }
+        if let Some(expected) = expected {
+            let current = unsafe { uia.GetFocusedElement() }.map_err(|_| "无法确认输入焦点")?;
+            if !same(uia, expected, &current) {
+                return self.validate(uia);
+            }
         }
         unsafe { self.field.SetFocus() }.map_err(|_| "原登录框拒绝恢复焦点")?;
         for _ in 0..6 {
@@ -1048,10 +1570,9 @@ impl Target {
     // 搜索窗口获得焦点后，网页可能重排或暂时不提供原控件的坐标。
     pub fn validate_source(&self) -> Result<(), &'static str> {
         unsafe {
-            if !document_pair(&self.docs)
-                .is_some_and(|(page, input)| page == self.page && input == self.input_page)
-            {
-                return Err("页面或嵌入页来源已变化或不可读");
+            let (page, input) = document_pair(&self.docs).ok_or("页面或嵌入页来源暂不可读")?;
+            if page != self.page || input != self.input_page {
+                return Err("页面或嵌入页来源已变化");
             }
             let address = value_pattern(&self.bar)
                 .and_then(|p| p.CurrentValue().ok())
@@ -1083,7 +1604,7 @@ impl Target {
         }
         if self.registration.is_some() {
             self.detect_registration(uia)?.ok_or("注册表单已变化")?;
-        } else if field_kind(&self.field)? != self.kind {
+        } else if self.checked_kind(uia, &self.field)? != self.kind {
             return Err("原文档或字段类型已变化");
         }
         self.validate_source()?;
@@ -1125,6 +1646,55 @@ impl Target {
             {
                 return Err("账号标识不可见");
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn profile_plan(&self, uia: &IUIAutomation) -> Option<ProfilePlan> {
+        if !matches!(self.kind, Field::Identity(_)) || self.page.origin() != self.input_page.origin() {
+            return None;
+        }
+        let scope = profile_scope(uia, &self.field)?;
+        let fields: Vec<_> = self.form_edits(uia)?.into_iter().filter_map(|input| {
+            let kind = identity_kind(&input)?;
+            same(uia, &scope, &profile_scope(uia, &input)?).then_some((kind, input))
+        }).collect();
+        let kinds: Vec<_> = fields.iter().map(|(kind, _)| *kind).collect();
+        let fields: Vec<_> = fields.into_iter().filter(|(k, input)| {
+            k.unique_in(&kinds) && empty_profile_field(input, *k)
+        }).collect();
+        (fields.len() >= 2).then_some(ProfilePlan { scope, fields })
+    }
+
+    pub(super) fn fill_profile(
+        &self, uia: &IUIAutomation, plan: &ProfilePlan,
+        profile: &litewarden_core::models::VaultIdentity, labels: &[&str],
+    ) -> Result<(), &'static str> {
+        let actual = self.profile_plan(uia).ok_or("身份表单已变化")?;
+        if labels.len() < 2 || actual.labels(profile) != labels || !same(uia, &plan.scope, &actual.scope)
+            || !plan.fields.iter().all(|(k, field)| actual.fields.iter().any(|(other, e)| {
+                k == other && same(uia, field, e)
+            }))
+        {
+            return Err("身份字段已变化，请重新选择");
+        }
+        let mut last = &self.field;
+        for (kind, input) in &plan.fields {
+            if !labels.contains(&kind.label()) { continue; }
+            let value = kind.value(profile).ok_or("身份信息已变化")?;
+            let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| "原焦点不可读")?;
+            if unsafe { GetForegroundWindow() } != self.hwnd
+                || !(same(uia, &self.field, &focus) || same(uia, last, &focus))
+                || !self.same_documents(uia, input)
+                || !profile_scope(uia, input).is_some_and(|scope| same(uia, &plan.scope, &scope))
+                || !empty_profile_field(input, *kind)
+            {
+                return Err("身份表单或焦点已变化，停止后续填入");
+            }
+            self.validate_source()?;
+            WritableInput::for_element(input).and_then(|w| w.write(&value))
+                .ok_or("浏览器拒绝写入身份字段")?;
+            last = input;
         }
         Ok(())
     }
@@ -1178,7 +1748,7 @@ impl Target {
             pair
         };
         let pattern = WritableInput::for_element(input).ok_or("控件只读或不支持写入")?;
-        if !self.same_documents(uia, input) || field_kind(input)? != kind {
+        if !self.same_documents(uia, input) || self.checked_kind(uia, input)? != kind {
             return Err("文档或输入框类型已变化");
         }
         self.validate_focus(uia, written_account)?;
@@ -1198,6 +1768,29 @@ fn nearby_rect(before: RECT, after: RECT) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn challenge_without_edit_controls() {
+        for label in ["通过安全密钥进行验证", "使用通行密钥登录", "请在手机上确认",
+            "扫码登录", "Verify with your security key", "Use your passkey", "Scan this QR code",
+            "Approve the sign-in", "/challenge/webauthn"] {
+            assert!(super::challenge_prompt(label), "{label}");
+        }
+        for label in ["管理通行密钥", "Security key settings", "Add passkey", "手机号码", "Dashboard"] {
+            assert!(!super::challenge_prompt(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn save_waits_for_verification_without_authorizing_fill() {
+        for hint in ["TOTP", "two-factor", "短信验证码", "手机校验码", "身份验证",
+                     "email_code", "one-time-code", "Digit 3 of 6", "/mfa/verify"] {
+            assert!(super::verification_hint(hint), "{hint}");
+        }
+        for hint in ["search", "主页", "dashboard", "forgot password"] {
+            assert!(!super::verification_hint(hint), "{hint}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1236,6 +1829,74 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "独立 Chrome LW-Reveal-83 登录页，设置 LW_TEST_HWND 后切换显示密码"]
+    fn chrome_revealed_login() {
+        use windows::Win32::System::Com::*;
+        let raw: isize = std::env::var("LW_TEST_HWND").unwrap().parse().unwrap();
+        let hwnd = HWND(raw as _);
+        assert!(get_window_title(hwnd).starts_with("LW-Reveal-83"));
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let root = uia.ElementFromHandle(hwnd).unwrap();
+            let filter = uia
+                .CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true))
+                .unwrap();
+            let field = root.FindFirst(TreeScope_Descendants, &filter).unwrap();
+            let page = Url::parse("https://lw-reveal.test/login").unwrap();
+            let mut target = Target {
+                hwnd,
+                page: page.clone(),
+                input_page: page,
+                kind: field_kind(&field).unwrap(),
+                rect: field.CurrentBoundingRectangle().unwrap(),
+                docs: documents(&uia, &root, &field).unwrap(),
+                bar: address_bar(&uia, &root).unwrap(),
+                root,
+                field,
+                registration: None,
+                codes: None,
+                pair: None,
+                paired_username: None,
+                verified_pair: None,
+            };
+            assert_eq!(target.kind, Field::Password);
+            target.pair_username(&uia).unwrap();
+            let old = target.clone();
+            for _ in 0..200 {
+                if !protected_field(&target.field) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(!protected_field(&target.field));
+            assert!(target.detect_registration(&uia).is_err());
+            target.remember_login_pair(&uia, &old);
+            assert!(target.detect_registration(&uia).unwrap().is_none());
+            let pid = target.root.CurrentProcessId().unwrap() as u32;
+            let mut detected = Target::capture(
+                &uia, hwnd, pid, &mut Default::default(), std::iter::empty(), Some(&old), None,
+            ).unwrap();
+            assert_eq!(detected.kind, Field::Password);
+            detected.pair_username(&uia).unwrap();
+            detected.refresh_display_rect(&uia).unwrap();
+            assert!(detected.login_pair().is_some());
+            assert_eq!(target.checked_kind(&uia, &target.field), Ok(Field::Password));
+            let mut account = old.clone();
+            account.field = old.pair.clone().unwrap();
+            account.kind = Field::Username;
+            account.pair = None;
+            account.remember_login_pair(&uia, &old);
+            assert!(same(&uia, &account.find_pair(&uia).unwrap(), &old.field));
+            account.verified_pair = None;
+            account.page.set_path("/other");
+            account.remember_login_pair(&uia, &old);
+            assert!(account.find_pair(&uia).is_err());
+        }
+    }
+
+    #[test]
     #[ignore = "独立 Chrome 打开 tests/fixtures/password-first.html，设置 LW_TEST_HWND"]
     fn chrome_password_first() {
         use windows::Win32::System::Com::*;
@@ -1266,6 +1927,7 @@ mod tests {
                 codes: None,
                 pair: None,
                 paired_username: None,
+                verified_pair: None,
             };
             assert_eq!(target.kind, Field::Password);
             target.pair_username(&uia).unwrap();
@@ -1365,10 +2027,14 @@ mod tests {
                     };
                     assert!(filled.contains(&uia, &first));
                     assert!(!filled.contains(&uia, &input));
+                    assert_eq!(receipt::occupied(&first), None);
+                    assert_ne!(receipt::occupied(&input), Some(true));
                     WritableInput::for_element(&input)
                         .unwrap()
                         .write("demo-test")
                         .unwrap();
+                    // 原生受保护 EDIT 可能完全禁止查询，不能把未知当作空值。
+                    assert_ne!(receipt::occupied(&input), Some(false));
                     filled.password = Some(input);
                     let refocused = uia.ElementFromHandle(HWND(handle as _)).unwrap();
                     assert!(filled.contains(&uia, &refocused));

@@ -211,11 +211,15 @@ pub fn generate_totp_at(raw_spec: &str, unix_secs: u64) -> CoreResult<TotpCode> 
 
 /// 按当前系统时间（自动叠加服务端 HTTP Date 校准偏移）生成 TOTP / Steam Guard 验证码
 pub fn generate_totp_now(raw_spec: &str) -> CoreResult<TotpCode> {
+    generate_totp_at(raw_spec, totp_now_secs())
+}
+
+/// 返回与动态码生成使用同一校准偏移的时间，供调用方判断换码边界。
+pub fn totp_now_secs() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let offset = TOTP_CLOCK_OFFSET_SECS.load(Ordering::Relaxed);
-    let adjusted = (now as i64).saturating_add(offset).max(0) as u64;
-    generate_totp_at(raw_spec, adjusted)
+    (now as i64).saturating_add(offset).max(0) as u64
 }

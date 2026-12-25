@@ -218,6 +218,10 @@ fn field_label(input: &IUIAutomationElement) -> Label {
     )
 }
 
+pub(super) fn login_label(input: &IUIAutomationElement) -> bool {
+    matches!(field_label(input), Label::Password | Label::Current)
+}
+
 pub(super) fn revealed_candidate(input: &IUIAutomationElement) -> bool {
     matches!(
         field_label(input),
@@ -293,6 +297,7 @@ fn form(uia: &IUIAutomation, field: &IUIAutomationElement) -> Option<IUIAutomati
         let walker = uia.RawViewWalker().ok()?;
         let mut node = field.clone();
         for _ in 0..24 {
+            probe::check().ok()?;
             node = walker.GetParentElement(&node).ok()?;
             if node.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
                 break;
@@ -485,20 +490,41 @@ impl Target {
     }
 
     pub(super) fn form_edits(&self, uia: &IUIAutomation) -> Option<Vec<IUIAutomationElement>> {
+        probe::form_snapshot(uia, &self.field, || self.scan_edits(uia))
+    }
+
+    fn scan_edits(&self, uia: &IUIAutomation) -> Option<Vec<IUIAutomationElement>> {
         let scope = form(uia, &self.field);
-        Some(
-            self.visible_edits(uia)?
-                .into_iter()
-                .filter(|input| {
-                    self.same_documents(uia, input)
-                        && match (&scope, form(uia, input)) {
-                            (Some(a), Some(b)) => same(uia, a, &b),
-                            (None, None) => true,
-                            _ => false,
-                        }
+        let mut edits = Vec::new();
+        // 明确的 form 已限定搜索范围，仍逐项复核文档和最近的 form，排除嵌套表单。
+        let root = scope.as_ref().unwrap_or(&self.docs[0]);
+        for input in self.visible_edits(uia, root)? {
+            probe::check().ok()?;
+            if self.same_documents(uia, &input)
+                && match (&scope, form(uia, &input)) {
+                    (Some(a), Some(b)) => same(uia, a, &b),
+                    (None, None) => true,
+                    _ => false,
+                }
+            {
+                edits.push(input);
+            }
+        }
+        probe::check().ok()?;
+        Some(edits)
+    }
+
+    pub(in super::super) fn same_password_group(&self, uia: &IUIAutomation, old: &Target) -> bool {
+        self.hwnd == old.hwnd
+            && self.page == old.page
+            && self.input_page == old.input_page
+            && self
+                .registration
+                .as_ref()
+                .zip(old.registration.as_ref())
+                .is_some_and(|(r, prev)| {
+                    prev.same_old(uia, r) && prev.matches(uia, &r.first, r.confirm.as_ref())
                 })
-                .collect(),
-        )
     }
 
     pub(in super::super) fn changing(&self) -> bool {
@@ -528,6 +554,33 @@ impl Target {
         WritableInput::for_element(&self.field)
     }
 
+    pub(super) fn password_rects(&self) -> Vec<RECT> {
+        let Some(r) = &self.registration else { return Vec::new() };
+        r.old.iter().chain([&r.first]).chain(r.confirm.iter())
+            .filter_map(|e| unsafe { e.CurrentBoundingRectangle().ok() })
+            .collect()
+    }
+
+    // 调用方已逐层比对当前文档和原文档。仅供建议展示，写入仍完整扫描。
+
+    pub(super) fn cached_group(&self, uia: &IUIAutomation, old: &Target) -> Option<Registration> {
+        let r = old.registration.as_ref()?;
+        let confirm = r.confirm.as_ref()?;
+        let fields = || r.old.iter().chain([&r.first, confirm]);
+        if !fields().any(|e| same(uia, e, &self.field)) {
+            return None;
+        }
+        let roles = r.old.iter().map(|_| Label::Current).chain([Label::Password, Label::Confirm]);
+        for (field, role) in fields().zip(roles) {
+            if !unsafe { field.CurrentIsOffscreen() }.is_ok_and(|off| !off.as_bool())
+                || !unsafe { field.CurrentIsEnabled() }.is_ok_and(|enabled| enabled.as_bool())
+                || (!protected_field(field) && (field_label(field) != role || !eligible(field))) {
+                return None;
+            }
+        }
+        Some(r.clone())
+    }
+
     pub(super) fn detect_registration(
         &self,
         uia: &IUIAutomation,
@@ -535,8 +588,8 @@ impl Target {
         let edits = self.form_edits(uia).ok_or("无法检查注册表单")?;
         let fields: Vec<_> = edits
             .iter()
-            .map(|e| (protected_field(e), field_label(e)))
-            .collect();
+            .map(|e| probe::check().map(|_| (protected_field(e), field_label(e))))
+            .collect::<Result<_, _>>()?;
         let indices = password_indices(&fields)?;
         let revealed = indices.iter().any(|&i| !fields[i].0);
         let mut passwords: Vec<_> = indices.iter().map(|&i| &edits[i]).collect();
@@ -592,7 +645,11 @@ impl Target {
             .any(|pair| same(uia, &pair[1], first) && field_kind(&pair[0]) == Ok(Field::Username));
         if revealed && old.is_none() && second.is_none() {
             if !single_revealed_signup(&context, &a, known && !self.changing()) {
-                return Err("单个明文密码框缺少明确注册信息");
+                if account && self.verified_reveal(uia, first) {
+                    self.find_pair(uia)?;
+                    return Ok(None);
+                }
+                return Err("明文密码框缺少原登录控件配对或明确注册信息");
             }
         } else if old.is_none()
             && purpose(&context, &a, b.as_deref(), account, known)? == Purpose::Login
@@ -663,6 +720,89 @@ impl Target {
         best.map(|(_, value)| value).unwrap_or_default()
     }
 
+    // 校验提示可能引发重排或重建确认框。只在原文档的同一组新密码框内恢复。
+    pub(in super::super) fn complete_pair(
+        &mut self,
+        uia: &IUIAutomation,
+        secret: &str,
+    ) -> Result<(), &'static str> {
+        let expected = self.registration.clone().ok_or("原表单不存在")?;
+        let mut reason = "确认框尚未稳定";
+        for delay in [0, 45, 100, 180] {
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            self.validate_source()?;
+            if unsafe { GetForegroundWindow() } != self.hwnd {
+                return Err("前台窗口已变化");
+            }
+            let Ok(focus) = (unsafe { uia.GetFocusedElement() }) else {
+                continue;
+            };
+            if !self.same_documents(uia, &focus) {
+                continue;
+            }
+            let mut current = self.clone();
+            current.field = focus;
+            let Ok(Some(actual)) = current.detect_registration(uia) else {
+                reason = "重新识别密码组合失败";
+                continue;
+            };
+            let Some(confirm) = actual.confirm.as_ref() else {
+                continue;
+            };
+            if !expected.same_old(uia, &actual) {
+                return Err("当前密码框已变化");
+            }
+
+            if !same(uia, &current.field, &actual.first) && !same(uia, &current.field, confirm) {
+                return Err("焦点已离开新密码组");
+            }
+            let verify = |e: &IUIAutomationElement| {
+                if protected_field(e) {
+                    return None;
+                }
+                value_pattern(e)
+                    .and_then(|p| unsafe { p.CurrentValue().ok() })
+                    .map(|v| v.as_wide().iter().copied().eq(secret.encode_utf16()))
+            };
+            let first_value = verify(&actual.first);
+            if !pair_continuity(
+                same(uia, &expected.first, &actual.first),
+                expected
+                    .confirm
+                    .as_ref()
+                    .is_some_and(|e| same(uia, e, confirm))
+                    || expected.old.is_some(),
+                first_value,
+            ) {
+                reason = "无法核验首框或原密码组合";
+                continue;
+            }
+            let Ok(rect) = (unsafe { current.field.CurrentBoundingRectangle() }) else {
+                continue;
+            };
+            current.rect = rect;
+            current.registration = Some(actual.clone());
+            let Some(input) = current.registration_input(uia, true) else {
+                reason = "确认框校验失败";
+                continue;
+            };
+            if verify(confirm) != Some(true) && input.write(secret).is_none() {
+                reason = "确认框拒绝写入";
+                continue;
+            }
+            *self = current;
+            let _ = self.follow_registration_focus(uia);
+            if verify(confirm) == Some(false) {
+                reason = "确认框回读不一致";
+                continue;
+            }
+            return Ok(());
+        }
+        Err(reason)
+    }
+
     pub(in super::super) fn registration_input(
         &self,
         uia: &IUIAutomation,
@@ -692,6 +832,15 @@ impl Target {
     }
 }
 
+// 首框重建后，仅在仍有原控件且能核实已写入的新密码时继续。
+fn pair_continuity(first_same: bool, other_same: bool, first_matches: Option<bool>) -> bool {
+    match first_matches {
+        Some(false) => false,
+        Some(true) => first_same || other_same,
+        None => first_same,
+    }
+}
+
 fn single_revealed_signup(context: &str, hint: &str, known: bool) -> bool {
     !recovery(hint) && accept_registration(context, hint, None, known)
 }
@@ -699,6 +848,15 @@ fn single_revealed_signup(context: &str, hint: &str, known: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pair_retry_requires_a_verified_anchor() {
+        assert!(pair_continuity(true, false, None));
+        assert!(pair_continuity(false, true, Some(true)));
+        assert!(!pair_continuity(false, true, None));
+        assert!(!pair_continuity(false, false, Some(true)));
+        assert!(!pair_continuity(true, true, Some(false)));
+    }
+
     #[test]
     fn login_labels_do_not_turn_a_single_password_into_a_change_form() {
         for label in [

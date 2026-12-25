@@ -779,6 +779,12 @@ pub(super) fn start(app: AppHandle) {
             unsafe {
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
+            // 点击或窗口切换补查焦点。只传位置，识别线程仍须核验实际焦点和文档。
+            if pid != 0 && pid != std::process::id() && chromium_window(hwnd)
+                && state.browser_popup().enabled && ACTIVE_HWND.load(Ordering::Acquire)==0
+            {
+                focus::wake(hwnd, click.then_some(p));
+            }
             if pid == 0 || pid == std::process::id() || input_window(hwnd, pid).is_none() {
                 continue;
             }

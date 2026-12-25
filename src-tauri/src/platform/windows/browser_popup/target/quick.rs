@@ -833,7 +833,7 @@ fn browser(
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    let mut t = Target::capture(uia, hwnd, info.pid, &mut Default::default(), std::iter::empty())?;
+    let mut t = Target::capture(uia, hwnd, info.pid, &mut Default::default(), std::iter::empty(), None, None)?;
     if t.kind != kind
         || !same(uia, &edit, &t.field)
         || t.page != page

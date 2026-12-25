@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ChevronDown, ChevronUp, LoaderCircle, MailPlus, RefreshCw, CornerDownLeft, KeyRound, LockKeyhole, Search, X } from "lucide-react";
+import { Eye, EyeOff, ShieldCheck, ChevronDown, ChevronUp, LoaderCircle, MailPlus, RefreshCw, CornerDownLeft, KeyRound, LockKeyhole, Search, X } from "lucide-react";
 import { api } from "@/lib/tauri";
 import { RegistrationSuggestion } from "./RegistrationSuggestion";
 import { fuzzyMatchScore, initials } from "@/lib/loginSearch";
@@ -17,6 +17,7 @@ interface Row {
   otherPort: boolean;
   hasPassword: boolean;
   accountAction?: "fill" | "switch";
+  profile_fields?: string[];
   hosts: string[];
 }
 interface Suggestions {
@@ -25,9 +26,13 @@ interface Suggestions {
   destination: string | null;
   codes: ([string, number] | null)[];
   waiting: number | null;
+  reused: boolean;
   changing: boolean;
+  code_hint: string | null;
+  remember_code: boolean;
+  login_account: string | null;
   field_label: string | null;
-  mode: "desktop" | "identity" | "old" | "locked" | "totp" | Mode | "register" | "registered" | "partial" | "refused";
+  mode: "login-entry" | "desktop" | "identity" | "old" | "locked" | "totp" | Mode | "register" | "registered" | "partial" | "refused";
   generation: number;
   paired: boolean;
   expanded: boolean;
@@ -147,7 +152,7 @@ function Account({ row }: { row: Row }) {
 }
 
 function Close({ id }: { id: number }) {
-  return <button aria-label="关闭建议" title="关闭建议" onClick={() => action(id, "close")}
+  return <button type="button" aria-label="关闭建议" title="关闭建议" onClick={() => action(id, "close")}
     className="grid size-7 shrink-0 place-items-center rounded-full text-fg-muted hover:bg-surface-hover hover:text-fg">
     <X className="size-4" />
   </button>;
@@ -175,17 +180,62 @@ function FieldPanel({ data }: { data: Suggestions }) {
       <Close id={data.id} />
     </header>
     <div ref={list} className="min-h-0 overflow-auto px-1">
-      {data.rows.map((row, i) => <button key={i} aria-pressed={data.selected === i}
-        onClick={() => action(data.id, "choose", i)}
-        className="flex h-[46px] w-full items-center gap-2 rounded-lg px-2 text-left hover:bg-surface-hover aria-pressed:bg-primary-soft">
-        <div className="min-w-0 flex-1">
-          <bdi className="block truncate font-semibold" title={row.username}>{row.username || row.name}</bdi>
-          <bdi className="block truncate text-[11px] text-fg-muted">{row.name}</bdi>
-        </div>
-        <span className="text-primary-hover">填入</span>
-      </button>)}
+      {data.rows.map((row, i) => {
+        const fields = data.mode === "identity" ? row.profile_fields ?? [] : [];
+        const bulk = fields.length >= 2;
+        return <div key={i} className="flex h-[46px] items-center gap-1">
+          <button aria-pressed={data.selected === i} onClick={() => action(data.id, "choose", i)}
+            className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-lg px-2 text-left hover:bg-surface-hover aria-pressed:bg-primary-soft">
+            <div className="min-w-0 flex-1">
+              <bdi className="block truncate font-semibold" title={row.username}>{row.username || row.name}</bdi>
+              <bdi className="block truncate text-[11px] text-fg-muted" title={row.name}>{row.name}</bdi>
+            </div>
+            <span className="shrink-0 text-primary-hover">{bulk ? "仅此项" : "填入"}</span>
+          </button>
+          {bulk && <button className="shrink-0 rounded-md bg-primary px-2 py-1.5 font-medium text-primary-fg hover:brightness-110"
+            title={`只填空白项 · ${fields.join("、")}`} aria-label={`用${row.name}填写${fields.join("、")}`}
+            onClick={() => action(data.id, "choose", i, "both")}>填表 · {fields.length} 项</button>}
+        </div>;
+      })}
     </div>
   </>;
+}
+
+function CodeSearch({ data }: { data: Suggestions }) {
+  const [query, setQuery] = useState("");
+  const [bind, setBind] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => { input.current?.focus(); }, []);
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = data.rows.map((row, index) => ({ row, index })).filter(({ row }) =>
+    terms.every(term => [row.name, row.username, initials(row.name), ...row.hosts]
+      .some(word => fuzzyMatchScore(term, word) > 0)));
+  return <div className="flex h-full min-h-0 flex-col" onKeyDown={e => {
+    if (e.key === "Escape") action(data.id, "close");
+  }}>
+    <header className="flex items-center gap-2 border-b px-3 py-2">
+      <Search className="size-4 shrink-0 text-primary-hover" />
+      <input ref={input} value={query} onChange={e => setQuery(e.target.value)}
+        placeholder="搜索动态码名称、账号或域名" className="min-w-0 flex-1 bg-transparent outline-none" />
+      <Close id={data.id} />
+    </header>
+    <div className="border-b px-3 py-2 text-xs">填入 <bdi className="break-all font-semibold">{data.site}</bdi></div>
+    <div className="lw-scroll min-h-0 flex-1 overflow-y-auto px-1.5">
+      {!matches.length && <p className="p-4 text-center text-fg-muted">未找到动态码</p>}
+      {matches.map(({ row, index }) => <button key={index} disabled={bind && !row.related}
+        onClick={() => action(data.id, bind ? "bind-code" : "pick-code", index)}
+        className="flex h-[54px] w-full items-center gap-2 rounded-lg px-2 hover:bg-surface-hover disabled:opacity-50">
+        <Account row={row} />
+        <span className="shrink-0 text-xs text-primary-hover">{!bind ? "仅填这次" : row.related ? "填入并绑定" : "禁止绑定"}</span>
+      </button>)}
+    </div>
+    <div className="border-t px-3 py-2 text-xs text-fg-muted">
+      {data.login_account ? <label className="flex items-center gap-2">
+        <input type="checkbox" checked={bind} onChange={e => setBind(e.target.checked)} />
+        <span className="min-w-0 truncate" title={data.login_account}>绑定到本站账号 {data.login_account}</span>
+      </label> : "请核对网站和账号，本次仅手动填入"}
+    </div>
+  </div>;
 }
 
 function CodePanel({ data }: { data: Suggestions }) {
@@ -200,24 +250,84 @@ function CodePanel({ data }: { data: Suggestions }) {
       <Close id={data.id} />
     </header>
     {data.destination && <Destination data={data} />}
+    {data.code_hint && !data.remember_code && <div className="flex h-9 shrink-0 items-center border-b bg-primary-soft px-2.5 text-xs text-fg-muted">{data.code_hint}</div>}
+    {!data.rows.length && <div className="flex flex-1 items-center justify-center text-xs text-fg-muted">本站没有匹配的动态码</div>}
     <div className="lw-scroll min-h-0 flex-1 overflow-y-auto px-1.5" ref={list}>
       {data.rows.map((row, i) => {
         const code = data.codes[i];
         const waiting = data.waiting === i;
-        return <button key={i} disabled={!code} aria-pressed={data.selected === i}
-          onClick={() => action(data.id, "choose", i)}
-          className="flex h-[54px] w-full items-center gap-2 rounded-lg px-2 hover:bg-surface-hover aria-pressed:bg-primary-soft disabled:opacity-50">
-          <Account row={row} />
-          <span className="shrink-0 text-right">
-            <span className="block font-mono text-sm font-semibold tracking-wider text-primary-hover">
-              {waiting ? "等待换码" : code?.[0].replace(/^(\d{3})(\d{3})$/, "$1 $2") || "不可用"}
+        return <div key={i}>
+          <button disabled={!code || waiting} aria-pressed={data.selected === i}
+            onClick={() => action(data.id, "choose", i)}
+            className="flex h-[54px] w-full items-center gap-2 rounded-lg px-2 hover:bg-surface-hover aria-pressed:bg-primary-soft disabled:opacity-50">
+            <Account row={row} />
+            <span className="shrink-0 text-right">
+              <span className="block font-mono text-sm font-semibold tracking-wider text-primary-hover">
+                {waiting ? (data.reused ? "本轮已填" : "即将换码") : code?.[0].replace(/^(\d{3})(\d{3})$/, "$1 $2") || "不可用"}
+              </span>
+              {code && <span className="text-[11px] text-fg-muted">{code[1]} {waiting ? "秒后自动填入" : data.remember_code && i === 0 ? "秒 · 仅填这次" : row.related ? "秒 · 相关 · 手动填入" : "秒 · 填入"}</span>}
             </span>
-            {code && <span className="text-[11px] text-fg-muted">{code[1]} 秒 · {waiting ? "换码后填入" : "填入"}</span>}
-          </span>
-        </button>;
+          </button>
+          {data.remember_code && i === 0 && <div className="flex h-9 items-center gap-1 rounded-md bg-primary-soft px-2 text-xs">
+            <span className="min-w-0 flex-1 truncate" title={data.code_hint ?? ""}>{data.code_hint}</span>
+            <button className="shrink-0 rounded-md bg-primary px-2 py-1 text-white disabled:opacity-50"
+              title="成功填入后，在本机记住这条动态码与本站登录账号的关联"
+              disabled={!code || data.waiting != null} onClick={() => action(data.id, "bind-code", i)}>填入并记住</button>
+          </div>}
+        </div>;
       })}
     </div>
+    <button disabled={data.waiting != null} onClick={() => action(data.id, "expand")}
+      className="flex h-9 shrink-0 items-center justify-center gap-1 border-t text-xs text-primary-hover hover:bg-surface-hover"><Search className="size-4" />搜索全部动态码</button>
   </>;
+}
+
+function LoginEntry({ data }: { data: Suggestions }) {
+  const editing = data.mode === "login-entry";
+  const [visible, setVisible] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  return <form autoComplete="off" className="flex h-full flex-col gap-2 overflow-y-auto p-3"
+    onKeyDown={e => {
+      if (e.key === "Escape" && !e.nativeEvent.isComposing) action(data.id, "close");
+    }}
+    onSubmit={e => {
+      e.preventDefault();
+      const field = input.current;
+      if (!editing || busy || !field?.value) return;
+      setBusy(true);
+      void invoke("popup_action", { id: data.id, action: "fill-entry", password: field.value })
+        .catch(() => { setBusy(false); setFailed(true); });
+      field.value = "";
+    }}>
+    <header className="flex items-center gap-1.5">
+      <ShieldCheck className="size-4 shrink-0 text-primary-hover" />
+      <strong className="shrink-0">LiteWarden</strong>
+      <bdi className="min-w-0 flex-1 break-all text-fg-muted">{data.site}</bdi>
+      <Close id={data.id} />
+    </header>
+    <div className="flex gap-2"><span className="text-fg-muted">账号</span>
+      <bdi className="min-w-0 flex-1 truncate font-medium" title={data.login_account ?? ""}>{data.login_account}</bdi>
+    </div>
+    {editing ? <div className="relative">
+      <input autoFocus required ref={input} type={visible ? "text" : "password"} maxLength={1024} spellCheck={false}
+        autoComplete="off" aria-label="登录密码" placeholder="输入密码，按 Enter 填入网页"
+        className="h-9 w-full rounded-lg border bg-surface-muted pl-3 pr-10 outline-none focus:border-primary" />
+      <button type="button" className="absolute inset-y-0 right-0 px-3" aria-label={visible ? "隐藏密码" : "显示密码"}
+        onClick={() => { setVisible(!visible); input.current?.focus(); }}>{visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}</button>
+    </div> : <button type="button" className="flex h-9 shrink-0 items-center gap-2 rounded-lg border bg-surface-muted px-3 text-fg-muted hover:border-primary"
+      onClick={() => action(data.id, "login-entry")}><KeyRound className="size-4 text-primary-hover" />在 LiteWarden 输入密码</button>}
+    <footer className="mt-auto flex items-center justify-between gap-1 text-[11px]">
+      {editing ? <>
+        <span className="text-fg-muted">{failed ? "请重新输入" : "登录后确认保存"}</span>
+        <button disabled={busy} className="rounded-lg bg-primary px-3 py-1.5 font-medium text-primary-fg">{busy ? "正在填入…" : "填入网页 ↵"}</button>
+      </> : <>
+        <button type="button" className="text-primary-hover" onClick={() => action(data.id, "expand")}>搜索密码库</button>
+        <button type="button" className="text-primary-hover" onClick={() => action(data.id, "manual-save")}>手动保存</button>
+      </>}
+    </footer>
+  </form>;
 }
 
 function Compact({ data }: { data: Suggestions }) {
@@ -261,7 +371,8 @@ function Compact({ data }: { data: Suggestions }) {
       {row?.accountAction === "switch" && <button
         className="shrink-0 border-l px-2 text-primary-hover hover:bg-surface-hover"
         onClick={() => action(data.id, "choose", index, "both")}>切换并填充</button>}
-      <button className="border-l px-3 hover:bg-surface-hover hover:text-fg" onClick={() => action(data.id, "manual-save")}>保存登录信息</button>
+      {data.login_account && <button className="border-l px-2 text-primary-hover hover:bg-surface-hover" onClick={() => action(data.id, "login-entry")}>手输密码</button>}
+      <button className="border-l px-2 hover:bg-surface-hover hover:text-fg" onClick={() => action(data.id, "manual-save")}>{data.login_account ? "手动保存" : "保存登录信息"}</button>
     </div>}
   </>;
 }
@@ -402,8 +513,9 @@ export default function AutofillPopup() {
   return <main className="flex h-screen select-none flex-col overflow-hidden rounded-xl border border-border bg-surface text-xs text-fg [--primary-hover:light-dark(#1d4ed8,#93c5fd)]"
     onMouseDown={(e) => { if (!(e.target instanceof HTMLInputElement)) e.preventDefault(); }}
     onContextMenu={(e) => e.preventDefault()}>
-    {data.mode === "desktop" || data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? <CodePanel data={data} /> : ["register", "registered", "partial", "refused"].includes(data.mode) ?
+    {data.mode === "desktop" || data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? (data.expanded ? <CodeSearch key={data.id} data={data} /> : <CodePanel data={data} />) : ["register", "registered", "partial", "refused"].includes(data.mode) ?
       <RegistrationSuggestion key={data.id} {...data} site={data.destination || data.site} /> :
+      data.mode === "login-entry" || (!data.expanded && data.login_account && !data.rows.length) ? <LoginEntry key={data.id} data={data} /> :
       data.expanded ? <SearchPanel key={data.id} data={data} /> : <Compact data={data} />}
   </main>;
 }

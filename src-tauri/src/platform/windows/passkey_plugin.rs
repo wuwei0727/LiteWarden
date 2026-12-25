@@ -1,3 +1,5 @@
+pub(crate) mod candidates;
+
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr;
@@ -38,6 +40,8 @@ pub const IID_IPLUGIN_AUTHENTICATOR: GUID =
 
 pub const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
 
+const HRESULT_TIMEOUT: HRESULT = HRESULT(0x800705B4u32 as i32);
+const HRESULT_COMMUNICATION: HRESULT = HRESULT(0x800706BEu32 as i32);
 const HRESULT_CANCELLED: HRESULT = HRESULT(0x800704C7u32 as i32);
 const HRESULT_NOT_FOUND: HRESULT = HRESULT(0x80070490u32 as i32);
 const HRESULT_NOT_READY: HRESULT = HRESULT(0x80070015u32 as i32);
@@ -186,15 +190,6 @@ struct WEBAUTHN_CREDENTIAL_EX {
 
 #[repr(C)]
 #[allow(non_snake_case)]
-struct WEBAUTHN_CREDENTIAL {
-    dwVersion: u32,
-    cbId: u32,
-    pbId: *mut u8,
-    pwszCredentialType: PCWSTR,
-}
-
-#[repr(C)]
-#[allow(non_snake_case)]
 struct WEBAUTHN_CREDENTIAL_LIST {
     cCredentials: u32,
     ppCredentials: *mut *mut WEBAUTHN_CREDENTIAL_EX,
@@ -304,44 +299,6 @@ struct WEBAUTHN_CREDENTIAL_ATTESTATION {
     pbRegistrationResponseJSON: *mut u8,
 }
 
-#[repr(C)]
-#[allow(non_snake_case)]
-struct WEBAUTHN_ASSERTION {
-    dwVersion: u32,
-    cbAuthenticatorData: u32,
-    pbAuthenticatorData: *mut u8,
-    cbSignature: u32,
-    pbSignature: *mut u8,
-    Credential: WEBAUTHN_CREDENTIAL,
-    cbUserId: u32,
-    pbUserId: *mut u8,
-    Extensions: WEBAUTHN_EXTENSIONS,
-    cbCredLargeBlob: u32,
-    pbCredLargeBlob: *mut u8,
-    dwCredLargeBlobStatus: u32,
-    pHmacSecret: *mut c_void,
-    dwUsedTransport: u32,
-    cbUnsignedExtensionOutputs: u32,
-    pbUnsignedExtensionOutputs: *mut u8,
-    cbClientDataJSON: u32,
-    pbClientDataJSON: *mut u8,
-    cbAuthenticationResponseJSON: u32,
-    pbAuthenticationResponseJSON: *mut u8,
-}
-
-#[repr(C)]
-#[allow(non_snake_case)]
-struct WEBAUTHN_CTAPCBOR_GET_ASSERTION_RESPONSE {
-    WebAuthNAssertion: WEBAUTHN_ASSERTION,
-    pUserInformation: *const WEBAUTHN_USER_ENTITY_INFORMATION,
-    dwNumberOfCredentials: u32,
-    lUserSelected: i32,
-    cbLargeBlobKey: u32,
-    pbLargeBlobKey: *mut u8,
-    cbUnsignedExtensionOutputs: u32,
-    pbUnsignedExtensionOutputs: *mut u8,
-}
-
 pub fn passkey_log_paths() -> (std::path::PathBuf, std::path::PathBuf) {
     let dir = std::env::temp_dir();
     (
@@ -350,7 +307,7 @@ pub fn passkey_log_paths() -> (std::path::PathBuf, std::path::PathBuf) {
     )
 }
 
-fn log_plugin_event(msg: &str) {
+pub(super) fn log_plugin_event(msg: &str) {
     use std::io::Write;
     const MAX_LOG_BYTES: u64 = 512 * 1024;
     let (path, backup) = passkey_log_paths();
@@ -403,7 +360,7 @@ fn ensure_vault_unlocked_for_plugin(
     }
 
     log_plugin_event("Timed out waiting for user to unlock LiteWarden");
-    Err(HRESULT_CANCELLED)
+    Err(HRESULT_TIMEOUT)
 }
 
 fn cbor_write_head(out: &mut Vec<u8>, major: u8, val: u64) {
@@ -435,7 +392,7 @@ fn cbor_write_text(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-/// 按 CTAP2 §6.2 规范编码 authenticatorGetAssertion 响应 CBOR Map（作为 WebAuthNEncodeGetAssertionResponse 的兼容兜底）
+/// 按 CTAP2 §6.2 编码 authenticatorGetAssertion 响应。
 fn encode_ctap2_get_assertion_response_cbor(
     cred_id: &[u8],
     auth_data: &[u8],
@@ -1120,25 +1077,24 @@ pub fn unregister_win11_passkey_plugin() -> Result<(), String> {
 
 /// 将当前密码库中的通行密钥元数据同步到 Windows 11 系统自动填充缓存
 pub fn sync_win11_passkey_credentials(creds: &[PluginCredentialMeta]) -> Result<usize, String> {
+    static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SYNC.lock().map_err(|_| "通行密钥同步不可用")?;
+    // Windows 也需要按网站指定的凭据 ID 路由请求。仅在无允许列表的签名请求中限制可发现性。
+    let result = sync_cache(creds);
+    match &result {
+        Ok(n) => log_plugin_event(&format!("缓存同步完成 数量={n}")),
+        Err(e) => log_plugin_event(&format!("缓存同步失败 {e}")),
+    }
+    result
+}
+
+fn sync_cache(creds: &[PluginCredentialMeta]) -> Result<usize, String> {
     let lib = load_webauthn()?;
     unsafe {
         let (registered, _) = query_plugin_state_internal(lib.0);
         if !registered {
             return Ok(0);
         }
-
-        if let Some(proc_rm_all) =
-            GetProcAddress(lib.0, s!("WebAuthNPluginAuthenticatorRemoveAllCredentials"))
-        {
-            let rm_all_fn: unsafe extern "system" fn(*const GUID) -> HRESULT =
-                std::mem::transmute(proc_rm_all);
-            let _ = rm_all_fn(&CLSID_LITEWARDEN_PASSKEY_PLUGIN);
-        }
-
-        if creds.is_empty() {
-            return Ok(0);
-        }
-
         let proc_add = GetProcAddress(lib.0, s!("WebAuthNPluginAuthenticatorAddCredentials"))
             .ok_or_else(|| "当前系统不支持 WebAuthNPluginAuthenticatorAddCredentials".to_string())?;
         let add_creds_fn: unsafe extern "system" fn(
@@ -1147,49 +1103,48 @@ pub fn sync_win11_passkey_credentials(creds: &[PluginCredentialMeta]) -> Result<
             *const WEBAUTHN_PLUGIN_CREDENTIAL_DETAILS,
         ) -> HRESULT = std::mem::transmute(proc_add);
 
-        struct WideKeep {
-            rp_id: Vec<u16>,
-            rp_name: Vec<u16>,
-            user_name: Vec<u16>,
-            user_display: Vec<u16>,
-        }
-        let mut keepers = Vec::with_capacity(creds.len());
-        let mut details = Vec::with_capacity(creds.len());
-        for c in creds {
-            keepers.push(WideKeep {
-                rp_id: to_wide_null(&c.rp_id),
-                rp_name: to_wide_null(&c.rp_name),
-                user_name: to_wide_null(&c.user_name),
-                user_display: to_wide_null(&c.user_display_name),
-            });
-        }
-        for (c, k) in creds.iter().zip(keepers.iter()) {
-            details.push(WEBAUTHN_PLUGIN_CREDENTIAL_DETAILS {
-                cbCredentialId: c.credential_id_bytes.len() as u32,
-                pbCredentialId: c.credential_id_bytes.as_ptr(),
-                pwszRpId: PCWSTR(k.rp_id.as_ptr()),
-                pwszRpName: PCWSTR(k.rp_name.as_ptr()),
-                cbUserId: c.user_id_bytes.len() as u32,
-                pbUserId: c.user_id_bytes.as_ptr(),
-                pwszUserName: PCWSTR(k.user_name.as_ptr()),
-                pwszUserDisplayName: PCWSTR(k.user_display.as_ptr()),
-            });
-        }
-
-        let hr = add_creds_fn(
-            &CLSID_LITEWARDEN_PASSKEY_PLUGIN,
-            details.len() as u32,
-            details.as_ptr(),
-        );
-        if hr.is_err() {
-            return Err(format!(
-                "同步通行密钥元数据失败 (HRESULT: 0x{:08X})",
-                hr.0 as u32
-            ));
-        }
+        with_cache_details(creds, |details| cache::update(lib.0, details, add_creds_fn))
     }
+}
+
+// 同步调用期间保持宽字符串和凭据字节的所有者存活。
+fn with_cache_details(
+    creds: &[PluginCredentialMeta],
+    write: impl FnOnce(&[WEBAUTHN_PLUGIN_CREDENTIAL_DETAILS]) -> Result<(), String>,
+) -> Result<usize, String> {
+    struct WideKeep {
+        rp_id: Vec<u16>,
+        rp_name: Vec<u16>,
+        user_name: Vec<u16>,
+        user_display: Vec<u16>,
+    }
+    let mut keepers = Vec::with_capacity(creds.len());
+    let mut details = Vec::with_capacity(creds.len());
+    for c in creds {
+        keepers.push(WideKeep {
+            rp_id: to_wide_null(&c.rp_id),
+            rp_name: to_wide_null(&c.rp_name),
+            user_name: to_wide_null(&c.user_name),
+            user_display: to_wide_null(&c.user_display_name),
+        });
+    }
+    for (c, k) in creds.iter().zip(keepers.iter()) {
+        details.push(WEBAUTHN_PLUGIN_CREDENTIAL_DETAILS {
+            cbCredentialId: c.credential_id_bytes.len() as u32,
+            pbCredentialId: c.credential_id_bytes.as_ptr(),
+            pwszRpId: PCWSTR(k.rp_id.as_ptr()),
+            pwszRpName: PCWSTR(k.rp_name.as_ptr()),
+            cbUserId: c.user_id_bytes.len() as u32,
+            pbUserId: c.user_id_bytes.as_ptr(),
+            pwszUserName: PCWSTR(k.user_name.as_ptr()),
+            pwszUserDisplayName: PCWSTR(k.user_display.as_ptr()),
+        });
+    }
+    write(&details)?;
     Ok(creds.len())
 }
+
+mod cache;
 
 fn perform_windows_hello_uv(
     hwnd: HWND,
@@ -1337,10 +1292,14 @@ unsafe extern "system" fn com_get_lock_status(
         return E_POINTER;
     }
     let unlocked = if PROXY_MODE.load(Ordering::SeqCst) {
-        matches!(
-            call_bridge(&BridgeRequest::GetStatus),
-            Ok(BridgeResponse::Status { unlocked: true, .. })
-        )
+        match call_bridge(&BridgeRequest::GetStatus) {
+            Ok(BridgeResponse::Status { unlocked, .. }) => unlocked,
+            Err(reason) => {
+                log_plugin_event(&format!("锁定状态查询通信失败 {reason}"));
+                return HRESULT_COMMUNICATION;
+            }
+            _ => return E_FAIL,
+        }
     } else {
         APP_HANDLE
             .get()
@@ -1354,11 +1313,17 @@ unsafe extern "system" fn com_get_lock_status(
     S_OK
 }
 
+fn cancelled(tx: GUID) -> bool {
+    ACTIVE_CANCEL_TX.get_or_init(|| Mutex::new(None)).lock()
+        .is_ok_and(|last| *last == Some(tx))
+}
+
 unsafe extern "system" fn com_cancel_operation(
     _this: *mut PluginAuthenticatorCom,
     request: *const WEBAUTHN_PLUGIN_CANCEL_OPERATION_REQUEST,
 ) -> HRESULT {
     if !request.is_null() {
+        log_plugin_event("Windows 已请求取消通行密钥操作");
         let tx = unsafe { (*request).transactionId };
         if let Ok(mut guard) = ACTIVE_CANCEL_TX.get_or_init(|| Mutex::new(None)).lock() {
             *guard = Some(tx);
@@ -1401,10 +1366,6 @@ unsafe extern "system" fn com_get_assertion(
         else {
             return E_FAIL;
         };
-        let Some(proc_enc) = GetProcAddress(lib.0, s!("WebAuthNEncodeGetAssertionResponse")) else {
-            return E_FAIL;
-        };
-
         let dec_fn: unsafe extern "system" fn(
             u32,
             *const u8,
@@ -1412,16 +1373,11 @@ unsafe extern "system" fn com_get_assertion(
         ) -> HRESULT = std::mem::transmute(proc_dec);
         let free_dec_fn: unsafe extern "system" fn(*mut WEBAUTHN_CTAPCBOR_GET_ASSERTION_REQUEST) =
             std::mem::transmute(proc_free_dec);
-        let enc_fn: unsafe extern "system" fn(
-            *const WEBAUTHN_CTAPCBOR_GET_ASSERTION_RESPONSE,
-            *mut u32,
-            *mut *mut u8,
-        ) -> HRESULT = std::mem::transmute(proc_enc);
-
         let mut decoded: *mut WEBAUTHN_CTAPCBOR_GET_ASSERTION_REQUEST = ptr::null_mut();
         let hr = dec_fn(req.cbEncodedRequest, req.pbEncodedRequest, &mut decoded);
         if hr.is_err() || decoded.is_null() {
-            return hr;
+            log_plugin_event(&format!("GetAssertion 请求解码失败 hr=0x{:08X}", hr.0 as u32));
+            return if hr.is_err() { hr } else { E_FAIL };
         }
 
         let d = &*decoded;
@@ -1442,6 +1398,7 @@ unsafe extern "system" fn com_get_assertion(
         };
 
         let mut allowed_ids = Vec::new();
+        let requested_count = d.CredentialList.cCredentials as usize;
         if d.CredentialList.cCredentials > 0 && !d.CredentialList.ppCredentials.is_null() {
             let ptrs = std::slice::from_raw_parts(
                 d.CredentialList.ppCredentials,
@@ -1458,23 +1415,34 @@ unsafe extern "system" fn com_get_assertion(
         }
         free_dec_fn(decoded);
 
+        if rp_id.is_empty() || allowed_ids.len() != requested_count {
+            log_plugin_event("GetAssertion 请求缺少站点或凭据列表不完整");
+            return E_INVALIDARG;
+        }
+        log_plugin_event(&format!("GetAssertion 请求 rp={rp_id} 允许列表={requested_count}"));
+        if cancelled(req.transactionId) { return HRESULT_CANCELLED; }
+
         // 若密码库未解锁，先自动拉起主窗口等待用户解锁，再继续签名
         let (just_unlocked, skip_uv) = match resolve_unlock_and_skip_uv(std::time::Duration::from_secs(90)) {
             Ok(v) => v,
-            Err(unlock_hr) => return unlock_hr,
+            Err(unlock_hr) => {
+                log_plugin_event(&format!("GetAssertion 解锁失败 hr=0x{:08X}", unlock_hr.0 as u32));
+                return unlock_hr;
+            }
         };
 
-        // 先尝试从内存库签名（检验解锁状态与匹配凭据）
+        if cancelled(req.transactionId) { return HRESULT_CANCELLED; }
         let assertion = match resolve_sign_passkey(&rp_id, &client_data_hash, &allowed_ids) {
             Ok(a) => a,
             Err(hr) => return hr,
         };
 
+        if cancelled(req.transactionId) { return HRESULT_CANCELLED; }
         // 若用户刚刚通过主窗口输入密码/PIN 完成解锁，或开启了「已解锁跳过二次确认」，则不再重复弹出 Windows Hello PIN
         if !just_unlocked && !skip_uv {
             let hint = format!("使用 LiteWarden 通行密钥登录 {rp_id}");
             if let Err(uv_hr) =
-                perform_windows_hello_uv(req.hWnd, &req.transactionId, &assertion.user_name, &hint)
+                perform_windows_hello_uv(req.hWnd, &req.transactionId, &assertion.hello_label, &hint)
             {
                 log_plugin_event(&format!(
                     "GetAssertion Windows Hello UV failed rp={rp_id}: hr=0x{:08X}",
@@ -1484,88 +1452,21 @@ unsafe extern "system" fn com_get_assertion(
             }
         }
 
-        // 构造标准 WEBAUTHN_CTAPCBOR_GET_ASSERTION_RESPONSE 并尝试交由 webauthn.dll 编码；
-        // 若系统 API 返回错误（如 0x8007000D），则回退到规范 CTAP2 CBOR 编码
-        let mut auth_data = assertion.authenticator_data;
-        let mut sig = assertion.signature_der;
-        let mut cred_id = assertion.credential_id_bytes;
-        let mut user_handle = assertion.user_handle_bytes;
-        let cred_type_w = to_wide_null("public-key");
-        let user_name_w = to_wide_null(&assertion.user_name);
-        let user_disp_w = to_wide_null(&assertion.user_display_name);
-
-        let user_info = WEBAUTHN_USER_ENTITY_INFORMATION {
-            dwVersion: 1,
-            cbId: user_handle.len() as u32,
-            pbId: if user_handle.is_empty() {
-                ptr::null_mut()
-            } else {
-                user_handle.as_mut_ptr()
-            },
-            pwszName: PCWSTR(user_name_w.as_ptr()),
-            pwszIcon: PCWSTR::null(),
-            pwszDisplayName: PCWSTR(user_disp_w.as_ptr()),
-        };
-
-        let mut assertion_struct: WEBAUTHN_ASSERTION = std::mem::zeroed();
-        assertion_struct.dwVersion = 1;
-        assertion_struct.cbAuthenticatorData = auth_data.len() as u32;
-        assertion_struct.pbAuthenticatorData = auth_data.as_mut_ptr();
-        assertion_struct.cbSignature = sig.len() as u32;
-        assertion_struct.pbSignature = sig.as_mut_ptr();
-        assertion_struct.Credential = WEBAUTHN_CREDENTIAL {
-            dwVersion: 1,
-            cbId: cred_id.len() as u32,
-            pbId: cred_id.as_mut_ptr(),
-            pwszCredentialType: PCWSTR(cred_type_w.as_ptr()),
-        };
-        assertion_struct.cbUserId = user_handle.len() as u32;
-        assertion_struct.pbUserId = if user_handle.is_empty() {
-            ptr::null_mut()
-        } else {
-            user_handle.as_mut_ptr()
-        };
-
-        let resp_struct = WEBAUTHN_CTAPCBOR_GET_ASSERTION_RESPONSE {
-            WebAuthNAssertion: assertion_struct,
-            pUserInformation: &user_info,
-            dwNumberOfCredentials: 1,
-            lUserSelected: 1,
-            cbLargeBlobKey: 0,
-            pbLargeBlobKey: ptr::null_mut(),
-            cbUnsignedExtensionOutputs: 0,
-            pbUnsignedExtensionOutputs: ptr::null_mut(),
-        };
-
-        let mut cb_out: u32 = 0;
-        let mut pb_out: *mut u8 = ptr::null_mut();
-        let enc_hr = enc_fn(&resp_struct, &mut cb_out, &mut pb_out);
-        let fallback_cbor;
-        let encoded_slice = if enc_hr.is_ok() && !pb_out.is_null() && cb_out > 0 {
-            log_plugin_event(&format!(
-                "GetAssertion encoded via webauthn.dll rp={rp_id} bytes={cb_out}"
-            ));
-            std::slice::from_raw_parts(pb_out, cb_out as usize)
-        } else {
-            log_plugin_event(&format!(
-                "GetAssertion WebAuthNEncodeGetAssertionResponse hr=0x{:08X}, using CTAP2 CBOR fallback rp={rp_id}",
-                enc_hr.0 as u32
-            ));
-            fallback_cbor = encode_ctap2_get_assertion_response_cbor(
-                &cred_id,
-                &auth_data,
-                &sig,
-                &user_handle,
-                &assertion.user_name,
-                &assertion.user_display_name,
-            );
-            &fallback_cbor
-        };
-        let copied = alloc_co_task_bytes(encoded_slice);
+        if cancelled(req.transactionId) {
+            return HRESULT_CANCELLED;
+        }
+        // 系统编码器在部分系统返回 ERROR_INVALID_DATA。直接使用已兼容的 CTAP2 确定性编码。
+        let encoded = encode_ctap2_get_assertion_response_cbor(
+            &assertion.credential_id_bytes, &assertion.authenticator_data,
+            &assertion.signature_der, &assertion.user_handle_bytes,
+            &assertion.user_name, &assertion.user_display_name,
+        );
+        let copied = alloc_co_task_bytes(&encoded);
         match copied {
             Ok((co_ptr, co_len)) => {
                 (*response).cbEncodedResponse = co_len;
                 (*response).pbEncodedResponse = co_ptr;
+                log_plugin_event("GetAssertion 已返回 CTAP2 响应，等待网站验证");
                 S_OK
             }
             Err(e) => {
@@ -1897,6 +1798,7 @@ pub fn start_passkey_com_server(app: tauri::AppHandle) {
 }
 
 struct ResolvedAssertionData {
+    hello_label: String,
     authenticator_data: Vec<u8>,
     signature_der: Vec<u8>,
     credential_id_bytes: Vec<u8>,
@@ -1905,20 +1807,29 @@ struct ResolvedAssertionData {
     user_display_name: String,
 }
 
+fn unlock_result(reply: Result<BridgeResponse, String>) -> Result<(bool, bool), HRESULT> {
+    match reply {
+        Ok(BridgeResponse::Unlocked { ok: true, just_unlocked, skip_uv, .. }) => {
+            log_plugin_event(if just_unlocked { "桥接解锁完成" } else { "桥接复用已解锁会话" });
+            Ok((just_unlocked, skip_uv))
+        }
+        Ok(BridgeResponse::Unlocked { hr, .. }) if HRESULT(hr).is_err() => Err(HRESULT(hr)),
+        Ok(_) => {
+            log_plugin_event("解锁桥接响应类型或状态异常");
+            Err(E_FAIL)
+        }
+        Err(reason) => {
+            log_plugin_event(&format!("解锁桥接通信失败 {reason}"));
+            Err(HRESULT_COMMUNICATION)
+        }
+    }
+}
+
 fn resolve_unlock_and_skip_uv(timeout: std::time::Duration) -> Result<(bool, bool), HRESULT> {
     if PROXY_MODE.load(Ordering::SeqCst) {
-        return match call_bridge(&BridgeRequest::EnsureUnlocked {
+        return unlock_result(call_bridge(&BridgeRequest::EnsureUnlocked {
             timeout_secs: timeout.as_secs(),
-        }) {
-            Ok(BridgeResponse::Unlocked {
-                ok: true,
-                just_unlocked,
-                skip_uv,
-                ..
-            }) => Ok((just_unlocked, skip_uv)),
-            Ok(BridgeResponse::Unlocked { hr, .. }) => Err(HRESULT(hr)),
-            Ok(_) | Err(_) => Err(HRESULT_CANCELLED),
-        };
+        }));
     }
 
     let Some(app) = APP_HANDLE.get() else {
@@ -1945,6 +1856,7 @@ fn resolve_sign_passkey(
                 authenticator_data,
                 signature_der,
                 user_handle,
+                hello_label,
                 user_name,
                 user_display_name,
                 ..
@@ -1953,6 +1865,7 @@ fn resolve_sign_passkey(
                 signature_der,
                 credential_id_bytes: credential_id,
                 user_handle_bytes: user_handle,
+                hello_label,
                 user_name,
                 user_display_name,
             }),
@@ -1964,11 +1877,11 @@ fn resolve_sign_passkey(
             }
             Ok(_) => {
                 log_plugin_event(&format!("Proxy GetAssertion unexpected response rp={rp_id}"));
-                Err(HRESULT_NOT_FOUND)
+                Err(E_FAIL)
             }
             Err(e) => {
                 log_plugin_event(&format!("Proxy GetAssertion bridge error rp={rp_id}: {e:?}"));
-                Err(HRESULT_NOT_FOUND)
+                Err(HRESULT_COMMUNICATION)
             }
         };
     }
@@ -1977,26 +1890,9 @@ fn resolve_sign_passkey(
         return Err(HRESULT_NOT_READY);
     };
     let state = app.state::<AppState>();
-    let assertion = match tauri::async_runtime::block_on(sign_passkey_for_plugin(
-        state.inner(),
-        rp_id,
-        client_data_hash,
-        allowed_ids,
-    )) {
-        Ok(a) => a,
-        Err(err) => {
-            log_plugin_event(&format!("GetAssertion sign_passkey_for_plugin failed rp={rp_id}: {err}"));
-            return Err(HRESULT_NOT_FOUND);
-        }
-    };
-    Ok(ResolvedAssertionData {
-        authenticator_data: assertion.authenticator_data,
-        signature_der: assertion.signature_der,
-        credential_id_bytes: assertion.credential_id_bytes,
-        user_handle_bytes: assertion.user_handle_bytes,
-        user_name: assertion.user_name,
-        user_display_name: assertion.user_display_name,
-    })
+    tauri::async_runtime::block_on(candidates::sign_selected(
+        state.inner(), rp_id, client_data_hash, allowed_ids,
+    ))
 }
 
 fn resolve_create_passkey(
@@ -2031,11 +1927,11 @@ fn resolve_create_passkey(
             }
             Ok(_) => {
                 log_plugin_event(&format!("Proxy MakeCredential unexpected response rp={rp_id}"));
-                Err(HRESULT_CANCELLED)
+                Err(E_FAIL)
             }
             Err(e) => {
                 log_plugin_event(&format!("Proxy MakeCredential bridge error rp={rp_id}: {e:?}"));
-                Err(HRESULT_CANCELLED)
+                Err(HRESULT_COMMUNICATION)
             }
         };
     }
@@ -2162,7 +2058,7 @@ pub fn start_passkey_bridge_server(app: tauri::AppHandle) {
             allowed_ids,
         } => {
             let state = app.state::<AppState>();
-            match tauri::async_runtime::block_on(sign_passkey_for_plugin(
+            match tauri::async_runtime::block_on(candidates::sign_selected(
                 state.inner(),
                 &rp_id,
                 &client_data_hash,
@@ -2175,20 +2071,22 @@ pub fn start_passkey_bridge_server(app: tauri::AppHandle) {
                     authenticator_data: a.authenticator_data,
                     signature_der: a.signature_der,
                     user_handle: a.user_handle_bytes,
+                    hello_label: a.hello_label,
                     user_name: a.user_name,
                     user_display_name: a.user_display_name,
                     error: None,
                 },
-                Err(err) => BridgeResponse::GetAssertionResult {
+                Err(hr) => BridgeResponse::GetAssertionResult {
                     ok: false,
-                    hr: HRESULT_NOT_FOUND.0,
+                    hr: hr.0,
                     credential_id: Vec::new(),
                     authenticator_data: Vec::new(),
                     signature_der: Vec::new(),
                     user_handle: Vec::new(),
+                    hello_label: String::new(),
                     user_name: String::new(),
                     user_display_name: String::new(),
-                    error: Some(err),
+                    error: Some(format!("选择或签名失败 hr=0x{:08X}", hr.0 as u32)),
                 },
             }
         }

@@ -18,15 +18,19 @@ impl Watch {
             changed: false,
         }
     }
-    pub fn poll(&mut self, target: &Target) -> bool {
+    fn due(&mut self) -> bool {
         if Instant::now() < self.next {
             return false;
         }
         self.next = Instant::now() + Duration::from_millis(450);
-        self.observe(target.registration_left())
+        true
     }
 
-    fn observe(&mut self, left: bool) -> bool {
+    pub fn poll(&mut self, left: impl FnOnce() -> bool) -> bool {
+        self.due() && self.observe(left())
+    }
+
+    pub(super) fn observe(&mut self, left: bool) -> bool {
         let stable = left && self.changed;
         self.changed = left;
         stable
@@ -34,7 +38,8 @@ impl Watch {
 }
 
 // 只保留表单引用和已有账号提示，不读取网页密码。表单消失也可能是用户取消。
-pub(super) struct ManualChange {
+pub(super) struct ManualReminder {
+    pub login: Option<login::Login>,
     pub target: Target,
     pub session: uuid::Uuid,
     pub username: String,
@@ -42,30 +47,230 @@ pub(super) struct ManualChange {
     pub watch: Watch,
 }
 
-impl ManualChange {
+fn compatible_account(previous: &str, current: &str) -> bool {
+    previous.is_empty() || current.is_empty() || previous == current
+}
+
+// 只轮询前台窗口，后台保留各自的登录进度。
+pub(super) fn select_window(
+    slot: &mut Option<ManualReminder>, parked: &mut Vec<ManualReminder>, state: &AppState,
+) {
+    if active() { return; }
+    let front = unsafe { GetForegroundWindow() };
+    if slot.as_ref().is_some_and(|m| m.login.is_some() && m.target.hwnd != front)
+        && let Some(mut m) = slot.take()
+    {
+        if let Some(l) = m.login.as_mut() { l.switch_window(true); }
+        parked.retain(|other| other.target.hwnd != m.target.hwnd);
+        parked.push(m);
+    }
+    if parked.is_empty() { return; }
+    let Ok(guard) = state.session.try_lock() else { return };
+    parked.retain(|m| {
+        let keep = Instant::now() < m.expires && guard.as_ref().is_some_and(|s| s.session_id == m.session);
+        if !keep && let Some(l) = &m.login { l.stop("后台跟踪过期或会话已结束"); }
+        keep
+    });
+    if slot.is_none() && let Some(i) = parked.iter().position(|m| m.target.hwnd == front) {
+        let m = parked.remove(i);
+        if let Some(l) = &m.login { l.reactivate(&m.target); }
+        *slot = Some(m);
+    }
+    if parked.len() > 6 { parked.remove(0); }
+}
+
+pub(super) fn track_login(
+    slot: &mut Option<ManualReminder>, parked: &mut Vec<ManualReminder>,
+    id: u32, input: &Target, uia: &IUIAutomation, state: &AppState,
+) {
+    let Some(target) = input.login_pair() else {
+        login::log(id, "未启动：账号未配对、非同源或非普通登录");
+        return;
+    };
+    let Some(session) = state.session.try_lock().ok()
+        .and_then(|guard| guard.as_ref().map(|s| s.session_id)) else {
+        login::log(id, "未启动：密码库忙或已锁定");
+        return;
+    };
+    // 等待焦点事件时前台可能已变。绑定前先取回该窗口的进度，避免重复挂起。
+    if unsafe { GetForegroundWindow() } != target.hwnd { return; }
+    select_window(slot, parked, state);
+    parked.retain(|other| other.target.hwnd != target.hwnd);
+    let mut username = target.login_account().unwrap_or_default();
+    let mut carry = false;
+    let mut same_account = false;
+    let mut expires = Instant::now() + Duration::from_secs(180);
+    if let Some(old) = slot && let Some(login) = &old.login && login.offered {
+        login.stop("重新进入登录表单，独立跟踪本次登录");
+        // 已经编辑的草稿保留到用户处理或锁库，不能被下一次登录覆盖。
+        if let Ok(mut guard) = state.session.try_lock()
+            && let Some(s) = guard.as_mut().filter(|s| s.session_id == old.session)
+        {
+            s.registrations.retain(|d| d.id != old.watch.id || !d.login_reminder || d.edit.is_some());
+        }
+        *slot = None;
+    }
+    if let Some(old) = slot && let Some(login) = &old.login
+        && old.session == session && Instant::now() < old.expires
+        && old.target.hwnd == target.hwnd
+        && old.target.input_page.origin() == target.input_page.origin()
+    {
+        same_account = !username.is_empty() && old.username == username;
+        let compatible = compatible_account(&old.username, &username);
+        if compatible && username.is_empty() {
+            username.clone_from(&old.username);
+        }
+        if compatible && old.target.same_login(uia, &target) {
+            old.expires = expires.max(old.expires);
+            old.username = username;
+            old.watch.observe(false);
+            login::log(id, "继续跟踪同一登录表单");
+            return;
+        }
+        carry = compatible && login.has_edit();
+        if carry { expires = old.expires; }
+        login.stop(if compatible { "同源登录控件已替换，重新绑定" } else { "账号已更换，不沿用此前的编辑状态" });
+    }
+    let mut listener = login::Login::start(uia, id, &target);
+    if carry {
+        listener.resume_edit();
+        if same_account && let Some(old) = slot.as_mut().and_then(|m| m.login.as_mut()) {
+            listener.inherit_draft(old, &target);
+        }
+    }
+    *slot = Some(ManualReminder {
+        login: Some(listener), target, session, username,
+        expires,
+        watch: Watch::new(uuid::Uuid::new_v4().to_string()),
+    });
+}
+
+impl ManualReminder {
+    pub(super) fn matches_entry(&self, popup: &Popup, uia: &IUIAutomation) -> bool {
+        self.login.as_ref().is_some_and(|login| !login.offered)
+            && self.target.same_login(uia, &popup.target)
+            && popup.data.login_account.as_deref().is_some_and(|a| !a.trim().is_empty() && a == self.username)
+    }
+
+    pub(super) fn fill_entry(
+        &mut self, popup: &Popup, uia: &IUIAutomation, state: &AppState,
+        secret: zeroize::Zeroizing<String>,
+    ) -> Result<(), &'static str> {
+        popup.check_session(state)?;
+        if !self.matches_entry(popup, uia) || popup.target.login_pair().is_none() {
+            return Err("原登录表单已变化");
+        }
+        popup.target.verify_account(uia, &self.username)?;
+        let input = popup.target.checked_login_input(uia, Field::Password, None)?;
+        let guard = state.session.try_lock().map_err(|_| "密码库忙")?;
+        if !guard.as_ref().is_some_and(|s| s.session_id == self.session) {
+            return Err("登录会话已变化");
+        }
+        drop(guard);
+        input.write(&secret).ok_or("浏览器拒绝写入密码")?;
+        // 新订阅只关心填入之后的修改，避免旧订阅的异步写入通知清掉本次密码。
+        let mut login = login::Login::start(uia, popup.data.id, &self.target);
+        login.filled(secret, &self.username);
+        self.login = Some(login);
+        // 旧监听可能与浮窗共用序号，其 Drop 会撤掉后备信号，替换后再启用。
+        if let Some(login) = &self.login { login.reactivate(&self.target); }
+        self.expires = Instant::now() + Duration::from_secs(300);
+        self.watch.next = Instant::now();
+        Ok(())
+    }
+
+    pub(super) fn wake_login(&mut self) {
+        if self.login.is_some() { self.watch.next = Instant::now(); }
+    }
+
     pub fn poll(&mut self, app: &AppHandle, state: &AppState) -> bool {
         let owner = self.target.hwnd.0 as isize;
-        if Instant::now() >= self.expires || active() || unsafe { GetForegroundWindow() }.0 as isize != owner {
+        let away = unsafe { GetForegroundWindow() }.0 as isize != owner;
+        if let Some(login) = &mut self.login {
+            if login.offered {
+                if active() {
+                    // 核对窗本身获得焦点时保持编辑。切窗由 check_foreground 暂存。
+                    if !away && !CLOSING.load(Ordering::Acquire)
+                        && self.watch.poll(|| login.pause_panel(&self.target))
+                    {
+                        close_panel(app, false, true);
+                    }
+                    return false;
+                }
+                let Ok(guard) = state.session.try_lock() else { return false };
+                if !guard.as_ref().is_some_and(|s| s.session_id == self.session &&
+                    s.registrations.iter().any(|d| d.id == self.watch.id && d.login_reminder)) {
+                    login.stop("核对已结束，不再提示");
+                    return true;
+                }
+            }
+            if login.switch_window(away) { self.watch.next = Instant::now(); }
+            if active() || Instant::now() >= self.expires {
+                login.stop(if active() {
+                    "已有核对窗口"
+                } else { "跟踪超时" });
+                return true;
+            }
+            // 右键菜单、输入法等临时窗口不应中断跟踪，也不能在其他窗口上提示。
+            if away {
+                self.watch.observe(false);
+                if let Ok(guard) = state.session.try_lock()
+                    && guard.as_ref().is_none_or(|s| s.session_id != self.session)
+                {
+                    login.stop("暂停期间已锁库或切换会话");
+                    return true;
+                }
+                return false;
+            }
+        } else if Instant::now() >= self.expires || active() || away {
             return true;
         }
-        let left = self.watch.poll(&self.target);
+        let left = match &mut self.login {
+            Some(login) => self.watch.due() && login.left(&self.target, &mut self.username, &mut self.expires),
+            None => self.watch.poll(|| self.target.registration_left()),
+        };
+        if self.login.as_ref().is_some_and(login::Login::ended) { return true; }
         let Ok(mut guard) = state.session.try_lock() else { return false };
         let Some(session) = guard.as_mut().filter(|s| s.session_id == self.session) else {
+            if let Some(login) = &self.login { login.stop("已锁库或切换会话"); }
             return true;
         };
         if !left { return false; }
+        if unsafe { GetForegroundWindow() }.0 as isize != owner {
+            self.watch.observe(false);
+            return false;
+        }
+        if let Some(login) = &mut self.login && login.offered {
+            drop(guard);
+            login.stop("同源页面复核通过，恢复待核对窗口");
+            offer(app, &self.watch.id, owner);
+            return false;
+        }
+        let (password, partial) = self.login.as_mut().map(login::Login::take_password).unwrap_or_default();
+        if let Some(login) = &self.login {
+            let site = self.target.input_page.origin().ascii_serialization();
+            if let Some(reason) = skip_login_reminder(&session.snapshot.ciphers, &site, &self.username, &password) {
+                login.stop(reason);
+                return true;
+            }
+        }
         session.registrations.push(RegistrationDraft {
             id: self.watch.id.clone(),
             site: site_label(&self.target.input_page),
             username: std::mem::take(&mut self.username),
-            password: Default::default(),
-            partial: false,
-            manual_change: true,
+            password,
+            partial,
+            manual_change: self.login.is_none(),
+            login_reminder: self.login.is_some(),
             edit: None,
         });
         drop(guard);
+        if let Some(login) = &mut self.login {
+            login.offered = true;
+            login.stop("当前页复核通过，发起核对");
+        }
         offer(app, &self.watch.id, owner);
-        true
+        self.login.is_none()
     }
 }
 
@@ -118,6 +323,10 @@ fn belongs(front: isize, owner: isize, panel: isize) -> bool {
 }
 
 pub(super) fn check_foreground(app: &AppHandle, dismiss: bool) {
+    close_panel(app, dismiss, false);
+}
+
+fn close_panel(app: &AppHandle, dismiss: bool, force_pause: bool) {
     let owner = OWNER.load(Ordering::Acquire);
     if owner == 0 || CLOSING.load(Ordering::Acquire) {
         return;
@@ -127,7 +336,7 @@ pub(super) fn check_foreground(app: &AppHandle, dismiss: bool) {
     };
     let Ok(hwnd) = panel.hwnd() else { return };
     let front = unsafe { GetForegroundWindow() };
-    if !dismiss && belongs(front.0 as isize, owner, hwnd.0 as isize) {
+    if !dismiss && !force_pause && belongs(front.0 as isize, owner, hwnd.0 as isize) {
         return;
     }
     if OWNER.load(Ordering::Acquire) != owner {
@@ -135,11 +344,13 @@ pub(super) fn check_foreground(app: &AppHandle, dismiss: bool) {
     }
     CLOSING.store(true, Ordering::Release);
     let _ = hide_native(HWND(hwnd.0));
-    let _ = panel.emit_to(PANEL, "save-dismiss", ());
+    let _ = panel.emit_to(PANEL, if dismiss { "save-dismiss" } else { "save-pause" }, ());
     crate::diag_log::info(
         "browser-popup",
         if dismiss {
             "Esc 收起保存浮窗"
+        } else if force_pause {
+            "页面发生变化，暂停核对"
         } else {
             "离开来源窗口，收起保存浮窗"
         },
@@ -156,7 +367,7 @@ pub(super) fn init(app: &AppHandle) {
             .resizable(false)
             .skip_taskbar(true)
             .always_on_top(true)
-            .inner_size(384., 242.)
+            .inner_size(408., 460.)
             .build()
     else {
         crate::diag_log::warn("browser-popup", "保存浮窗启动失败");
@@ -183,6 +394,7 @@ pub(super) fn offer(app: &AppHandle, id: &str, owner: isize) {
         return;
     }
     if app.emit_to(PANEL, "save-offer", id).is_err() {
+        crate::diag_log::warn("login-save", "核对窗口消息发送失败");
         OWNER.store(0, Ordering::Release);
     }
 }
@@ -203,15 +415,16 @@ fn show(panel: &WebviewWindow, height: i32) -> Result<(), String> {
             .ok_or("无法定位显示器")?;
         let area = monitor.work_area();
         let px = |x: i32| (monitor.scale_factor() * x as f64).round() as i32;
-        let width = px(390).min(area.size.width as i32);
-        let height = px(height.clamp(190, 590)).min(area.size.height as i32);
+        let width = px(408).min(area.size.width as i32);
+        let height = px(height.clamp(190, 680)).min(area.size.height as i32);
         let left = area.position.x;
         let top = area.position.y;
         let x = (rect.right.min(left + area.size.width as i32) - width - px(20)).max(left);
         let y = (rect.top.max(top) + px(82)).min(top + area.size.height as i32 - height);
         let hwnd = HWND(panel.hwnd().map_err(|_| "浮窗已关闭")?.0);
         let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-        let (x, y) = if IsWindowVisible(hwnd).as_bool() {
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let (x, y) = if visible {
             let mut old = RECT::default();
             let _ = GetWindowRect(hwnd, &mut old);
             (
@@ -229,7 +442,11 @@ fn show(panel: &WebviewWindow, height: i32) -> Result<(), String> {
             return Err("已离开来源窗口".into());
         }
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, flags)
-            .map_err(|_| "无法显示保存浮窗".to_owned())
+            .map_err(|_| "无法显示保存浮窗".to_owned())?;
+        if !visible {
+            crate::diag_log::debug("login-save", "核对窗口已显示");
+        }
+        Ok(())
     }
 }
 
@@ -249,6 +466,30 @@ fn matches_login(c: &VaultCipher, site: &str, user: &str) -> bool {
         && c.organization_id.is_none()
         && c.username.as_deref() == Some(user.trim())
         && c.uris.iter().any(|v| origin(v).as_deref() == Some(site))
+}
+
+// 只过滤普通登录的自动提醒。手动保存、注册、改密仍按原流程核对。
+fn skip_login_reminder(
+    ciphers: &[VaultCipher], site: &str, user: &str, password: &str,
+) -> Option<&'static str> {
+    for c in ciphers {
+        if !matches_login(c, site, user) { continue; }
+        let Some(saved) = c.password.as_deref().filter(|v| !v.is_empty()) else { continue };
+        if password.is_empty() {
+            return Some("已有同站账号，未取得可比密码，跳过自动更新提醒");
+        }
+        if saved == password {
+            return Some("同站账号密码未变化，跳过自动更新提醒");
+        }
+    }
+    None
+}
+
+// 来源和账号已由 matches_login 复核。
+fn unchanged_login(current: &VaultCipher, edit: &RegistrationEdit) -> bool {
+    current.password.as_deref() == Some(edit.password.as_str())
+        && current.name == edit.name.trim()
+        && current.folder_id == edit.folder_id
 }
 
 fn details(d: &RegistrationDraft) -> RegistrationEdit {
@@ -273,6 +514,20 @@ pub struct Request {
     update: Option<String>,
     revision: Option<String>,
     separate: Option<bool>,
+}
+
+// 返回是否需要保留内存草稿。临时切窗可恢复，明确关闭后只保留已填写的草稿。
+fn park_draft(draft: &mut RegistrationDraft, edit: Option<RegistrationEdit>, pause: bool) -> bool {
+    if draft.login_reminder && pause {
+        draft.edit = edit;
+        return true;
+    }
+    if (draft.manual_change || draft.login_reminder) && edit.as_ref().is_none_or(|e| e.password.is_empty()) {
+        return false;
+    }
+    draft.login_reminder = false;
+    draft.edit = edit;
+    true
 }
 
 #[tauri::command]
@@ -317,7 +572,9 @@ pub async fn login_save(
     match op.as_str() {
         "show" => {
             drop(guard);
-            show(&window, height.unwrap_or(240))?;
+            show(&window, height.unwrap_or(240)).inspect_err(|_| {
+                crate::diag_log::warn("login-save", "保存窗口显示失败");
+            })?;
             return Ok(Value::Null);
         }
         "load" => {
@@ -330,7 +587,7 @@ pub async fn login_save(
                 })
                 .collect();
             return Ok(json!({"edit": details(draft), "partial": draft.partial, "manualChange": draft.manual_change,
-            "users": users, "originalOrigin": site,
+            "loginReminder": draft.login_reminder, "users": users, "originalOrigin": site,
             "account": session.meta.email, "folders": session.snapshot.folders, "edited": draft.edit.is_some()}));
         }
         "lookup" => {
@@ -340,11 +597,17 @@ pub async fn login_save(
                 .map(|c| json!({"id": c.id,"name": c.name,"folderId":c.folder_id,"revision": c.revision_date})).collect();
             return Ok(json!(found));
         }
-        "park" => {
-            if draft.manual_change && edit.as_ref().is_none_or(|e| e.password.is_empty()) {
+        "park" | "pause" => {
+            let pause = op == "pause";
+            if draft.login_reminder {
+                crate::diag_log::info("login-save", if pause {
+                    "暂存待核对内容，返回原站后重新检查"
+                } else {
+                    "用户已关闭核对，结束本次提醒"
+                });
+            }
+            if !park_draft(draft, edit, pause) {
                 session.registrations.retain(|r| r.id != id);
-            } else {
-                draft.edit = edit;
             }
             drop(guard);
             hide(&window)?;
@@ -375,6 +638,12 @@ pub async fn login_save(
             .ok_or("匹配已变化，请重新核对")?;
         if revision.is_none() || current.revision_date != revision {
             return Err("条目已变化，请同步后再试".into());
+        }
+        if draft.login_reminder && unchanged_login(current, &e) {
+            session.registrations.retain(|r| r.id != id);
+            drop(guard);
+            hide(&window)?;
+            return Ok(Value::Null);
         }
     } else if matches.next().is_some() && separate != Some(true) {
         return Err("已有匹配条目，请重新选择".into());
@@ -424,6 +693,46 @@ pub async fn login_save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_entry_keeps_password_through_review_pause() {
+        let mut draft = RegistrationDraft {
+            id: "test".into(), site: "example.test".into(), username: "demo".into(),
+            password: zeroize::Zeroizing::new(" test value ".into()), partial: false,
+            manual_change: false, login_reminder: true, edit: None,
+        };
+        let edit = details(&draft);
+        assert_eq!(edit.uri, "https://example.test");
+        assert!(park_draft(&mut draft, Some(edit), true));
+        assert_eq!(details(&draft).password, " test value ");
+        assert!(draft.login_reminder);
+    }
+
+    #[test]
+    fn pause_keeps_empty_review_but_explicit_close_never_reoffers() {
+        let mut draft = RegistrationDraft {
+            id: "test".into(), site: "example.test".into(), username: "demo".into(),
+            password: Default::default(), partial: false, manual_change: false,
+            login_reminder: true, edit: None,
+        };
+        let edit = details(&draft);
+        assert!(park_draft(&mut draft, Some(edit.clone()), true));
+        assert!(draft.login_reminder);
+        assert!(!park_draft(&mut draft, Some(edit.clone()), false));
+        let mut filled = edit;
+        filled.password = "test-only".into();
+        assert!(park_draft(&mut draft, Some(filled), false));
+        assert!(!draft.login_reminder);
+    }
+
+    #[test]
+    fn rebuilding_form_allows_transient_empty_but_not_another_account() {
+        assert!(compatible_account("a", ""));
+        assert!(compatible_account("", "a"));
+        assert!(compatible_account("a", "a"));
+        assert!(!compatible_account("a", "A"));
+        assert!(!compatible_account("a", "b"));
+    }
+
     #[test]
     fn update_reminder_requires_two_consecutive_absences() {
         let mut watch = Watch::new("demo".into());
@@ -488,6 +797,27 @@ mod tests {
             "hasTotp":false, "desktopRules":[], "fields":[], "passkeys":[]
         }))
         .unwrap();
+        c.password = Some("example".into());
+        let saved = std::slice::from_ref(&c);
+        let site = "https://example.test";
+        assert!(skip_login_reminder(saved, site, "Demo", "").is_some());
+        assert!(skip_login_reminder(saved, site, "Demo", "example").is_some());
+        assert!(skip_login_reminder(saved, site, "Demo", "changed").is_none());
+        assert!(skip_login_reminder(saved, site, "new", "").is_none());
+        assert!(skip_login_reminder(saved, "https://other.test", "Demo", "").is_none());
+        let mut edit = RegistrationEdit {
+            name: c.name.clone(),
+            username: "Demo".into(),
+            uri: c.uris[0].clone(),
+            password: "example".into(),
+            folder_id: None,
+        };
+        assert!(unchanged_login(&c, &edit));
+        edit.folder_id = Some("new".into());
+        assert!(!unchanged_login(&c, &edit));
+        edit.folder_id = None;
+        edit.password = "different".into();
+        assert!(!unchanged_login(&c, &edit));
         let valid = |c: &VaultCipher| matches_login(c, "https://example.test", "Demo");
         assert!(valid(&c));
         assert!(!matches_login(&c, "https://example.test", "demo"));
