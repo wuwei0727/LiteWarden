@@ -65,6 +65,8 @@ impl Drop for RegistrationEdit {
 }
 
 pub struct UnlockedSession {
+    pub signup_prefs: std::sync::OnceLock<SignupPrefs>,
+    pub signup_flow: Option<SignupFlow>,
     pub session_id: Uuid,
     pub registrations: Vec<RegistrationDraft>,
     pub meta: StoredAccountMeta,
@@ -845,6 +847,8 @@ pub async fn perform_login(
             let mut guard = state.session.lock().await;
             *guard = Some(UnlockedSession {
                 session_id: Uuid::new_v4(),
+                signup_prefs: Default::default(),
+                signup_flow: None,
                 registrations: Vec::new(),
                 meta,
                 user_key,
@@ -950,6 +954,8 @@ pub async fn perform_login_api_key(
     let mut guard = state.session.lock().await;
     *guard = Some(UnlockedSession {
         session_id: Uuid::new_v4(),
+        signup_prefs: Default::default(),
+        signup_flow: None,
         registrations: Vec::new(),
         meta,
         user_key,
@@ -1004,6 +1010,8 @@ pub async fn perform_unlock(
     let mut guard = state.session.lock().await;
     *guard = Some(UnlockedSession {
         session_id: Uuid::new_v4(),
+        signup_prefs: Default::default(),
+        signup_flow: None,
         registrations: Vec::new(),
         meta,
         user_key,
@@ -1147,6 +1155,8 @@ pub async fn perform_unlock_with_pin(
     let mut guard = state.session.lock().await;
     *guard = Some(UnlockedSession {
         session_id: Uuid::new_v4(),
+        signup_prefs: Default::default(),
+        signup_flow: None,
         registrations: Vec::new(),
         meta,
         user_key,
@@ -1283,6 +1293,8 @@ pub async fn perform_unlock_with_winhello(
         let mut guard = state.session.lock().await;
         *guard = Some(UnlockedSession {
             session_id: Uuid::new_v4(),
+            signup_prefs: Default::default(),
+            signup_flow: None,
             registrations: Vec::new(),
             meta,
             user_key,
@@ -2476,5 +2488,95 @@ mod capture_tests {
         assert!(!capture.pending);
         assert_eq!(capture.focus, 0);
         assert!(!capture.finish(latest, None, 0));
+    }
+}
+
+
+pub struct SignupFlow {
+    pub window: isize,
+    pub origin: String,
+    pub at: std::time::Instant,
+    pub email: String,
+    pub name: String,
+    pub phone: String,
+    pub draft: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SignupPrefs {
+    pub email: Vec<String>,
+    pub name: Vec<String>,
+    pub phone: Vec<String>,
+    pub suggest_email: bool,
+    pub suggest_name: bool,
+    pub suggest_phone: bool,
+    pub history: bool,
+    pub random: bool,
+    pub duck: bool,
+    pub strong: bool,
+    pub matched_only: bool,
+    pub length: usize,
+    pub digits: bool,
+    pub uppercase: bool,
+    pub underscore: bool,
+}
+
+impl Default for SignupPrefs {
+    fn default() -> Self {
+        Self {
+            email: vec![],
+            name: vec![],
+            phone: vec![],
+            suggest_email: true,
+            suggest_name: true,
+            suggest_phone: true,
+            history: true,
+            random: true,
+            duck: true,
+            strong: true,
+            matched_only: false,
+            length: 12,
+            digits: true,
+            uppercase: true,
+            underscore: false,
+        }
+    }
+}
+
+impl UnlockedSession {
+    pub fn remove_registration(&mut self, id: &str) {
+        self.registrations.retain(|draft| draft.id != id);
+        if self.signup_flow.as_ref().and_then(|f| f.draft.as_deref()) == Some(id) {
+            self.signup_flow = None;
+        }
+    }
+
+    pub fn signup_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let owner = format!(
+            "{}\0{}",
+            self.meta.server_url,
+            self.meta.email.to_lowercase()
+        );
+        format!("signup_{:x}", Sha256::digest(owner.as_bytes()))
+    }
+
+    pub fn signup_preferences(&self, state: &AppState) -> Result<&SignupPrefs, String> {
+        if let Some(prefs) = self.signup_prefs.get() {
+            return Ok(prefs);
+        }
+        let prefs = match state
+            .open_store()?
+            .get_setting(&self.signup_key())
+            .map_err(|e| e.to_string())?
+        {
+            Some(raw) => {
+                let text = decrypt_string(&raw, &self.user_key).map_err(|_| "无法读取注册偏好")?;
+                serde_json::from_str(&text).map_err(|_| "注册偏好格式无效")?
+            }
+            None => SignupPrefs::default(),
+        };
+        Ok(self.signup_prefs.get_or_init(|| prefs))
     }
 }

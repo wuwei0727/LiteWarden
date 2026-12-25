@@ -7,6 +7,16 @@ use zeroize::Zeroizing;
 pub(super) struct Accounts {
     pub kind: &'static str,
     pub values: Vec<(String, usize)>,
+    pub pinned: usize,
+    pub continued: bool,
+    pub random: bool,
+    pub duck: bool,
+    pub length: usize,
+    pub digits: bool,
+    pub uppercase: bool,
+    pub underscore: bool,
+    pub combo: Option<String>,
+    pub other: Vec<String>,
 }
 
 pub(super) fn valid_password(value: &str) -> bool {
@@ -19,6 +29,10 @@ pub(super) fn valid(kind: &str, value: &str) -> bool {
         || value.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return false;
+    }
+    if kind == "phone" {
+        let digits = value.strip_prefix('+').unwrap_or(value);
+        return (5..=15).contains(&digits.len()) && digits.bytes().all(|v| v.is_ascii_digit());
     }
     if kind == "email" {
         value.split_once('@').is_some_and(|(name, host)| {
@@ -55,6 +69,9 @@ impl Accounts {
         values.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         Self {
             kind,
+            pinned: 0, continued: false, random: false, duck: false,
+            length: 12, digits: true, uppercase: true, underscore: false,
+            combo: None, other: vec![],
             values: values
                 .into_iter()
                 .take(limit.min(5))
@@ -139,6 +156,10 @@ impl Popup {
         source: Option<&(Target, String, uuid::Uuid)>,
         mut username: String,
     ) -> String {
+        if username.is_empty() && !self.target.changing()
+            && let Some(f) = session.signup_flow.as_ref().filter(|f| f.matches(&self.target)) {
+            return f.primary().to_owned();
+        }
         let selected = source.filter(|(old, _, _)| {
             self.target.changing() && self.target.same_registration(uia, old)
         });
@@ -179,6 +200,13 @@ impl Popup {
         let first = self.target.registration_input(uia, false)?;
         let mut guard = state.session.try_lock().ok()?;
         let session = guard.as_mut()?;
+        if self.data.mode == "resume" {
+            let flow = session.signup_flow.as_ref().filter(|f| f.matches(&self.target))?;
+            let draft = flow.resumable(&session.registrations, &username)?;
+            if self.signup.draft_id.as_ref() != Some(&draft.id) {
+                return None;
+            }
+        }
         let username = self.resolve_username(uia, session, source, username);
         let draft = self.signup.prepare(
             &mut session.registrations,
@@ -213,6 +241,10 @@ impl Popup {
         } else {
             "refused"
         };
+        if filled && !self.target.changing()
+            && let Some(f) = session.signup_flow.as_mut().filter(|f| f.matches(&self.target) && f.primary() == draft.username) {
+            f.draft = Some(draft.id.clone());
+        }
         drop(guard);
         state.touch_activity();
         crate::diag_log::info(
@@ -348,5 +380,229 @@ mod tests {
         });
         assert_eq!(signup.password.unwrap().len(), 8);
         assert!(signup.draft_id.is_none());
+    }
+}
+
+use crate::state::{SignupFlow, SignupPrefs, UnlockedSession};
+
+impl SignupFlow {
+    pub(super) fn matches(&self, t: &Target) -> bool {
+        t.page.origin() == t.input_page.origin()
+            && self.in_scope(t.hwnd.0 as isize, &t.page.origin().ascii_serialization())
+    }
+
+    fn in_scope(&self, window: isize, origin: &str) -> bool {
+        self.window == window
+            && self.at.elapsed() < Duration::from_secs(600)
+            && origin.starts_with("https://")
+            && self.origin == origin
+    }
+
+    pub(super) fn resumable<'a>(
+        &self,
+        drafts: &'a [RegistrationDraft],
+        account: &str,
+    ) -> Option<&'a RegistrationDraft> {
+        let id = self.draft.as_ref()?;
+        drafts.iter().find(|d| {
+            &d.id == id && d.edit.is_none() && d.username == self.primary()
+                && !d.username.is_empty() && (account.is_empty() || account == d.username)
+        })
+    }
+
+    fn accepts(&self, kind: &str, value: &str) -> bool {
+        self.get(kind).is_empty() || self.get(kind) == value
+    }
+
+    fn get(&self, kind: &str) -> &str {
+        match kind {
+            "email" => &self.email,
+            "phone" => &self.phone,
+            _ => &self.name,
+        }
+    }
+
+    fn primary(&self) -> &str {
+        [&self.email, &self.name, &self.phone]
+            .into_iter()
+            .find(|v| !v.is_empty())
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+}
+
+pub fn remember(session: &mut UnlockedSession, target: &Target, kind: &str, value: &str) {
+    if target.page.scheme() != "https" || target.page.origin() != target.input_page.origin() {
+        return;
+    }
+    if !session
+        .signup_flow
+        .as_ref()
+        .is_some_and(|f| f.matches(target) && f.accepts(kind, value))
+    {
+        session.signup_flow = Some(SignupFlow {
+            window: target.hwnd.0 as isize,
+            origin: target.page.origin().ascii_serialization(),
+            at: Instant::now(),
+            email: String::new(),
+            name: String::new(),
+            phone: String::new(),
+            draft: None,
+        });
+    }
+    if let Some(f) = &mut session.signup_flow {
+        match kind {
+            "email" => f.email = value.into(),
+            "phone" => f.phone = value.into(),
+            _ => f.name = value.into(),
+        }
+    }
+}
+
+impl Accounts {
+    pub fn build(
+        kind: &'static str,
+        session: &UnlockedSession,
+        prefs: &SignupPrefs,
+        t: &Target,
+        limit: usize,
+    ) -> Self {
+        let mut a = Self::ranked(
+            kind,
+            prefs
+                .history
+                .then_some(&session.snapshot.ciphers)
+                .into_iter()
+                .flatten()
+                .filter(|c| !c.deleted && c.cipher_type == 1)
+                .filter_map(|c| c.username.as_deref()),
+            limit,
+        );
+        let saved = match kind {
+            "email" => &prefs.email,
+            "phone" => &prefs.phone,
+            _ => &prefs.name,
+        };
+        if prefs.history && kind != "name" {
+            for v in session
+                .snapshot
+                .ciphers
+                .iter()
+                .filter(|c| !c.deleted && c.cipher_type == 4)
+                .filter_map(|c| c.identity.as_ref())
+                .filter_map(|v| {
+                    if kind == "email" {
+                        v.email.as_deref()
+                    } else {
+                        v.phone.as_deref()
+                    }
+                })
+            {
+                if valid(kind, v) && !a.values.iter().any(|(s, _)| s.eq_ignore_ascii_case(v)) {
+                    a.values.push((v.into(), 0));
+                }
+            }
+        }
+        let last = session
+            .signup_flow
+            .as_ref()
+            .filter(|f| f.matches(t))
+            .map(|f| f.get(kind))
+            .filter(|s| !s.is_empty());
+        a.prioritize(saved, last);
+        a.random = prefs.random;
+        a.duck = prefs.duck;
+        a.length = prefs.length;
+        a.digits = prefs.digits;
+        a.uppercase = prefs.uppercase;
+        a.underscore = prefs.underscore;
+        a
+    }
+
+    fn prioritize(&mut self, saved: &[String], last: Option<&str>) {
+        let kind = self.kind;
+        self.continued = last.is_some();
+        for v in saved.iter().map(String::as_str).rev().chain(last) {
+            self.values
+                .retain(|(s, _)| s != v && !(kind == "email" && s.eq_ignore_ascii_case(v)));
+            self.values.insert(0, (v.into(), 0));
+        }
+        self.pinned = self
+            .values
+            .iter()
+            .take_while(|(v, _)| saved.contains(v) || Some(v.as_str()) == last)
+            .count();
+    }
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    #[test]
+    fn scope_and_account_switch() {
+        let mut flow = SignupFlow {
+            window: 1,
+            origin: "https://example.org".into(),
+            at: Instant::now(),
+            email: "a@example.org".into(),
+            name: String::new(),
+            phone: String::new(),
+            draft: None,
+        };
+        assert!(flow.in_scope(1, "https://example.org"));
+        assert!(!flow.in_scope(1, "https://example.org:444"));
+        assert!(!flow.in_scope(2, "https://example.org"));
+        assert!(!flow.in_scope(1, "https://example.org.evil.test"));
+        assert!(!flow.accepts("email", "b@example.org"));
+        assert!(flow.accepts("name", "Example"));
+        flow.at -= Duration::from_secs(601);
+        assert!(!flow.in_scope(1, "https://example.org"));
+    }
+
+    #[test]
+    fn password_handoff_rechecks_the_selected_draft() {
+        let mut flow = SignupFlow {
+            window: 1, origin: "https://example.org".into(), at: Instant::now(),
+            email: "a@example.org".into(), name: String::new(), phone: String::new(), draft: None,
+        };
+        let mut signup = Signup::default();
+        let mut drafts = Vec::new();
+        signup.generate(PasswordOptions::default());
+        let draft = signup.prepare(&mut drafts, "example.org".into(), flow.primary().into()).unwrap();
+        flow.draft = Some(draft.id.clone());
+        assert!(flow.resumable(&drafts, "").is_some());
+        assert!(flow.resumable(&drafts, "b@example.org").is_none());
+        let mut next = Signup { draft_id: flow.draft.clone(), ..Default::default() };
+        let secret = drafts[0].password.clone();
+        let resumed = next.prepare(&mut drafts, "example.org".into(), flow.primary().into()).unwrap();
+        assert!(resumed.password == secret);
+        assert_eq!(drafts.len(), 1);
+        drafts[0].username = "other@example.org".into();
+        assert!(flow.resumable(&drafts, "").is_none());
+        assert!(flow.resumable(&[], "").is_none());
+    }
+
+    #[test]
+    fn defaults_before_history_and_continuation_first() {
+        let mut a = Accounts::ranked("email", ["a@example.org", "b@example.org"].into_iter(), 5);
+        a.prioritize(&["B@example.org".into()], Some("c@example.org"));
+        assert_eq!(a.values.len(), 3);
+        assert_eq!(a.pinned, 2);
+        assert_eq!(a.values[0].0, "c@example.org");
+        assert_eq!(a.values[1].0, "B@example.org");
+        let mut hidden = Accounts::ranked("phone", ["12345678"].into_iter(), 0);
+        hidden.prioritize(&["+12345678".into()], None);
+        assert_eq!(hidden.values, vec![("+12345678".to_owned(), 0)]);
+        assert!(!valid("phone", "12345abc"));
+        assert!(!valid("phone", "1234"));
+    }
+
+    #[test]
+    fn prefs_round_trip() {
+        let p: SignupPrefs =
+            serde_json::from_str(r#"{"matchedOnly":true,"history":false}"#).unwrap();
+        assert!(p.matched_only && p.strong && p.suggest_email && !p.history);
+        assert_eq!(serde_json::to_value(p).unwrap()["suggestPhone"], true);
     }
 }

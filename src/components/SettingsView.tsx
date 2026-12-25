@@ -1,4 +1,5 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { SignupPreferences } from "./SignupPreferences";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { subscribe } from "@/lib/events";
 import { listen } from "@tauri-apps/api/event";
@@ -15,6 +16,7 @@ import {
   HardDrive,
   KeyRound,
   Keyboard,
+  UserPlus,
   Lock,
   LogOut,
   Monitor,
@@ -63,7 +65,7 @@ interface SettingsViewProps {
 
 export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<
-    "general" | "security" | "autofill" | "passkey" | "storage" | "about"
+    "general" | "security" | "autofill" | "signup" | "passkey" | "storage" | "about"
   >("general");
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
   const [systemScheme, setSystemScheme] = useState<"light" | "dark">(() =>
@@ -477,10 +479,16 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
     { id: "general" as const, label: "常规与账号", desc: "主题外观与当前密码库连接", icon: Monitor },
     { id: "security" as const, label: "安全与解锁", desc: "PIN、Windows Hello 与锁定策略", icon: Shield },
     { id: "autofill" as const, label: "自动填充", desc: "全局热键、输入节奏与窗口规则", icon: Keyboard },
+    { id: "signup" as const, label: "注册助手", desc: "管理注册时常用的信息，选择浏览器浮窗中显示的建议", icon: UserPlus },
     { id: "passkey" as const, label: "通行密钥", desc: "Win11 系统 Passkey 提供程序", icon: Fingerprint },
     { id: "storage" as const, label: "存储与备份", desc: "数据目录迁移与加密备份导出", icon: HardDrive },
     { id: "about" as const, label: "关于与卸载", desc: "安全架构、版本与一键卸载", icon: Trash2 },
   ] as const;
+
+  const settingsBody = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (settingsBody.current) settingsBody.current.scrollTop = 0;
+  }, [activeTab]);
 
   const currentNav = settingsNav.find((n) => n.id === activeTab) ?? settingsNav[0];
 
@@ -498,6 +506,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
+                aria-current={active ? "page" : undefined}
                 className={`flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
                   active
                     ? "bg-primary-soft text-primary"
@@ -513,7 +522,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
       </aside>
 
       {/* 右侧聚焦内容区 */}
-      <div className="@container/settings lw-scroll min-h-0 min-w-0 flex-1 overflow-y-auto p-4 @min-[620px]/tools:p-6">
+      <div ref={settingsBody} className="@container/settings lw-scroll min-h-0 min-w-0 flex-1 overflow-y-auto p-4 @min-[620px]/tools:p-6">
         <div className="mx-auto max-w-3xl space-y-5">
           <div className="border-b border-border/60 pb-3">
             <h2 className="text-base font-semibold text-fg">{currentNav.label}</h2>
@@ -1089,6 +1098,8 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
         </section>
           </div>
         )}
+
+        <SignupPreferences active={activeTab === "signup"} enabled={popup.enabled} onOpenAutofill={() => setActiveTab("autofill")} />
 
         {activeTab === "autofill" && (
           <div className="space-y-4">

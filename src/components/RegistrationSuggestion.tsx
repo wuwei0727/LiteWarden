@@ -79,6 +79,15 @@ export function RegistrationSuggestion({ id, mode, site, paired, changing, expan
       </div>
     </form>;
   }
+  if (mode === "resume") return <>
+    <header className="flex h-9 items-center gap-2 px-3 text-fg-muted">
+      <Globe className="size-4" /><span className="flex-1 truncate">{site}</span>{close}
+    </header>
+    <button className="mx-2 flex h-[54px] items-center gap-2 rounded-lg bg-primary-soft px-3 text-primary-hover" onClick={() => send("apply-signup")}>
+      <KeyRound className="size-4" />填入上一步的注册密码
+    </button>
+    <button className="h-9 text-xs text-fg-muted" onClick={() => send("forget-signup")}>结束接力，保留草稿</button>
+  </>;
   const draft = mode !== "register";
   const complete = mode === "registered";
   const action = "flex min-w-0 items-center justify-center gap-1.5 text-xs font-medium text-fg hover:bg-surface-hover hover:text-primary-hover";

@@ -782,7 +782,15 @@ impl FilledInputs {
         }
     }
 
-    #[cfg(test)]
+    pub fn still_in_window(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    pub fn is_current_input(&self, uia: &IUIAutomation) -> bool {
+        self.still_in_window()
+            && unsafe { uia.GetFocusedElement() }.is_ok_and(|input| self.contains(uia, &input))
+    }
+
     fn contains(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> bool {
         same(uia, &self.first, input) || self.password.as_ref().is_some_and(|p| same(uia, p, input))
     }
@@ -2201,6 +2209,40 @@ fn isolated_browser_form() {
         let expected = std::env::var("LW_TEST_URL").unwrap();
         assert_eq!(target.page.as_str(), expected);
         match expected.as_str() {
+            // 仅测试入口允许这三张公开表单。应用识别逻辑不依赖域名。
+            "https://www.python.org/accounts/signup/"
+            | "https://dash.cloudflare.com/sign-up"
+            | "https://practice.expandtesting.com/register" => {
+                let (kind, first, second, paired) = match expected.as_str() {
+                    "https://www.python.org/accounts/signup/" =>
+                        ("email", "lw-form-test@example.org", "LwFixture8745", true),
+                    "https://dash.cloudflare.com/sign-up" =>
+                        ("email", "lw-form-test@example.org", "", false),
+                    _ => ("name", "LwFixture8745", "", true),
+                };
+                assert_eq!(target.signup_account(&uia), Some(kind));
+                target = target.start_bundle(&uia, kind, first, second).unwrap();
+                assert_eq!(target.registration_pair(), paired);
+                let value = "Fixture-Only-42!";
+                target.registration_input(&uia, false).unwrap().write(value).unwrap();
+                if paired {
+                    target.complete_pair(&uia, value).unwrap();
+                }
+                return;
+            }
+            "https://lw-regression.test/signup" | "https://lw-regression.test/signup-name" => {
+                let (kind, first, other, second) = if expected.ends_with("-name") {
+                    ("name", "Fox123", "email", "test@example.org")
+                } else {
+                    ("email", "test@example.org", "name", "Fox123")
+                };
+                assert_eq!(target.bundle_kind(&uia).as_deref(), Some(other));
+                target = target.start_bundle(&uia, kind, first, second).unwrap();
+                let value = "Fixture-Only-42!";
+                target.registration_input(&uia, false).unwrap().write(value).unwrap();
+                target.complete_pair(&uia, value).unwrap();
+                return;
+            }
             "https://lw-regression.test/change" => {
                 assert!(target.changing() && target.registration_pair() && !target.old_field(&uia));
                 let value = "Fixture-Only-42!";

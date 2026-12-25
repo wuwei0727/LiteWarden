@@ -32,11 +32,14 @@ interface Suggestions {
   remember_code: boolean;
   login_account: string | null;
   field_label: string | null;
-  mode: "login-entry" | "desktop" | "identity" | "old" | "locked" | "totp" | Mode | "register" | "registered" | "partial" | "refused";
+  mode: "login-entry" | "desktop" | "identity" | "old" | "locked" | "totp" | Mode | "register" | "registered" | "resume" | "partial" | "refused";
   generation: number;
   paired: boolean;
   expanded: boolean;
-  accounts: { kind: "email" | "name"; values: [string, number][] } | null;
+  accounts: { kind: "email" | "name" | "phone"; values: [string, number][];
+    pinned: number; continued: boolean; random: boolean; duck: boolean;
+    length: number; digits: boolean; uppercase: boolean; underscore: boolean;
+    combo: "single" | "email" | "name" | null; other: string[] } | null;
   rows: Row[];
   selected: number | null;
 }
@@ -47,16 +50,39 @@ function action(id: number, action: string, index?: number, mode?: Mode) {
   void invoke("popup_action", { id, action, index, mode });
 }
 
-function randomName() {
-  const bytes = crypto.getRandomValues(new Uint8Array(7));
-  return "u" + Array.from(bytes, n => n.toString(36).padStart(2, "0")).join("");
+function randomName(a: NonNullable<Suggestions["accounts"]>) {
+  const pick = (size: number) => crypto.getRandomValues(new Uint32Array(1))[0] % size;
+  const words = ["pine","blue","quiet","owl","maple","river","fox","sky","mint","luna","sun","bay","storm","swift","leaf","dawn"];
+  const suffix = a.digits ? String(10 + pick(90)) : "";
+  const size = a.length - suffix.length - Number(a.underscore);
+  let value = "";
+  while (value.length < size) value += words[pick(words.length)];
+  value = value.slice(0, size);
+  if (a.uppercase) value = value[0].toUpperCase() + value.slice(1);
+  if (a.underscore) value = value.slice(0, 1) + "_" + value.slice(1);
+  return value + suffix;
 }
 
 function SignupAccount({ data }: { data: Suggestions }) {
-  const { kind, values } = data.accounts!;
+  const a = data.accounts!;
+  const { kind, values, combo } = a;
   const email = kind === "email";
-  const [name, setName] = useState(randomName);
+  const [name, setName] = useState(() => randomName(a));
   const [preview, setPreview] = useState("");
+  const [indexes, select] = useState([0, 0]);
+  const choices = (k: string, saved: string[]) => k === "name" && a.random ? [...saved, name]
+    : k === "email" && preview ? [preview, ...saved] : saved;
+  const primary = choices(kind, values.map(([v]) => v));
+  const secondary = choices(combo || "", a.other);
+  const first = primary[indexes[0]];
+  const second = combo === "single" ? "" : secondary[indexes[1]];
+  function cycle(items: string[], i: number, label: string) {
+    const text = items[indexes[i]];
+    return <button className="min-w-0 flex-1 truncate rounded-md bg-surface px-1.5 py-1 text-left hover:bg-surface-hover"
+      title={text + " · 点击切换" + label} disabled={items.length < 2}
+      onClick={() => select(indexes.map((v,j) => i === j ? (v+1)%items.length : v))}>
+      {items.length > 1 && "⇄ "}{text || "缺少" + label}</button>;
+  }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const fill = (account: string) => void invoke("popup_action", { id: data.id, action: "account", account });
@@ -69,6 +95,7 @@ function SignupAccount({ data }: { data: Suggestions }) {
         return;
       }
       setPreview(await api.duckduckgoGenerateAlias());
+      select([0, 0]);
     } catch (err) {
       setError(typeof err === "string" && err.length < 48 ? err : "生成失败，请重试");
     } finally {
@@ -78,9 +105,10 @@ function SignupAccount({ data }: { data: Suggestions }) {
   return <>
     <header className="flex h-11 shrink-0 items-center gap-2 border-b px-2">
       <div className="min-w-0 flex-1 pl-1">
-        <div className="font-semibold">注册{email ? "邮箱" : "用户名"}</div>
+        <div className="font-semibold">注册{email ? "邮箱" : kind === "phone" ? "手机号" : "用户名"}</div>
         <div className="truncate text-[11px] text-fg-muted" title={data.destination || data.site}>{data.destination || data.site}</div>
       </div>
+      {a.continued && <button className="text-[11px] text-fg-muted" onClick={() => action(data.id, "forget-signup")}>结束接力</button>}
       <button className="text-[11px] text-primary-hover" onClick={() => action(data.id, "expand")}>搜索密码库</button>
       <Close id={data.id} />
     </header>
@@ -88,12 +116,20 @@ function SignupAccount({ data }: { data: Suggestions }) {
       {values.map(([v, count], i) => <button key={v} aria-pressed={data.selected === i} onClick={() => fill(v)}
         className="flex h-9 w-full items-center gap-2 rounded-lg px-2 text-left hover:bg-surface-hover aria-pressed:bg-primary-soft">
         <span className="flex-1 truncate" title={v}>{v}</span>
-        <span className="shrink-0 text-[11px] text-fg-muted" title="密码库中使用此账号的登录条目数">{count ? count + " 个条目" : "身份邮箱"}</span>
+        <span className="shrink-0 text-[11px] text-fg-muted" title="密码库中使用此账号的登录条目数">{i === 0 && a.continued ? "上一步" : i < a.pinned ? (i === 0 ? "默认" : "常用") : count ? count + " 个条目" : "身份信息"}</span>
       </button>)}
     </div>
+    {combo && <div className="shrink-0 space-y-1 border-t bg-primary-soft px-2 py-1.5 text-xs">
+      <div className="flex gap-1">{cycle(primary, 0, email ? "邮箱" : "用户名")}
+        {combo !== "single" && cycle(secondary, 1, email ? "用户名" : "邮箱")}</div>
+      <button disabled={busy || !first || second == null}
+        onClick={() => invoke("popup_action", {id: data.id, action: "bundle", account: first, other: second})}
+        className="w-full rounded-md bg-primary py-1.5 font-medium text-white disabled:opacity-50">
+        填入{combo === "single" ? "账号" : "邮箱和用户名"}并生成密码</button>
+    </div>}
     <footer className="flex h-14 shrink-0 items-center gap-1 border-t bg-surface-muted/60 px-2 text-primary-hover">
-      {email ? <>
-        <button disabled={busy} onClick={() => preview ? fill(preview) : alias()}
+      {(email || combo === "email") && a.duck ? <>
+        <button disabled={busy} onClick={() => preview && email ? fill(preview) : alias()}
           className="flex h-12 min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 text-left hover:bg-surface-hover disabled:opacity-70">
           {busy ? <LoaderCircle className="size-4 shrink-0 animate-spin" /> : <MailPlus className="size-4 shrink-0" />}
           <span className="min-w-0 flex-1" aria-live="polite">
@@ -101,16 +137,17 @@ function SignupAccount({ data }: { data: Suggestions }) {
               {busy ? "正在申请转发邮箱…" : preview || (error ? "重新尝试" : "生成 DuckDuckGo 转发邮箱")}
             </span>
             <span className={"block text-[10px] leading-3 " + (error ? "text-danger" : "text-fg-muted")}>
-              {error || (preview ? "点击填入此地址" : "隐藏真实邮箱，生成后可预览")}
+              {error || (preview ? (email ? "点击填入此地址" : "已选为组合邮箱，点击重新生成") : "隐藏真实邮箱，生成后可预览")}
             </span>
           </span>
         </button>
-        {preview && <button title="生成另一个转发邮箱" disabled={busy} onClick={alias}
+        {preview && email && <button title="生成另一个转发邮箱" disabled={busy} onClick={alias}
           className="rounded-md p-2 hover:bg-surface-hover"><RefreshCw className="size-4" /></button>}
-      </> : <>
-        <button className="min-w-0 flex-1 truncate text-left" onClick={() => fill(name)}>随机 · {name}</button>
-        <button className="shrink-0 rounded-md px-1.5 py-1 hover:bg-surface-hover" onClick={() => setName(randomName())}>换一个</button>
-      </>}
+      </> : null}
+      {kind === "name" && a.random ? <>
+        <button className="min-w-0 flex-1 truncate text-left" title={name} onClick={() => fill(name)}>随机 · {name}</button>
+        <button className="shrink-0 rounded-md px-1.5 py-1 hover:bg-surface-hover" onClick={() => setName(randomName(a))}>换一个</button>
+      </> : (email || combo === "email") && a.duck ? null : <span className="text-xs text-fg-muted">点击上方条目仅填当前字段</span>}
     </footer>
   </>;
 }
@@ -522,7 +559,7 @@ export default function AutofillPopup() {
   return <main className="flex h-screen select-none flex-col overflow-hidden rounded-xl border border-border bg-surface text-xs text-fg [--primary-hover:light-dark(#1d4ed8,#93c5fd)]"
     onMouseDown={(e) => { if (!(e.target instanceof HTMLInputElement)) e.preventDefault(); }}
     onContextMenu={(e) => e.preventDefault()}>
-    {data.mode === "desktop" || data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? (data.expanded ? <CodeSearch key={data.id} data={data} /> : <CodePanel data={data} />) : ["register", "registered", "partial", "refused"].includes(data.mode) ?
+    {data.mode === "desktop" || data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? (data.expanded ? <CodeSearch key={data.id} data={data} /> : <CodePanel data={data} />) : ["register", "registered", "resume", "partial", "refused"].includes(data.mode) ?
       <RegistrationSuggestion key={data.id} {...data} site={data.destination || data.site} /> :
       data.mode === "login-entry" || (!data.expanded && data.login_account && !data.rows.length) ? <LoginEntry key={data.id} data={data} /> :
       data.expanded ? <SearchPanel key={data.id} data={data} /> : <Compact data={data} />}

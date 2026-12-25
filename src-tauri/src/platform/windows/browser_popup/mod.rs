@@ -116,6 +116,8 @@ enum Message {
     LoginChanged,
     LoginStatusReady,
     Account(u32, String),
+    Bundle(u32, String, String),
+    ForgetSignup(u32),
     Review(u32),
     ManualSave(u32),
     DismissSave,
@@ -160,6 +162,7 @@ pub fn popup_action(
     index: Option<usize>,
     mode: Option<FillMode>,
     account: Option<String>,
+    other: Option<String>,
     password: Option<String>,
     options: Option<litewarden_core::password_gen::PasswordOptions>,
 ) {
@@ -173,6 +176,8 @@ pub fn popup_action(
             options.is_some_and(|opts| post(Message::Generate(id, opts, index == Some(1))))
         }
         "renew-signup" => options.is_some_and(|opts| post(Message::ApplySignup(id, None, Some(opts)))),
+        "bundle" => account.is_some_and(|v| post(Message::Bundle(id, v, other.unwrap_or_default()))),
+        "forget-signup" => post(Message::ForgetSignup(id)),
         "account" => account.is_some_and(|v| post(Message::Account(id, v))),
         "login-entry" => post(Message::LoginEntry(id)),
         "fill-entry" => password.is_some_and(|v| post(Message::FillEntry(id, zeroize::Zeroizing::new(v)))),
@@ -422,8 +427,37 @@ impl Popup {
         trace.stage("匹配条目")?;
         let guard = state.session.try_lock().map_err(|_| "密码库正在使用")?;
         let mut signup = signup::Signup::default();
+        let mut matched_only = false;
         let mode = if let Some(session) = guard.as_ref() {
-            if let Field::Identity(k) = target.kind {
+            let fallback = crate::state::SignupPrefs::default();
+            let prefs = session.signup_preferences(&state).unwrap_or(&fallback);
+            matched_only = prefs.matched_only;
+            if let Some(kind) = target.signup_account(uia) {
+                let enabled = match kind {
+                    "phone" => prefs.suggest_phone,
+                    "email" => prefs.suggest_email,
+                    _ => prefs.suggest_name,
+                };
+                if !enabled { return Err("已关闭该类注册建议"); }
+                let mut a = signup::Accounts::build(kind, session, prefs, &target, settings.max_rows);
+                if prefs.strong && settings.password && kind != "phone" {
+                    a.combo = target.bundle_kind(uia).filter(|other| match other.as_str() {
+                        "name" => prefs.suggest_name,
+                        "email" => prefs.suggest_email,
+                        _ => true,
+                    });
+                    if let Some(other) = a.combo.as_deref().filter(|v| *v != "single") {
+                        let key = if other == "email" { "email" } else { "name" };
+                        a.other = signup::Accounts::build(key, session, prefs, &target, settings.max_rows)
+                            .values.into_iter().map(|(v,_)| v).collect();
+                    }
+                }
+                if a.values.is_empty() && !(kind == "email" && a.duck || kind == "name" && a.random) {
+                    return Err("无可用注册建议");
+                }
+                accounts = Some(a);
+                "username"
+            } else if let Field::Identity(k) = target.kind {
                 profile = target.profile_plan(uia);
                 rows.extend(
                     session
@@ -464,54 +498,35 @@ impl Popup {
                 }
                 "old"
             } else if target.registration.is_some() {
+                let mut resume = false;
                 if let Some(draft) = previous
                     .iter()
                     .rev()
                     .find(|(old, _)| target.same_registration(uia, old))
                     .and_then(|(_, id)| session.registrations.iter().find(|r| &r.id == id))
+                    .or_else(|| {
+                        if target.changing() { return None; }
+                        let flow = session.signup_flow.as_ref().filter(|f| f.matches(&target))?;
+                        flow.draft.as_ref()?;
+                        let account = target.registration_username(uia);
+                        let draft = flow.resumable(&session.registrations, &account)?;
+                        resume = true;
+                        Some(draft)
+                    })
                 {
                     signup.draft_id = Some(draft.id.clone());
-                    if draft.partial {
+                    if resume {
+                        "resume"
+                    } else if draft.partial {
                         "partial"
                     } else {
                         "registered"
                     }
+                } else if !target.changing() && !prefs.strong {
+                    return Err("注册密码建议已关闭");
                 } else {
                     "register"
                 }
-            } else if let Some(kind) = target.signup_account(uia) {
-                accounts = Some(signup::Accounts::ranked(
-                    kind,
-                    session
-                        .snapshot
-                        .ciphers
-                        .iter()
-                        .filter(|c| !c.deleted && c.cipher_type == 1)
-                        .filter_map(|c| c.username.as_deref()),
-                    settings.max_rows,
-                ));
-                if kind == "email"
-                    && let Some(a) = accounts.as_mut()
-                {
-                    for c in session
-                        .snapshot
-                        .ciphers
-                        .iter()
-                        .filter(|c| !c.deleted && c.cipher_type == 4)
-                    {
-                        if let Some(v) = c
-                            .identity
-                            .as_ref()
-                            .and_then(|v| v.email.as_deref())
-                            .map(str::trim)
-                            && signup::valid("email", v)
-                            && !a.values.iter().any(|(s, _)| s.eq_ignore_ascii_case(v))
-                        {
-                            a.values.push((v.to_owned(), 0));
-                        }
-                    }
-                }
-                "username"
             } else {
                 let mut candidates: Vec<_> = session
                     .snapshot
@@ -606,6 +621,11 @@ impl Popup {
         // 账号切到密码框时定位可能失效，已配对的登录表单仍需接收编辑事件。
         if matches!(mode, "both" | "password") && let Some(track) = pending_login {
             track(&target);
+        }
+        if matches!(mode, "both" | "password" | "username") && accounts.is_none()
+            && !rows.iter().any(|r| matches!(r.kind, Match::Direct))
+            && matched_only {
+            return Err("仅显示匹配账号");
         }
         trace.stage("布局")?;
         let layout = cache.and_then(|c| c.layout_for(uia, &target))
@@ -925,6 +945,7 @@ fn show_panel(
         48 + 46 * rows.min(5)
     } else if let Some(accounts) = data.accounts.as_ref().filter(|_| !expanded) {
         104 + 36 * accounts.values.len().min(5) as i32
+            + if accounts.combo.is_some() { 76 } else { 0 }
     } else if data.mode == "totp" {
         if expanded { 430 } else { 80 + rows.min(4) * 54 + if data.code_hint.is_some() { 36 } else { 0 } }
     } else if data.mode == "login-entry" || (!expanded && data.login_account.is_some() && data.rows.is_empty()) {
@@ -1047,6 +1068,13 @@ fn resume_code_after_quick(paused: &mut bool, suppressed: bool, waiting: bool) -
 }
 
 // SetValue 期间以及返回后，浏览器都可能异步发出多次焦点事件。
+// 自动聚焦事件可能先于页面完成切换。复查只在原有的两秒防重复期内进行。
+fn signup_focus_retry(at: Instant, now: Instant) -> Option<Instant> {
+    [750, 1450].into_iter()
+        .map(|ms| at + Duration::from_millis(ms))
+        .find(|deadline| *deadline > now)
+}
+
 // 在防抖结束后判断真实焦点，其他表单或分步登录的新密码框不受影响。
 fn ignore_fill_focus<T>(
     recent: &mut Option<(Instant, T)>,
@@ -1217,6 +1245,20 @@ fn probe_retry(reason: &str, attempts: u8) -> Option<Duration> {
     [100, 220].get(attempts as usize).copied().map(Duration::from_millis)
 }
 
+// 跨页续填时草稿 ID 不变，保存提醒只能跟踪最近一次写入的表单。
+fn track_registration<T>(
+    previous: &mut Vec<(T, String)>,
+    target: T,
+    draft: &str,
+    same_form: impl Fn(&T) -> bool,
+) {
+    previous.retain(|(old, id)| id != draft && !same_form(old));
+    if previous.len() >= 16 {
+        previous.remove(0);
+    }
+    previous.push((target, draft.to_owned()));
+}
+
 fn listen(
     app: AppHandle,
     window: WebviewWindow,
@@ -1247,6 +1289,8 @@ fn listen(
     let mut form_cache: Option<FormCache> = None;
     let mut masked_signup: Option<(Instant, Target)> = None;
     let mut recent: Option<(Instant, FilledInputs)> = None;
+    let mut signup_filled_at = None;
+    let mut signup_due = None;
     search::warm_ranking();
     let mut reader = focus::Reader::new();
     let mut due: Option<Instant> = None;
@@ -1321,7 +1365,13 @@ fn listen(
             if !browser_enabled || !previous.iter().any(|(_, id)| id == &w.id) {
                 watch = None;
             } else if let Some((target, _)) = previous.iter().find(|(_, id)| id == &w.id)
-                && w.poll(|| target.registration_left())
+                && {
+                    // 下一步的注册浮窗仍在使用这份草稿，不能用保存窗口抢走焦点。
+                    let resuming = active.as_ref().is_some_and(|p| {
+                        p.data.mode == "resume" && p.signup.draft_id.as_ref() == Some(&w.id)
+                    });
+                    w.poll(|| !resuming && target.registration_left())
+                }
             {
                 save::offer(&app, &w.id, target.hwnd.0 as isize);
                 watch = None;
@@ -1612,11 +1662,9 @@ fn listen(
                 } else {
                     manual = None;
                     if let Some(id) = &p.signup.draft_id {
-                        previous.retain(|(old, _)| !p.target.same_registration(&uia, old));
-                        if previous.len() >= 16 {
-                            previous.remove(0);
-                        }
-                        previous.push((p.target.clone(), id.clone()));
+                        track_registration(&mut previous, p.target.clone(), id, |old| {
+                            p.target.same_registration(&uia, old)
+                        });
                         watch = (p.data.mode == "registered").then(|| save::Watch::new(id.clone()));
                     }
                     p.layout = p.target.layout(&uia);
@@ -1738,13 +1786,19 @@ fn listen(
             Ok(Message::Edited(id)) if current == Some(id) => {
                 due = None;
                 let Some(p) = close(&window, &mut active) else { continue };
-                if !matches!(p.data.mode, "register" | "registered" | "partial" | "refused")
+                if !matches!(p.data.mode, "register" | "registered" | "partial" | "refused" | "resume")
                     || p.data.expanded || p.target.old_field(&uia)
                 {
                     continue;
                 }
                 // 用户在网页改写后，原草稿只供主动找回，不能再当作最终密码自动推荐。
                 if p.signup.draft_id.is_some() {
+                    if let Ok(mut guard) = state.session.try_lock()
+                        && let Some(flow) = guard.as_mut().and_then(|s| s.signup_flow.as_mut())
+                        && flow.draft == p.signup.draft_id
+                    {
+                        flow.draft = None;
+                    }
                     watch = None;
                     previous.retain(|(old, _)| !p.target.same_registration(&uia, old));
                 }
@@ -1797,6 +1851,54 @@ fn listen(
                     let _ = window.emit_to(LABEL, EVENT, &p.data);
                 }
             }
+            Ok(Message::ForgetSignup(id)) if current == Some(id) => {
+                if let Ok(mut guard) = state.session.try_lock() && let Some(s) = guard.as_mut() {
+                    if let Some(flow) = s.signup_flow.take()
+                        && watch.as_ref().is_some_and(|w| Some(&w.id) == flow.draft.as_ref())
+                    {
+                        watch = None;
+                    }
+                }
+                close(&window, &mut active);
+            }
+            Ok(Message::Bundle(id, value, other)) if current == Some(id) => {
+                let Some(p) = active.as_mut() else { continue };
+                let Some(a) = &p.data.accounts else { continue };
+                if p.data.expanded || a.combo.is_none() || p.validate(&state, &uia).is_err() {
+                    continue;
+                }
+                due = None;
+                let Some(next) = p.target.start_bundle(&uia, a.kind, &value, &other) else {
+                    crate::diag_log::warn("browser-popup", "注册表单变化或已有内容，停止组合填入");
+                    close(&window, &mut active);
+                    continue;
+                };
+                if let Ok(mut guard) = state.session.try_lock() && let Some(s) = guard.as_mut() {
+                    signup::remember(s, &p.target, a.kind, &value);
+                    if !other.is_empty() {
+                        signup::remember(s, &p.target, if a.kind == "email" { "name" } else { "email" }, &other);
+                    }
+                }
+                p.target = next;
+                p.data.accounts = None;
+                p.data.paired = p.target.registration_pair();
+                p.data.selected = None;
+                p.data.mode = "register";
+                p.signup.generate(litewarden_core::password_gen::PasswordOptions { length: 20, ..Default::default() });
+                if p.apply_signup(&state, &uia, None, None).is_none() {
+                    close(&window, &mut active);
+                    continue;
+                }
+                manual = None;
+                if let Some(draft) = &p.signup.draft_id {
+                    track_registration(&mut previous, p.target.clone(), draft, |old| {
+                        p.target.same_registration(&uia, old)
+                    });
+                    watch = (p.data.mode == "registered").then(|| save::Watch::new(draft.clone()));
+                }
+                p.layout = p.target.layout(&uia);
+                let _ = present(&window, p);
+            }
             Ok(Message::Account(id, value)) if current == Some(id) => {
                 let Some(p) = active.as_ref() else { continue };
                 let Some(a) = p.data.accounts.as_ref() else {
@@ -1808,12 +1910,17 @@ fn listen(
                 due = None;
                 let filled = p.validate(&state, &uia).is_ok()
                     && p.target.signup_account(&uia) == Some(a.kind)
-                    && p.target
-                        .checked_input(&uia, Field::Username)
-                        .ok()
+                    && (if a.kind == "phone" {
+                        p.target.identity_input(&uia, identity::Kind::Phone)
+                    } else {
+                        p.target.checked_input(&uia, Field::Username).ok()
+                    })
                         .and_then(|input| input.write(&value))
                         .is_some();
                 if filled {
+                    if let Ok(mut guard) = state.session.try_lock() && let Some(s) = guard.as_mut() {
+                        signup::remember(s, &p.target, a.kind, &value);
+                    }
                     // 用户先生成密码、再选账号时，同步同一表单内尚未编辑的草稿。
                     if let Some((old, draft_id)) = previous
                         .iter()
@@ -1834,7 +1941,11 @@ fn listen(
                     }
                     state.touch_activity();
                     if let Some(p) = close(&window, &mut active) {
-                        recent = Some((Instant::now(), p.target.into_filled_inputs(false)));
+                        let now = Instant::now();
+                        recent = Some((now, p.target.into_filled_inputs(false)));
+                        signup_filled_at = Some(now);
+                        signup_due = signup_focus_retry(now, now);
+                        due = signup_due;
                     }
                 } else {
                     close(&window, &mut active);
@@ -1986,7 +2097,14 @@ fn listen(
                     close(&window, &mut active);
                     continue;
                 }
-                if due.take().is_some() {
+                if let Some(deadline) = due.take() {
+                    if Some(deadline) == signup_due && (save::active() || desktop_panel.is_some()
+                        || !recent.as_ref().is_some_and(|(at, inputs)| {
+                            Some(*at) == signup_filled_at && at.elapsed() < Duration::from_secs(2)
+                                && inputs.still_in_window()
+                        })) {
+                        continue;
+                    }
                     if let Some(p) = active.as_mut() {
                         let visible = if enabled {
                             p.poll_visibility(&state, &uia, &window)
@@ -2006,9 +2124,15 @@ fn listen(
                     serial = serial.wrapping_add(1);
                     let started = reader.started().unwrap_or_else(Instant::now);
                     let mut trace = Attempt {stage_start: Some(started), stage_name:"窗口和异步焦点", ..Default::default()};
+                    // 分步注册换页时旧控件可能还报告有焦点。只为本次注册核对实际焦点。
+                    let signup = recent.as_ref().is_some_and(|(at, _)| Some(*at) == signup_filled_at);
                     if ignore_fill_focus(&mut recent, Instant::now(), |inputs| {
-                        inputs.has_focus()
+                        if signup { inputs.is_current_input(&uia) } else { inputs.has_focus() }
                     }) {
+                        if signup && let Some(at) = signup_filled_at {
+                            signup_due = signup_focus_retry(at, Instant::now());
+                            due = signup_due;
+                        }
                         diagnostics.skipped(
                             serial,
                             &trace,
@@ -2277,6 +2401,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn registration_watch_follows_latest_form_once() {
+        let mut history = vec![];
+        track_registration(&mut history, 1, "draft", |_| false);
+        track_registration(&mut history, 2, "another", |_| false);
+        track_registration(&mut history, 3, "draft", |_| false);
+        assert_eq!(history, vec![(2, "another".into()), (3, "draft".into())]);
+        let mut watch = save::Watch::new("draft".into());
+        let current = history.iter().find(|(_, id)| id == &watch.id).unwrap().0;
+        assert!(!watch.observe(current != 3));
+        assert!(!watch.observe(current != 3));
+        assert!(!watch.observe(true));
+        assert!(watch.observe(true));
+        track_registration(&mut history, 3, "new", |old| *old == 3);
+        assert_eq!(history, vec![(2, "another".into()), (3, "new".into())]);
+    }
+
+    #[test]
     fn quick_window_resumes_only_a_still_pending_code_once() {
         let mut paused = false;
         for (suppressed, waiting, resume) in [
@@ -2354,6 +2495,19 @@ mod tests {
         assert!(!log.should_log("a", now + Duration::from_millis(999)));
         assert!(log.should_log("a", now + Duration::from_secs(1)));
         assert!(log.should_log("b", now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn signup_retry_does_not_extend_suppression_or_reopen_the_original_field() {
+        let start = Instant::now();
+        let first = signup_focus_retry(start, start).unwrap();
+        assert_eq!(signup_focus_retry(start, start + Duration::from_millis(300)), Some(first));
+        let last = signup_focus_retry(start, first).unwrap();
+        assert!(last < start + Duration::from_secs(2));
+        assert_eq!(signup_focus_retry(start, last), None);
+        let mut recent = Some((start, 1));
+        assert!(ignore_fill_focus(&mut recent, first, |field| *field == 1));
+        assert!(!ignore_fill_focus(&mut recent, last, |field| *field == 2));
     }
 
     #[test]
@@ -2506,5 +2660,44 @@ mod tests {
         assert_eq!((saved.delay_ms, saved.max_rows), (80, 8));
         assert_eq!(saved.excluded_hosts, ["login.example.org"]);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[tauri::command]
+pub async fn signup_preferences(
+    window: WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    prefs: Option<crate::state::SignupPrefs>,
+) -> Result<crate::state::SignupPrefs, String> {
+    if window.label() != "main" {
+        return Err("请在主窗口设置".into());
+    }
+    let mut guard = state.session.lock().await;
+    let session = guard.as_mut().ok_or("请先解锁")?;
+    if let Some(mut value) = prefs {
+        for (kind, list) in [
+            ("email", &value.email),
+            ("name", &value.name),
+            ("phone", &value.phone),
+        ] {
+            if list.len() > 30 || list.iter().any(|v| !signup::valid(kind, v)) {
+                return Err("请检查常用信息格式，每类最多 30 条".into());
+            }
+        }
+        value.length = value.length.clamp(4, 32);
+        let json = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+        let encrypted = litewarden_core::crypto::encrypt_string(&json, &session.user_key)
+            .map_err(|e| e.to_string())?;
+        state
+            .open_store()?
+            .set_setting(&session.signup_key(), &encrypted)
+            .map_err(|e| e.to_string())?;
+        session.signup_prefs = value.clone().into();
+        session.signup_flow = None;
+        drop(guard);
+        settings_changed();
+        Ok(value)
+    } else {
+        session.signup_preferences(&state).cloned()
     }
 }

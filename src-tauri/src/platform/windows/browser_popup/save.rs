@@ -619,7 +619,7 @@ pub async fn login_save(
                 });
             }
             if !park_draft(draft, edit, pause) {
-                session.registrations.retain(|r| r.id != id);
+                session.remove_registration(&id);
             }
             drop(guard);
             hide(&window)?;
@@ -652,7 +652,7 @@ pub async fn login_save(
             return Err("条目已变化，请同步后再试".into());
         }
         if draft.login_reminder && unchanged_login(current, &e) {
-            session.registrations.retain(|r| r.id != id);
+            session.remove_registration(&id);
             drop(guard);
             hide(&window)?;
             return Ok(Value::Null);
@@ -693,7 +693,7 @@ pub async fn login_save(
     if let Some(s) = guard.as_mut()
         && s.registrations.iter().any(|r| r.id == id)
     {
-        s.registrations.retain(|r| r.id != id);
+        s.remove_registration(&id);
         let _ = window.emit_to("main", "vault-synced", &snapshot);
         let _ = window.emit_to("quick-access", "registration-saved", ());
     }

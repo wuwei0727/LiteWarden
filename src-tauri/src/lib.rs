@@ -2647,7 +2647,7 @@ async fn registration_draft(
         return Ok(None);
     };
     if remove {
-        session.registrations.remove(index);
+        session.remove_registration(&id);
         return Ok(None);
     }
     let draft = &session.registrations[index];
@@ -3624,6 +3624,8 @@ pub fn run() {
             set_global_hotkey,
             get_autotype_settings,
             set_autotype_settings,
+            #[cfg(windows)]
+            platform::windows::browser_popup::signup_preferences,
             #[cfg(windows)]
             platform::windows::browser_popup::popup_action,
             #[cfg(windows)]

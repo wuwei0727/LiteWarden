@@ -1,5 +1,5 @@
 # 需前台授权。先执行 cargo test -p litewarden --lib。仅使用虚构数据，不提交表单。
-param([ValidateRange(1, 5)][int]$Rounds = 1)
+param([ValidateRange(1, 5)][int]$Rounds = 1, [switch]$SignupOnly)
 $ErrorActionPreference = 'Stop'
 $session = "lw-forms-$([guid]::NewGuid().ToString('N'))"
 $test = Get-ChildItem "$PSScriptRoot\..\..\target\debug\deps\litewarden_lib-*.exe" |
@@ -19,21 +19,24 @@ $before = @(Get-FormWindows | ForEach-Object { $_.id })
 $oldHwnd = $env:LW_TEST_HWND
 $oldUrl = $env:LW_TEST_URL
 $forms = @{
+    signup = '<h1>Create account</h1><label>Email <input id=focus type=email></label><br><label>Username <input></label><br><label>New password <input type=password autocomplete=new-password></label><br><label>Confirm password <input type=password autocomplete=new-password></label>'
     single = '<h1>Two-factor authentication</h1><label>Authenticator code <input id=focus autocomplete=one-time-code></label>'
     six = '<h1>Two-factor authentication</h1><p>Enter the code from your authenticator app</p>' +
         ((1..6 | ForEach-Object { "<input id=d$_ style='width:40px;height:40px' aria-label='Digit $_ of 6' maxlength=1 inputmode=numeric>" }) -join ' ')
     change = '<h1>Change password</h1><label>Current password <input type=password autocomplete=current-password value=KeepMe></label><br><label>New password <input id=focus type=password autocomplete=new-password></label><br><label>Confirm new password <input type=password autocomplete=new-password></label>'
 }
+$forms['signup-name'] = $forms.signup.Replace('id=focus type=email', 'type=email').Replace('Username <input>', 'Username <input id=focus>')
 try {
     $profile = 'https://rsolomakhin.github.io/autofill/'
     Invoke-FormBrowser --headed open $profile | Out-Null
     $window = @(Get-FormWindows | Where-Object { $_.id -notin $before -and $_.title -match 'Autofill Smoke Test' })
     if ($window.Count -ne 1) { throw 'Cannot identify isolated Chrome' }
-    if (!$window[0].is_focused) { slipwing desktop focus-window --headed --window-id $window[0].id | Out-Null }
+    if (!$SignupOnly -and !$window[0].is_focused) { slipwing desktop focus-window --headed --window-id $window[0].id | Out-Null }
     $env:LW_TEST_HWND = $window[0].id.Substring(2)
     Invoke-FormBrowser network route 'https://lw-regression.test/*' --body '{}' | Out-Null
     foreach ($round in 1..$Rounds) {
-        foreach ($case in 'profile','single','six','change') {
+        foreach ($case in 'signup','signup-name','profile','single','six','change') {
+            if ($SignupOnly -and $case -notlike 'signup*') { continue }
             if ($case -eq 'profile') {
                 if ($round -gt 1) { continue }
                 $env:LW_TEST_URL = $profile
@@ -46,14 +49,28 @@ try {
                 if ((Invoke-FormBrowser get url) -ne $env:LW_TEST_URL) { throw 'Unexpected origin' }
                 $html = "<form aria-label='Test form'>$($forms[$case])</form>" | ConvertTo-Json -Compress
                 Invoke-FormBrowser eval "document.body.innerHTML=$html;document.title='LW form';true" | Out-Null
+                if ($case -like 'signup*') {
+                    # 模拟输入后出现校验提示，整张表单向下重排。
+                    Invoke-FormBrowser eval "document.forms[0].addEventListener('input',()=>document.forms[0].style.paddingTop='48px',{once:true});true" | Out-Null
+                }
                 $selector = if ($case -eq 'six') { '#d1' } else { '#focus' }
-                $check = if ($case -eq 'change') {
+                $check = if ($case -like 'signup*') {
+                    "Array.from(document.querySelectorAll('input'),e=>e.value).join('|')==='test@example.org|Fox123|Fixture-Only-42!|Fixture-Only-42!'"
+                } elseif ($case -eq 'change') {
                     "Array.from(document.querySelectorAll('input'),e=>e.value).join('|')==='KeepMe|Fixture-Only-42!|Fixture-Only-42!'"
                 } else { "Array.from(document.querySelectorAll('input'),e=>e.value).join('')==='123456'" }
             }
             Invoke-FormBrowser click $selector | Out-Null
+            if ($SignupOnly -and $round -eq 1 -and $case -eq 'signup') {
+                slipwing desktop focus-window --headed --window-id $window[0].id
+                if ($LASTEXITCODE) { throw 'Cannot focus isolated Chrome' }
+            }
             Start-Sleep -Milliseconds 500
             & $test.FullName isolated_browser_form --ignored --nocapture
+            if ($LASTEXITCODE -and $case -like 'signup*') {
+                Invoke-FormBrowser eval "Array.from(document.querySelectorAll('input'),e=>[e.value.length,document.activeElement===e])"
+                throw "Failed: $case"
+            }
             if ($LASTEXITCODE -or (Invoke-FormBrowser eval $check) -ne 'true') { throw "Failed: $case" }
             Write-Output "PASS $round $case"
         }

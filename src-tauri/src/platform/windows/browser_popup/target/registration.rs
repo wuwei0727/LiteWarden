@@ -391,6 +391,10 @@ impl Target {
     }
 
     pub(in super::super) fn signup_account(&self, uia: &IUIAutomation) -> Option<&'static str> {
+        if self.kind == Field::Identity(Kind::Phone) {
+            let context = self.registration_context();
+            return (signup(&context) && !recovery(&context) && !change(&context)).then_some("phone");
+        }
         if self.kind != Field::Username || protected_field(&self.field) {
             return None;
         }
@@ -1057,5 +1061,150 @@ mod tests {
             Some("newpassword")
         ));
         assert!(!registration_hint("", "confirmpassword", None));
+    }
+}
+
+impl Target {
+    // 只有明确同一个表单内的空白账号和注册密码才能组合填入。
+    fn bundle(
+        &self,
+        uia: &IUIAutomation,
+    ) -> Option<(Vec<(&'static str, IUIAutomationElement)>, Target)> {
+        if self.docs.len() != 1 || self.signup_account(uia)? == "phone" {
+            return None;
+        }
+        let scope = form(uia, &self.field)?;
+        let mut accounts = Vec::new();
+        let mut passwords = Vec::new();
+        for input in self.form_edits(uia)? {
+            if !same(uia, &scope, &form(uia, &input)?) {
+                return None;
+            }
+            if protected_field(&input) {
+                passwords.push(input);
+            } else if let Some(kind) = account_type(&compact(&input_hint(&input))) {
+                if accounts.iter().any(|(k, _)| *k == kind)
+                    || field_kind(&input) != Ok(Field::Username)
+                    || !Self::account_value(&input).ok()?.is_empty()
+                {
+                    return None;
+                }
+                accounts.push((kind, input));
+            }
+        }
+        if !accounts.iter().any(|(_, e)| same(uia, e, &self.field)) {
+            return None;
+        }
+        let mut next = self.clone();
+        next.field = passwords.first()?.clone();
+        next.kind = Field::Password;
+        next.pair = None;
+        next.paired_username = None;
+        next.verified_pair = None;
+        let group = next.detect_registration(uia).ok()??;
+        if group.old.is_some()
+            || !same(uia, &next.field, &group.first)
+            || passwords.len() != 1 + usize::from(group.confirm.is_some())
+            || passwords.iter().any(|e| {
+                !value_pattern(e)
+                    .is_some_and(|v| unsafe { v.CurrentValue() }.is_ok_and(|x| x.is_empty()))
+            })
+        {
+            return None;
+        }
+        next.registration = Some(group);
+        Some((accounts, next))
+    }
+
+    pub(in super::super) fn bundle_kind(&self, uia: &IUIAutomation) -> Option<String> {
+        let (accounts, _) = self.bundle(uia)?;
+        Some(
+            accounts
+                .iter()
+                .find(|(_, e)| !same(uia, e, &self.field))
+                .map_or("single", |(k, _)| *k)
+                .to_owned(),
+        )
+    }
+
+    pub(in super::super) fn start_bundle(
+        &self,
+        uia: &IUIAutomation,
+        kind: &str,
+        value: &str,
+        other: &str,
+    ) -> Option<Target> {
+        self.validate(uia).ok()?;
+        let (accounts, mut next) = self.bundle(uia)?;
+        if self.signup_account(uia)? != kind || accounts.len() != 1 + usize::from(!other.is_empty())
+        {
+            return None;
+        }
+        if accounts
+            .iter()
+            .any(|(k, _)| !super::super::signup::valid(k, if *k == kind { value } else { other }))
+        {
+            return None;
+        }
+        let scope = form(uia, &self.field)?;
+        // Chromium 的 SetValue 可能把焦点移动到刚写入的账号框。
+        // 只接受已经复核的同一组账号控件，不能接管用户切换到的其他字段。
+        let account_focus = || {
+            // 校验提示可使表单重排。这里按原控件写入，不依赖起始坐标。
+            if unsafe { GetForegroundWindow() } != self.hwnd || self.validate_source().is_err() {
+                return false;
+            }
+            unsafe { uia.GetFocusedElement() }.is_ok_and(|focused| {
+                accounts.iter().any(|(_, e)| same(uia, &focused, e))
+                    && self.same_documents(uia, &focused)
+                    && form(uia, &focused).is_some_and(|f| same(uia, &scope, &f))
+                    && unsafe { focused.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool())
+            })
+        };
+        for (k, input) in &accounts {
+            let text = if *k == kind { value } else { other };
+            if !account_focus()
+                || !self.same_documents(uia, input)
+                || !same(uia, &scope, &form(uia, input)?)
+                || !Self::account_value(input).ok()?.is_empty()
+            {
+                return None;
+            }
+            WritableInput::for_element(input)?.write(text)?;
+        }
+        // SetValue 返回时辅助功能树可能尚未同步，只等待读回，不重复写入。
+        for attempt in 0..6 {
+            if !account_focus() || !same(uia, &scope, &form(uia, &next.field)?) {
+                return None;
+            }
+            if accounts.iter().all(|(k, input)| {
+                Self::account_value(input).ok().as_deref()
+                    == Some(if *k == kind { value } else { other })
+            }) {
+                break;
+            }
+            if attempt == 5 {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        unsafe {
+            next.field.SetFocus().ok()?;
+        }
+        for _ in 0..5 {
+            if next.display_focus(uia) == Ok(None) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        next.refresh_display_rect(uia).ok()?;
+        let group = next.registration.as_ref()?;
+        for e in std::iter::once(&group.first).chain(&group.confirm) {
+            if !protected_field(e) || !unsafe { value_pattern(e)?.CurrentValue().ok()? }.is_empty()
+            {
+                return None;
+            }
+        }
+        Some(next)
     }
 }
