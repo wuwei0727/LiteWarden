@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { subscribe } from "@/lib/events";
 import {
   AlertCircle,
+  ArrowLeft,
   Check,
   CheckCircle2,
   Copy,
@@ -20,6 +21,7 @@ import {
   Trash2,
   User,
   Wand2,
+  ShieldAlert,
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -31,6 +33,7 @@ import type { GeneratorHistoryItem } from "@/components/GeneratorView";
 const CipherEditor = lazy(() =>
   import("@/components/CipherEditor").then((m) => ({ default: m.CipherEditor })),
 );
+const SecurityCenter = lazy(() => import("./SecurityCenter"));
 const GeneratorView = lazy(() =>
   import("@/components/GeneratorView").then((m) => ({ default: m.GeneratorView })),
 );
@@ -53,7 +56,7 @@ import {
   type VaultUri,
 } from "@/lib/tauri";
 
-type NavSection = "vault" | "generator" | "settings";
+type NavSection = "tools" | "vault" | "generator" | "settings";
 type VaultFilter =
   | { kind: "all" }
   | { kind: "favorites" }
@@ -143,6 +146,10 @@ export function VaultWorkspace({
   onLoggedOut,
 }: VaultWorkspaceProps) {
   const [section, setSection] = useState<NavSection>("vault");
+  const [securityReturn, setSecurityReturn] = useState("");
+  useEffect(() => {
+    if (section !== "vault") setSecurityReturn("");
+  }, [section]);
   const [filter, setFilter] = useState<VaultFilter>({ kind: "all" });
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -707,6 +714,21 @@ export function VaultWorkspace({
         <div className="border-t border-border/80 p-2 space-y-1 text-[13px]">
           <button
             type="button"
+            title="安全中心"
+            onClick={() => setSection("tools")}
+            className={`flex w-full items-center rounded-lg py-2 font-medium transition-colors cursor-pointer ${
+              sidebarCollapsed ? "justify-center px-0" : "gap-2 px-2"
+            } ${
+              section === "tools"
+                ? "bg-primary-soft text-primary ring-1 ring-inset ring-primary/15"
+                : "text-fg-muted hover:bg-surface-muted hover:text-fg"
+            }`}
+          >
+            <ShieldAlert className="h-4 w-4 shrink-0" />
+            {!sidebarCollapsed && <span className="truncate">安全中心</span>}
+          </button>
+          <button
+            type="button"
             title="生成器"
             onClick={() => setSection("generator")}
             className={`flex w-full items-center rounded-lg py-2 font-medium transition-colors cursor-pointer ${
@@ -786,6 +808,26 @@ export function VaultWorkspace({
 
       {/* 主内容区域 */}
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        {/* 从检查结果进入密码库时保留原列表、滚动位置和本次查询结果。 */}
+        {(section === "tools" || (section === "vault" && securityReturn)) && (
+          <div className={section === "tools" ? "flex min-w-0 flex-1" : "hidden"}>
+            <Suspense fallback={<SectionLoadingFallback />}>
+              <SecurityCenter
+                key={snapshot.profile.id + snapshot.profile.serverUrl}
+                snapshot={snapshot}
+                onView={(id, category) => {
+                  setSecurityReturn(category);
+                  setQuery("");
+                  setFilter({ kind: "all" });
+                  setSelectedId(id);
+                  setEditorState(null);
+                  setMobileDetailOpen(true);
+                  setSection("vault");
+                }}
+              />
+            </Suspense>
+          </div>
+        )}
         {section === "vault" ? (
           <>
             {/* 中间条目列表 */}
@@ -1018,6 +1060,14 @@ export function VaultWorkspace({
                 mobileDetailOpen ? "flex flex-col" : "hidden md:flex md:flex-col"
               }`}
             >
+              {securityReturn && !editorState && (
+                <button
+                  className="flex shrink-0 items-center gap-2 border-b border-border bg-surface px-4 py-2 text-sm text-primary hover:bg-primary-soft"
+                  onClick={() => setSection("tools")}
+                >
+                  <ArrowLeft size={16} />返回{securityReturn}列表
+                </button>
+              )}
               {editorState ? (
                 <Suspense fallback={<SectionLoadingFallback />}>
                   <CipherEditor
@@ -1076,7 +1126,7 @@ export function VaultWorkspace({
                   onSoftDelete={handleSoftDelete}
                   onRestore={handleRestore}
                   onPermanentDelete={handlePermanentDelete}
-                  onBackMobile={() => setMobileDetailOpen(false)}
+                  onBackMobile={() => securityReturn ? setSection("tools") : setMobileDetailOpen(false)}
                 />
               ) : (
                 <div className="flex h-full flex-col items-center justify-center p-8 text-center text-sm text-fg-subtle">
@@ -1086,7 +1136,7 @@ export function VaultWorkspace({
               )}
             </main>
           </>
-        ) : section === "generator" ? (
+        ) : section === "tools" ? null : section === "generator" ? (
           <main className="@container/tools min-w-0 flex-1 bg-bg">
             <Suspense fallback={<SectionLoadingFallback />}>
               <GeneratorView
@@ -1121,6 +1171,7 @@ export function VaultWorkspace({
         {(
           [
             { id: "vault" as const, label: "密码库", icon: ShieldCheck },
+            { id: "tools" as const, label: "安全", icon: ShieldAlert },
             { id: "generator" as const, label: "生成器", icon: Wand2 },
             { id: "settings" as const, label: "设置", icon: Settings },
           ] as const

@@ -1447,6 +1447,7 @@ pub struct CipherMutationResultDto {
 }
 
 struct AuthedWriteCtx {
+    session_id: Uuid,
     registration: Option<String>,
     client: BitwardenClient,
     meta: StoredAccountMeta,
@@ -1459,13 +1460,13 @@ async fn prepare_authed_write(state: &AppState) -> Result<AuthedWriteCtx, String
 }
 
 async fn prepare_write_for_draft(state: &AppState, draft: Option<&str>) -> Result<AuthedWriteCtx, String> {
-    let (mut meta, user_key, existing_access_token) = {
+    let (session_id, mut meta, user_key, existing_access_token) = {
         let guard = state.session.lock().await;
         let session = guard.as_ref().ok_or_else(|| "密码库处于锁定状态".to_string())?;
         if draft.is_some_and(|id| !session.registrations.iter().any(|r| r.id == id)) {
             return Err("草稿已失效".into());
         }
-        (session.meta.clone(), session.user_key.clone(), session.access_token.clone())
+        (session.session_id, session.meta.clone(), session.user_key.clone(), session.access_token.clone())
     };
 
     let endpoints = ServerEndpoints::from_input(&meta.server_url).map_err(|e| e.to_string())?;
@@ -1486,6 +1487,7 @@ async fn prepare_write_for_draft(state: &AppState, draft: Option<&str>) -> Resul
     };
 
     Ok(AuthedWriteCtx {
+        session_id,
         registration: draft.map(str::to_owned),
         client,
         meta,
@@ -1535,6 +1537,9 @@ async fn commit_raw_sync_mutation(
 
     // 保存浮窗发起请求后可能发生锁库或切换账号，旧响应不能写回新会话。
     let mut guard = state.session.lock().await;
+    if guard.as_ref().map(|s| s.session_id) != Some(ctx.session_id) {
+        return Err("解锁会话已变化，请重新同步确认结果".into());
+    }
     if let Some(id) = &ctx.registration
         && !guard.as_ref().is_some_and(|s| s.registrations.iter().any(|d| &d.id == id))
     {
@@ -1733,9 +1738,12 @@ pub async fn update_for_draft(
         .map_err(|e| e.to_string())?;
     if draft.is_some() {
         // 浮窗更新保留原密文和未知字段，仅替换密码、名称、分组，并可追加注册备用账号。
-        let password = encrypted.login.take().and_then(|l| l.password).ok_or("密码不能为空")?;
+        let changed = encrypted.login.take().ok_or("缺少登录信息")?;
+        let password = changed.password.ok_or("密码不能为空")?;
         encrypted.login = latest_existing.login;
-        encrypted.login.as_mut().ok_or("登录信息已变化")?.password = Some(password);
+        let login = encrypted.login.as_mut().ok_or("登录信息已变化")?;
+        login.password = Some(password);
+        login.extra = changed.extra;
         let extra = encrypted.fields.take();
         encrypted.fields = latest_existing.fields;
         if let Some(fields) = extra.filter(|v| !v.is_empty()) {
@@ -1769,6 +1777,9 @@ pub async fn update_for_draft(
     }
     commit_raw_sync_mutation(state, ctx, raw_sync).await
 }
+
+#[path = "vault_tools.rs"]
+pub mod vault_tools;
 
 pub async fn perform_toggle_cipher_favorite(
     state: &AppState,

@@ -3597,6 +3597,7 @@ pub fn run() {
             clear_pin,
             sync_vault,
             create_cipher,
+            state::vault_tools::password_history,
             update_cipher,
             toggle_cipher_favorite,
             soft_delete_cipher,

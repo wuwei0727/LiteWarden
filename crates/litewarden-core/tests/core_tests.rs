@@ -792,10 +792,12 @@ fn test_lossless_cipher_crud_preserves_unknown_fields_passkeys_and_cipher_key() 
     assert!(req_body.get("passwordHistory").is_some());
     assert!(req_body["login"]["fido2Credentials"].is_array());
     let updated_login = updated.login.as_ref().unwrap();
-    assert_eq!(
-        updated_login.extra.get("passwordRevisionDate"),
-        Some(&serde_json::json!("2026-06-01T00:00:00Z"))
-    );
+    let history = &updated.extra["passwordHistory"];
+    assert_eq!(history[0]["password"], existing.login.as_ref().unwrap().password.as_ref().unwrap().as_str());
+    assert_eq!(history[0]["lastUsedDate"], updated_login.extra["passwordRevisionDate"]);
+    assert_eq!(history[1]["password"], "2.old|hist|mac");
+    let again = encrypt_cipher_for_update(&updated, &update_input, &user_key).unwrap();
+    assert_eq!(&again.extra["passwordHistory"], history);
     // 原有 github.com URI 的 match_type=1 必须保留，桌面规则统一设为 Never(5)
     let updated_uris = updated_login.uris.as_ref().unwrap();
     assert_eq!(updated_uris.len(), 2);

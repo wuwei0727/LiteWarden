@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { emit } from "@tauri-apps/api/event";
 import QRCode from "qrcode";
@@ -286,6 +287,52 @@ interface CipherDetailProps {
   onBackMobile?: () => void;
 }
 
+function HistoryList({c}:{c:VaultCipher}) {
+  const [entries, setEntries] = useState<[string, string][]>();
+  const [shown, setShown] = useState(-1);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    invoke<[string, string][]>("password_history", { id: c.id, revision: c.revisionDate })
+      .then((result) => {
+        if (active) setEntries(result);
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [c.id, c.revisionDate]);
+  return (
+    <div className="mt-3 space-y-2">
+      <p className="text-xs text-fg-muted">最近 5 条历史密码，仅供查看。</p>
+      {!entries
+        ? failed
+          ? "读取失败，请同步后重试"
+          : "读取中…"
+        : !entries.length
+          ? "暂无历史记录"
+          : entries.slice(0,5).map(([time, pw], i) => (
+              <div key={i} className="rounded-lg bg-surface-muted p-2">
+                <div className="text-xs text-fg-muted">
+                  {time ? new Date(time).toLocaleString() : "时间未知"}
+                </div>
+                <div className="flex items-center gap-2">
+                  <code className="min-w-0 flex-1 break-all">{shown === i ? pw : "••••••••"}</code>
+                  <button
+                    aria-label={shown === i ? "隐藏密码" : "显示密码"}
+                    onClick={() => setShown(shown === i ? -1 : i)}
+                  >
+                    {shown === i ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </div>
+            ))}
+    </div>
+  );
+}
+
 export function CipherDetail({
   cipher,
   folderName,
@@ -304,6 +351,7 @@ export function CipherDetail({
   const [showPassword, setShowPassword] = useState(false);
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [historyId,setHistoryId]=useState<string|null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [mutating, setMutating] = useState(false);
   const [qrModal, setQrModal] = useState<{ label: string; text: string; dataUrl: string } | null>(
@@ -1414,6 +1462,17 @@ export function CipherDetail({
             setEditingRuleUri(null);
           }}
         />
+
+        {cipher.cipherType===1 && cipher.revisionDate && !cipher.organizationId && !cipher.deleted && (
+          <section className="rounded-xl border border-border bg-surface p-3 text-xs">
+            <button type="button" className="flex w-full justify-between text-fg-muted hover:text-primary"
+              aria-expanded={historyId===cipher.id}
+              onClick={()=>setHistoryId(historyId===cipher.id?null:cipher.id)}>
+              密码历史<span>{historyId===cipher.id?"收起":"查看"}</span>
+            </button>
+            {historyId===cipher.id && <HistoryList key={cipher.id+cipher.revisionDate} c={cipher}/>}
+          </section>
+        )}
 
         {/* 关联的 URI（去冗余嵌套卡片，清爽分割线 + 主域名高亮） */}
         {webUris.length > 0 && (

@@ -587,15 +587,16 @@ pub fn encrypt_cipher_for_update(
             extra: HashMap::new(),
         });
         next_login.username = encrypt_optional_str(input.username.as_deref(), key)?;
-        next_login.password = encrypt_optional_str(input.password.as_deref(), key)?;
+        let password = encrypt_optional_str(input.password.as_deref(), key)?;
         next_login.totp = encrypt_optional_str(input.totp_secret.as_deref(), key)?;
         next_login.uris = if new_raw_uris.is_empty() {
             None
         } else {
             Some(new_raw_uris)
         };
-        // fido2_credentials 与 login.extra 原封不动保留
+        // 保留通行密钥和额外字段，密码变化时更新修改时间
         updated.login = Some(next_login);
+        replace_login_password(&mut updated, password, key)?;
     } else if updated.cipher_type == 3 {
         updated.card = Some(encrypt_card(
             input.card.as_ref(),
@@ -676,4 +677,27 @@ pub fn build_cipher_update_request(raw: &RawCipher) -> serde_json::Value {
 
     body.insert("fields".into(), serde_json::json!(raw.fields));
     serde_json::Value::Object(body)
+}
+
+/// 旧密码保留原有密文，不随密码库快照分发。
+pub fn replace_login_password(raw: &mut RawCipher, next: Option<String>, key: &SymmetricKey) -> CoreResult<()> {
+    let login = raw.login.as_mut().ok_or_else(|| CoreError::Validation("缺少登录信息".into()))?;
+    let before = decrypt_optional(login.password.as_deref(), key)?.map(zeroize::Zeroizing::new);
+    let after = decrypt_optional(next.as_deref(), key)?.map(zeroize::Zeroizing::new);
+    if before == after {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    if let Some(old) = login.password.as_ref().filter(|_| before.is_some()) {
+        let history = raw.extra.entry("passwordHistory".to_owned()).or_default();
+        if history.is_null() {
+            *history = serde_json::json!([]);
+        }
+        let entries = history.as_array_mut().ok_or_else(|| CoreError::Validation("密码历史格式异常".into()))?;
+        entries.insert(0, serde_json::json!({"password":old, "lastUsedDate":now}));
+        entries.truncate(5);
+    }
+    login.extra.insert("passwordRevisionDate".into(), now.into());
+    login.password = next;
+    Ok(())
 }
