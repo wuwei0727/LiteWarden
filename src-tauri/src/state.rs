@@ -38,6 +38,7 @@ use crate::platform::windows::{dpapi, win_hello};
 
 // 只属于当前解锁会话，不进快照、数据库、生成历史或诊断日志。
 pub struct RegistrationDraft {
+    pub alternate: Option<String>,
     pub id: String,
     pub site: String,
     pub username: String,
@@ -1731,11 +1732,15 @@ pub async fn update_for_draft(
     let mut encrypted = encrypt_cipher_for_update(&latest_existing, &input, &ctx.user_key)
         .map_err(|e| e.to_string())?;
     if draft.is_some() {
-        // 浮窗更新只替换密码、名称和分组，其余密文和未知字段原样保留。
+        // 浮窗更新保留原密文和未知字段，仅替换密码、名称、分组，并可追加注册备用账号。
         let password = encrypted.login.take().and_then(|l| l.password).ok_or("密码不能为空")?;
         encrypted.login = latest_existing.login;
         encrypted.login.as_mut().ok_or("登录信息已变化")?.password = Some(password);
+        let extra = encrypted.fields.take();
         encrypted.fields = latest_existing.fields;
+        if let Some(fields) = extra.filter(|v| !v.is_empty()) {
+            encrypted.fields.get_or_insert_with(Vec::new).extend(fields);
+        }
         encrypted.notes = latest_existing.notes;
         encrypted.favorite = latest_existing.favorite;
     }

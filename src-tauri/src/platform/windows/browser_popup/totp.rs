@@ -244,8 +244,8 @@ fn auto_code(kind: Match, related_login: bool, enabled: bool, strong: bool) -> b
     kind == Match::Direct && !related_login && enabled && strong
 }
 
-const PROBES_MS: [u64; 12] = [
-    350, 800, 1500, 2500, 4000, 6000, 9000, 13000, 18000, 24000, 32000, 45000,
+const PROBES_MS: [u64; 15] = [
+    350, 800, 1500, 2500, 4000, 6000, 9000, 13000, 18000, 24000, 32000, 45000, 60000, 75000, 87000,
 ];
 
 fn pause_for_window(next: Field, elapsed: Duration) -> bool {
@@ -1707,7 +1707,7 @@ mod tests {
             (13000, true),
             (20000, true),
             (45000, true),
-            (46000, false),
+            (46000, false), (60000, true), (76000, true), (87000, true), (90000, false),
         ] {
             assert_eq!(probe_due(&mut cursor, Duration::from_millis(ms)), expected);
         }

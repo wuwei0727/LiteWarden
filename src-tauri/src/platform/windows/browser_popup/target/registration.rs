@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(in super::super) struct Registration {
+    split_new: bool,
     old: Option<IUIAutomationElement>,
     first: IUIAutomationElement,
     confirm: Option<IUIAutomationElement>,
@@ -135,6 +136,19 @@ enum Purpose {
 }
 
 // 账号配对、直接点击密码框和写入复核共用相同规则。不读取字段值。
+fn split_change(context: &str, hint: &str, second: Option<&str>) -> Option<bool> {
+    if !has(context, &["changepassword", "passwordchange", "updatepassword", "修改密码", "更改密码", "更新密码"])
+        || recovery(context) || signup(context) || has(context, &["reset", "重置"]) {
+        return None;
+    }
+    if second.is_none() && (current(hint) || has(hint, &["oldpassword", "旧密码", "原密码"]))
+        && !has(hint, &["newpassword", "新密码"]) {
+        return Some(false);
+    }
+    (has(hint, &["newpassword", "新密码"]) && !confirm(hint) && !current(hint)
+        && !change(hint) && second.is_none_or(confirm)).then_some(true)
+}
+
 fn purpose(
     context: &str,
     first: &str,
@@ -315,6 +329,7 @@ fn form(uia: &IUIAutomation, field: &IUIAutomationElement) -> Option<IUIAutomati
 
 impl Registration {
     fn same_old(&self, uia: &IUIAutomation, other: &Self) -> bool {
+        if self.split_new != other.split_new { return false; }
         match (&self.old, &other.old) {
             (None, None) => true,
             (Some(a), Some(b)) => same(uia, a, b),
@@ -531,8 +546,15 @@ impl Target {
                 })
     }
 
+    pub(in super::super) fn continues_change(&self, old: &Target) -> bool {
+        self.registration.as_ref().is_some_and(|r| r.split_new)
+            && old.registration.as_ref().is_some_and(|r| r.old.is_some())
+            && self.hwnd == old.hwnd && self.page.origin() == old.page.origin()
+            && old.input_page.origin() == self.page.origin()
+    }
+
     pub(in super::super) fn changing(&self) -> bool {
-        self.registration.as_ref().is_some_and(|r| r.old.is_some())
+        self.registration.as_ref().is_some_and(|r| r.old.is_some() || r.split_new)
     }
 
     pub(in super::super) fn old_field(&self, uia: &IUIAutomation) -> bool {
@@ -647,6 +669,14 @@ impl Target {
         let account = edits
             .windows(2)
             .any(|pair| same(uia, &pair[1], first) && field_kind(&pair[0]) == Ok(Field::Username));
+        let step = if old.is_none() && !revealed && !account && self.page.origin() == self.input_page.origin()
+            && self.page.scheme() == "https" {
+            split_change(&context, &a, b.as_deref())
+        } else { None };
+        if step == Some(false) {
+            if !eligible(first) { return Err("旧密码框不可写"); }
+            return Ok(Some(Registration { split_new: false, old: Some((*first).clone()), first: (*first).clone(), confirm: None }));
+        }
         if revealed && old.is_none() && second.is_none() {
             if !single_revealed_signup(&context, &a, known && !self.changing()) {
                 if account && self.verified_reveal(uia, first) {
@@ -656,7 +686,7 @@ impl Target {
                 return Err("明文密码框缺少原登录控件配对或明确注册信息");
             }
         } else if old.is_none()
-            && purpose(&context, &a, b.as_deref(), account, known)? == Purpose::Login
+            && step.is_none() && purpose(&context, &a, b.as_deref(), account, known)? == Purpose::Login
         {
             return Ok(None);
         }
@@ -680,6 +710,7 @@ impl Target {
             }
         }
         Ok(Some(Registration {
+            split_new: step == Some(true),
             old,
             first: (*first).clone(),
             confirm: second.cloned(),
@@ -699,7 +730,12 @@ impl Target {
 
     // 只在用户主动填入或保存时读取明确标为邮箱或账号的普通输入框。
     pub(in super::super) fn registration_username(&self, uia: &IUIAutomation) -> String {
+        self.registration_accounts(uia).0
+    }
+
+    pub(in super::super) fn registration_accounts(&self, uia: &IUIAutomation) -> (String, Option<String>) {
         let mut best = None;
+        let mut names = std::collections::BTreeSet::new();
         for input in self.form_edits(uia).unwrap_or_default() {
             if protected_field(&input) || field_label(&input) != Label::Other {
                 continue;
@@ -713,6 +749,9 @@ impl Target {
             if let Some(raw) = value_pattern(&input).and_then(|p| unsafe { p.CurrentValue().ok() })
             {
                 let value = raw.to_string().trim().to_owned();
+                if account_type(&hint) == Some("name") && super::super::signup::valid("name", &value) {
+                    names.insert(value.clone());
+                }
                 if !value.is_empty()
                     && value.len() <= 320
                     && best.as_ref().is_none_or(|(s, _)| score > *s)
@@ -721,7 +760,10 @@ impl Target {
                 }
             }
         }
-        best.map(|(_, value)| value).unwrap_or_default()
+        match best {
+            Some((2, email)) if names.len() == 1 && !names.contains(&email) => (email, names.pop_first()),
+            other => (other.map(|(_, value)| value).unwrap_or_default(), None),
+        }
     }
 
     // 校验提示可能引发重排或重建确认框。只在原文档的同一组新密码框内恢复。
@@ -906,6 +948,16 @@ mod tests {
     }
 
     #[test]
+    fn split_change_requires_explicit_context_and_roles() {
+        assert_eq!(split_change("changepassword", "currentpassword", None), Some(false));
+        assert_eq!(split_change("修改密码", "新密码", Some("确认新密码")), Some(true));
+        for ctx in ["login", "resetpassword", "signup", ""] {
+            assert_eq!(split_change(ctx, "newpassword", None), None);
+        }
+        assert_eq!(split_change("changepassword", "password", None), None);
+    }
+
+    #[test]
     fn changes_require_explicit_roles_in_order() {
         let check =
             |names: &[&str]| change_fields(&names.iter().map(|s| compact(s)).collect::<Vec<_>>());
@@ -1070,13 +1122,15 @@ impl Target {
         &self,
         uia: &IUIAutomation,
     ) -> Option<(Vec<(&'static str, IUIAutomationElement)>, Target)> {
-        if self.docs.len() != 1 || self.signup_account(uia)? == "phone" {
+        if self.docs.len() != 1 {
             return None;
         }
+        let inputs = self.form_edits(uia)?;
+        if inputs.len() < 2 || !inputs.iter().any(protected_field) { return None; }
         let scope = form(uia, &self.field)?;
         let mut accounts = Vec::new();
         let mut passwords = Vec::new();
-        for input in self.form_edits(uia)? {
+        for input in inputs {
             if !same(uia, &scope, &form(uia, &input)?) {
                 return None;
             }
@@ -1136,7 +1190,7 @@ impl Target {
     ) -> Option<Target> {
         self.validate(uia).ok()?;
         let (accounts, mut next) = self.bundle(uia)?;
-        if self.signup_account(uia)? != kind || accounts.len() != 1 + usize::from(!other.is_empty())
+        if kind == "phone" || self.signup_account(uia)? != kind || accounts.len() != 1 + usize::from(!other.is_empty())
         {
             return None;
         }

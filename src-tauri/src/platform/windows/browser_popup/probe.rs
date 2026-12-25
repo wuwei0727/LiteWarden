@@ -92,6 +92,28 @@ pub(super) fn check() -> Result<(), &'static str> {
     })
 }
 
+// 已核验来源和焦点后，只为慢速账号表单留出少量匹配时间，保留原焦点事件序号。
+pub(super) fn account_stage() -> Result<(), &'static str> {
+    check()?;
+    if let Some(ticket) = ACTIVE.get() {
+        let extra = ticket.start.elapsed().saturating_sub(Duration::from_millis(600))
+            .min(Duration::from_millis(350));
+        ACTIVE.set(Some(Ticket { start: ticket.start + extra, ..ticket }));
+    }
+    Ok(())
+}
+
+#[test]
+fn slow_account_keeps_a_hard_deadline() {
+    let start = Instant::now() - Duration::from_millis(850);
+    ACTIVE.set(Some(Ticket { epoch: epoch(), start }));
+    account_stage().unwrap();
+    let ticket = ACTIVE.take().unwrap();
+    assert!(ticket.check(ticket.epoch, start + Duration::from_millis(1066)).is_ok());
+    assert_eq!(ticket.check(ticket.epoch, start + Duration::from_millis(1350)), Err(TIMEOUT));
+    assert_eq!(ticket.check(ticket.epoch + 1, start + LIMIT), Err(STALE));
+}
+
 // 原窗口和焦点仍有效时，为验证码分格扫描单独计时。
 pub(super) fn begin_code_stage() -> Result<(), &'static str> {
     check()?;

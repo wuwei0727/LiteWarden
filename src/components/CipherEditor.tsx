@@ -108,6 +108,7 @@ interface CipherEditorProps {
   initialCipher?: VaultCipher | null;
   initialName?: string;
   initialUsername?: string;
+  signupAccounts?: [string, string] | null;
   initialPassword?: string;
   initialUris?: string[];
   /** 仅快捷新增传入。空字符串表示暂时没有可关联的外部窗口。 */
@@ -124,6 +125,7 @@ export function CipherEditor({
   initialCipher,
   initialName,
   initialUsername,
+  signupAccounts,
   initialPassword,
   initialUris,
   quickTargetUri,
@@ -619,7 +621,10 @@ export function CipherEditor({
       notes: notes.trim() ? notes : null,
       uris: mergedUris,
       uriEntries: cipherType === 1 ? mergedUriEntries : null,
-      fields: fields
+      fields: [...fields, ...(cipherType === 1 && signupAccounts?.includes(username.trim()) ? [{
+        name: username.trim() === signupAccounts[0] ? "注册用户名" : "注册邮箱",
+        value: signupAccounts[username.trim() === signupAccounts[0] ? 1 : 0], fieldType: 0,
+      }] : [])]
         .map((f) => ({ ...f, name: f.name.trim() }))
         .filter((f) => f.name || f.value),
       card: cardPayload,
@@ -1160,6 +1165,14 @@ export function CipherEditor({
                   onChange={(e) => setUsername(e.target.value)}
                   className="font-mono"
                 />
+                {signupAccounts && <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {signupAccounts.map((value, i) => <button type="button" key={value}
+                    onClick={() => setUsername(value)} aria-pressed={username === value}
+                    className="rounded-md border px-2 py-1 aria-pressed:bg-primary-soft">
+                    {i ? "用户名" : "邮箱"}登录
+                  </button>)}
+                  {signupAccounts.includes(username) && <span className="break-all text-fg-muted">同时保存 · {signupAccounts.find(v => v !== username)}</span>}
+                </div>}
                 {usernameGenError && (
                   <p className="text-[11px] text-red-500">{usernameGenError}</p>
                 )}

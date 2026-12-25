@@ -41,6 +41,9 @@ fn request_app_exit(app: &tauri::AppHandle) {
 fn schedule_memory_trim(app: &tauri::AppHandle) {
     #[cfg(windows)]
     {
+        for label in ["main", "quick-access"] {
+            if let Some(w) = app.get_webview_window(label) { platform::windows::webview_memory::defer(&w); }
+        }
         let handle = app.clone();
         let revision = TRIM_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
         tauri::async_runtime::spawn(async move {
@@ -55,7 +58,9 @@ fn schedule_memory_trim(app: &tauri::AppHandle) {
                 .get_webview_window("quick-access")
                 .and_then(|w| w.is_visible().ok())
                 .unwrap_or(false);
-            if !main_visible && !qa_visible {
+            let panel_visible = ["autofill-popup", "login-save"].iter().any(|label|
+                handle.get_webview_window(label).is_some_and(|w| w.is_visible().unwrap_or(true)));
+            if !main_visible && !qa_visible && !panel_visible {
                 let _ = tokio::task::spawn_blocking(|| {
                     platform::windows::window_probe::trim_process_tree_memory();
                 })
@@ -81,6 +86,8 @@ fn present_quick_access_window(
         platform::windows::browser_popup::quick::opening(hwnd.0 as isize);
     }
     mark_qa_opened_now();
+    #[cfg(windows)]
+    platform::windows::webview_memory::wake(qa);
     if !state.mark_qa_positioned() {
         let _ = qa.center();
     }
@@ -2621,6 +2628,7 @@ fn set_autotype_settings(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RegistrationReview {
+    signup_accounts: Option<[String; 2]>,
     name: String,
     uri: String,
     username: String,
@@ -2653,6 +2661,8 @@ async fn registration_draft(
     let draft = &session.registrations[index];
     let edit = draft.edit.as_ref();
     Ok(Some(RegistrationReview {
+        signup_accounts: draft.alternate.as_ref().filter(|_| edit.is_none_or(|e| e.uri == format!("https://{}", draft.site)))
+            .map(|name| [draft.username.clone(), name.clone()]),
         name: edit.map_or_else(|| draft.site.clone(), |e| e.name.clone()),
         uri: edit.map_or_else(|| format!("https://{}", draft.site), |e| e.uri.clone()),
         username: edit.map_or_else(|| draft.username.clone(), |e| e.username.clone()),
@@ -3307,6 +3317,18 @@ pub fn run() {
                     });
             }
 
+            #[cfg(windows)]
+            for label in ["main", "quick-access"] {
+                if let Some(w) = app.get_webview_window(label) {
+                    let tracked = w.clone();
+                    platform::windows::webview_memory::defer(&w);
+                    w.on_window_event(move |event| match event {
+                        WindowEvent::Focused(true) => platform::windows::webview_memory::wake(&tracked),
+                        WindowEvent::Focused(false) => platform::windows::webview_memory::defer(&tracked),
+                        _ => {}
+                    });
+                }
+            }
             if let Some(window) = app.get_webview_window("main") {
                 if start_minimized {
                     let _ = window.hide();
@@ -3626,6 +3648,8 @@ pub fn run() {
             set_autotype_settings,
             #[cfg(windows)]
             platform::windows::browser_popup::signup_preferences,
+            #[cfg(windows)]
+            platform::windows::browser_popup::autofill_diagnostics,
             #[cfg(windows)]
             platform::windows::browser_popup::popup_action,
             #[cfg(windows)]

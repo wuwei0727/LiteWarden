@@ -100,6 +100,7 @@ impl Signup {
         }
         let id = uuid::Uuid::new_v4().to_string();
         drafts.push(RegistrationDraft {
+            alternate: None,
             id: id.clone(),
             site,
             username,
@@ -128,6 +129,13 @@ impl Signup {
     }
 }
 
+pub(super) fn alternate_account(session: &crate::state::UnlockedSession, target: &Target, user: &str, alias: Option<String>) -> Option<String> {
+    if target.changing() || !valid("email", user) { return None; }
+    alias.or_else(|| session.signup_flow.as_ref()
+        .filter(|f| f.matches(target) && f.email == user && valid("name", &f.name))
+        .map(|f| f.name.clone())).filter(|name| name != user)
+}
+
 // 首格写入成功才替换原草稿。确认框失败时重试必须使用同一个新密码。
 fn write_first(
     draft: &mut RegistrationDraft,
@@ -153,15 +161,16 @@ impl Popup {
         &self,
         uia: &IUIAutomation,
         session: &crate::state::UnlockedSession,
-        source: Option<&(Target, String, uuid::Uuid)>,
+        source: Option<&(Target, String, uuid::Uuid, std::time::Instant)>,
         mut username: String,
     ) -> String {
         if username.is_empty() && !self.target.changing()
             && let Some(f) = session.signup_flow.as_ref().filter(|f| f.matches(&self.target)) {
             return f.primary().to_owned();
         }
-        let selected = source.filter(|(old, _, _)| {
-            self.target.changing() && self.target.same_registration(uia, old)
+        let selected = source.filter(|(old, _, _, started)| {
+            self.target.changing() && (self.target.same_registration(uia, old) ||
+                (started.elapsed().as_secs() < 180 && self.target.continues_change(old)))
         });
         if self.target.changing() {
             let mut candidates = session.snapshot.ciphers.iter().filter(|c| {
@@ -170,8 +179,8 @@ impl Popup {
                     && self.target.match_kind(c, "") == Some(Match::Direct)
                     && c.username.as_ref().is_some_and(|v| !v.is_empty())
             });
-            let chosen = if let Some((_, id, _)) =
-                selected.filter(|(_, _, sid)| *sid == session.session_id)
+            let chosen = if let Some((_, id, _, _)) =
+                selected.filter(|(_, _, sid, _)| *sid == session.session_id)
             {
                 candidates.find(|c| &c.id == id)
             } else {
@@ -189,14 +198,14 @@ impl Popup {
         &mut self,
         state: &AppState,
         uia: &IUIAutomation,
-        source: Option<&(Target, String, uuid::Uuid)>,
+        source: Option<&(Target, String, uuid::Uuid, std::time::Instant)>,
         renew: Option<PasswordOptions>,
     ) -> Option<()> {
         self.validate(state, uia).ok()?;
         if self.target.registration.is_none() || !self.settings.password {
             return None;
         }
-        let username = self.target.registration_username(uia);
+        let (username, alias) = self.target.registration_accounts(uia);
         let first = self.target.registration_input(uia, false)?;
         let mut guard = state.session.try_lock().ok()?;
         let session = guard.as_mut()?;
@@ -208,11 +217,13 @@ impl Popup {
             }
         }
         let username = self.resolve_username(uia, session, source, username);
+        let alternate = alternate_account(session, &self.target, &username, alias);
         let draft = self.signup.prepare(
             &mut session.registrations,
             site_label(&self.target.input_page),
             username,
         )?;
+        if alternate.is_some() { draft.alternate = alternate; }
         self.signup.settings_open = false;
         let replacing = renew.is_some();
         let filled = write_first(draft, renew.map(Signup::candidate), |secret| {

@@ -1,5 +1,5 @@
 # 需前台授权。先执行 cargo test -p litewarden --lib。仅使用虚构数据，不提交表单。
-param([ValidateRange(1, 5)][int]$Rounds = 1, [switch]$SignupOnly)
+param([ValidateRange(1, 5)][int]$Rounds = 1, [switch]$SignupOnly, [switch]$RegionOnly)
 $ErrorActionPreference = 'Stop'
 $session = "lw-forms-$([guid]::NewGuid().ToString('N'))"
 $test = Get-ChildItem "$PSScriptRoot\..\..\target\debug\deps\litewarden_lib-*.exe" |
@@ -20,6 +20,9 @@ $oldHwnd = $env:LW_TEST_HWND
 $oldUrl = $env:LW_TEST_URL
 $forms = @{
     signup = '<h1>Create account</h1><label>Email <input id=focus type=email></label><br><label>Username <input></label><br><label>New password <input type=password autocomplete=new-password></label><br><label>Confirm password <input type=password autocomplete=new-password></label>'
+    region = '<label>Zip <input id=focus></label><br><label>Country <select><option value="">Select country</option><option>Canada</option><option>France</option></select></label><label>Province <select><option>Select state</option><option>Ontario</option></select></label><label>City <select><option>Select city</option><option>Toronto</option></select></label>'
+    'changepassword-old' = '<label>Current password <input type=password id=focus autocomplete=current-password></label>'
+    'changepassword-new' = '<label>New password <input type=password id=focus autocomplete=new-password></label><br><label>Confirm new password <input type=password autocomplete=new-password></label>'
     single = '<h1>Two-factor authentication</h1><label>Authenticator code <input id=focus autocomplete=one-time-code></label>'
     six = '<h1>Two-factor authentication</h1><p>Enter the code from your authenticator app</p>' +
         ((1..6 | ForEach-Object { "<input id=d$_ style='width:40px;height:40px' aria-label='Digit $_ of 6' maxlength=1 inputmode=numeric>" }) -join ' ')
@@ -35,10 +38,13 @@ try {
     $env:LW_TEST_HWND = $window[0].id.Substring(2)
     Invoke-FormBrowser network route 'https://lw-regression.test/*' --body '{}' | Out-Null
     foreach ($round in 1..$Rounds) {
-        foreach ($case in 'signup','signup-name','profile','single','six','change') {
+        foreach ($case in 'signup','signup-name','profile','single','six','change','changepassword-old','changepassword-new','region') {
+            if ($RegionOnly -and $case -ne 'region') { continue }
             if ($SignupOnly -and $case -notlike 'signup*') { continue }
             if ($case -eq 'profile') {
                 if ($round -gt 1) { continue }
+                Invoke-FormBrowser open $profile | Out-Null
+                if ((Invoke-FormBrowser get url) -ne $profile) { throw 'Unexpected profile origin' }
                 $env:LW_TEST_URL = $profile
                 Invoke-FormBrowser fill '#form1 input[name=company]' KeepMe | Out-Null
                 $selector = '#form1 input[name=city]'
@@ -56,6 +62,12 @@ try {
                 $selector = if ($case -eq 'six') { '#d1' } else { '#focus' }
                 $check = if ($case -like 'signup*') {
                     "Array.from(document.querySelectorAll('input'),e=>e.value).join('|')==='test@example.org|Fox123|Fixture-Only-42!|Fixture-Only-42!'"
+                } elseif ($case -eq 'region') {
+                    "Array.from(document.querySelectorAll('input,select'), e=>e.value).join('|')==='12345|Canada|Ontario|Toronto'"
+                } elseif ($case -eq 'changepassword-old') {
+                    "document.querySelector('input').value==='Test-Old-Only'"
+                } elseif ($case -eq 'changepassword-new') {
+                    "Array.from(document.querySelectorAll('input'),e=>e.value).join('|')==='Fixture-Only-42!|Fixture-Only-42!'"
                 } elseif ($case -eq 'change') {
                     "Array.from(document.querySelectorAll('input'),e=>e.value).join('|')==='KeepMe|Fixture-Only-42!|Fixture-Only-42!'"
                 } else { "Array.from(document.querySelectorAll('input'),e=>e.value).join('')==='123456'" }

@@ -422,6 +422,7 @@ impl Popup {
         let mut profile = None;
         let mut accounts = None;
         let mut rows = Vec::new();
+        if target.kind == Field::Username { probe::account_stage()?; }
         trace.stage("历史排序")?;
         let (title, usage) = search::Usage::for_popup(app, &target);
         trace.stage("匹配条目")?;
@@ -967,6 +968,9 @@ fn show_panel(
     let gap = scale(8);
     let place = |w, h| layout.position(work, w, h, gap, scale(224));
     let hwnd = HWND(window.hwnd().ok()?.0);
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        super::webview_memory::wake(window);
+    }
     let anchored = if expanded {
         let mut previous = RECT::default();
         unsafe {
@@ -1059,6 +1063,7 @@ fn hide_panel(window: &WebviewWindow, expanded: bool) {
         let _ = window.set_focusable(false);
     }
     let _ = window.emit_to(LABEL, EVENT, ());
+    super::webview_memory::defer(window);
 }
 
 fn resume_code_after_quick(paused: &mut bool, suppressed: bool, waiting: bool) -> bool {
@@ -1282,7 +1287,7 @@ fn listen(
     let mut parked = Vec::new();
     let mut save_was_active = false;
     let mut manual: Option<save::ManualReminder> = None;
-    let mut change_source: Option<(Target, String, uuid::Uuid)> = None;
+    let mut change_source: Option<(Target, String, uuid::Uuid, Instant)> = None;
     let mut previous: Vec<(Target, String)> = Vec::new();
     // 显隐切换可能发生在生成草稿之前，只短暂保留最近一个已识别的单格注册控件。
     let mut masked_login: Option<(Instant, Target)> = None;
@@ -1681,7 +1686,7 @@ fn listen(
                     continue;
                 }
                 let owner = p.target.hwnd.0 as isize;
-                let username = p.target.registration_username(&uia);
+                let (username, alias) = p.target.registration_accounts(&uia);
                 let site = site_label(&p.target.input_page);
                 let Ok(mut guard) = state.session.try_lock() else {
                     continue;
@@ -1692,7 +1697,9 @@ fn listen(
                 let username = p.resolve_username(&uia, session, change_source.as_ref(), username);
                 let draft = uuid::Uuid::new_v4().to_string();
                 manual = None;
+                let alternate = signup::alternate_account(session, &p.target, &username, alias);
                 session.registrations.push(crate::state::RegistrationDraft {
+                    alternate,
                     id: draft.clone(),
                     site,
                     username,
@@ -1927,7 +1934,7 @@ fn listen(
                         .rev()
                         .find(|(old, _)| old.contains_account(&uia, &p.target))
                     {
-                        let username = old.registration_username(&uia);
+                        let (username, alternate) = old.registration_accounts(&uia);
                         if !username.is_empty()
                             && let Ok(mut guard) = state.session.try_lock()
                             && let Some(session) = guard.as_mut()
@@ -1937,6 +1944,7 @@ fn listen(
                                 .find(|d| &d.id == draft_id && d.edit.is_none())
                         {
                             draft.username = username;
+                            draft.alternate = alternate;
                         }
                     }
                     state.touch_activity();
@@ -2049,7 +2057,7 @@ fn listen(
                                 Some((
                                     p.target.clone(),
                                     p.data.rows.get(i)?.cipher_id.clone(),
-                                    g.as_ref()?.session_id,
+                                    g.as_ref()?.session_id, Instant::now(),
                                 ))
                             });
                         } else if p.data.mode != "identity" {
@@ -2368,7 +2376,6 @@ pub fn start(app: AppHandle) {
     if SENDER.set(tx).is_err() {
         return;
     }
-    save::init(&app);
     let window =
         WebviewWindowBuilder::new(&app, LABEL, tauri::WebviewUrl::App("index.html".into()))
             .title("LiteWarden 账号建议")
@@ -2385,6 +2392,7 @@ pub fn start(app: AppHandle) {
         crate::diag_log::warn("browser-popup", "无法创建账号建议窗口");
         return;
     };
+    super::webview_memory::defer(&window);
     std::thread::spawn(move || unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
             return;
@@ -2661,6 +2669,67 @@ mod tests {
         assert_eq!(saved.excluded_hosts, ["login.example.org"]);
         std::fs::remove_file(path).unwrap();
     }
+}
+
+#[tauri::command]
+pub async fn autofill_diagnostics(window: WebviewWindow) -> Result<Vec<(String, &'static str, &'static str)>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if window.label() != "main" { return Err("仅限主窗口".into()); }
+    let mut file = std::fs::File::open(crate::diag_log::main_log_path()).map_err(|_| "暂无日志")?;
+    let size = file.metadata().map_err(|_| "无法获取日志大小")?.len();
+    let start = size.saturating_sub(128 * 1024);
+    file.seek(SeekFrom::Start(start)).map_err(|_| "无法定位日志")?;
+    let mut bytes = Vec::new();
+    file.take(size - start).read_to_end(&mut bytes).map_err(|_| "无法读取日志")?;
+    Ok(diagnostic_events(&String::from_utf8_lossy(&bytes)))
+}
+
+fn diagnostic_events(log: &str) -> Vec<(String, &'static str, &'static str)> {
+    let rules = [
+        ("动态码中止", "动态码填入中断", "检查是否出现系统验证窗口，回到原页面核对已填位数。"),
+        ("站点在排除列表中", "本站已排除", "检查浏览器自动填充的站点排除设置。"),
+        ("密码库已锁定", "密码库锁定", "解锁后重新聚焦输入框。"),
+        ("账号框建议已关闭", "账号建议已关闭", "检查浏览器账号建议开关。"),
+        ("密码框建议已关闭", "密码建议已关闭", "检查浏览器密码建议开关。"),
+        ("同账号有多个动态码", "存在多个动态码", "核对账号后手动选择。"),
+        ("独立条目密码不同或为空", "动态码条目与登录不一致", "核对两个条目，确认无误后手动绑定。"),
+        ("没有有效登录关联", "未关联本次登录", "从登录页重新选择账号，或手动选择动态码。"),
+        ("动态码续填取消", "登录关联已失效", "确认没有切换站点、密码库或超时。"),
+        ("自动设置=false", "自动续填已关闭", "在浏览器建议设置中开启动态码自动填充。"),
+        ("验证器标识=false", "验证器用途不明确", "确认网站需要验证器动态码后，手动选择。"),
+        ("自动待填=false", "动态码需要手选", "确认本次登录使用了已绑定动态码的账号，检查是否有多个匹配。"),
+        ("等待换码", "等待下一轮动态码", "本周期已发送过，请等待换码。"),
+        ("已自动填入动态码", "动态码已自动填入", "请在网页确认验证结果。"),
+        ("已点选填入动态码", "动态码已手动填入", "请在网页确认验证结果。"),
+        ("未弹出，识别超时", "识别超时", "等待自动重试。若后续没有显示记录，请重新聚焦输入框。"),
+        ("未弹出，检测期间焦点已更新", "焦点发生变化", "请让目标窗口保持在前台。"),
+        ("未弹出，刚填充或关闭", "重复提示已抑制", "若需重新填入，请稍后重新聚焦。"),
+        ("未识别为登录账号或密码框", "字段用途不明确", "确认字段用途，或使用快捷填充。"),
+        ("未弹出，焦点不是标准编辑框", "未定位到输入框", "点击可编辑的账号或密码框。"),
+        ("填充失败", "填充被中止", "重新核对来源、窗口权限及输入焦点。"),
+        ("已显示，模式=register", "密码建议已显示", "选择建议后核对实际填入结果。"),
+        ("已显示，模式=", "建议已显示", "若看不到浮窗，请检查前台窗口是否变化。"),
+    ];
+    let mut rows = Vec::new();
+    for line in log.lines().rev() {
+        if !line.contains("[browser-popup]") && !line.contains("[desktop-popup]") { continue; }
+        let Some(stamp) = line.get(1..20).filter(|s| s.bytes().all(|b| b.is_ascii_digit() || b"- :".contains(&b))) else { continue };
+        if let Some(&(_, status, tip)) = rules.iter().find(|(key, ..)| line.contains(key)) {
+            if rows.last().is_some_and(|(_, prev, _)| *prev == status) { continue; }
+            rows.push((stamp.to_owned(), status, tip));
+            if rows.len() == 20 { break; }
+        }
+    }
+    rows
+}
+
+#[test]
+fn diagnostics_only_returns_fixed_descriptions() {
+    let log = "[2026-12-25 10:10:00.000] [INFO] [browser-popup] 站点=private.test 未弹出，识别超时";
+    let events = diagnostic_events(&format!("{log}\n{log}"));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1, "识别超时");
+    assert!(!format!("{events:?}").contains("private"));
 }
 
 #[tauri::command]

@@ -5,7 +5,7 @@ import { Check, Eye, EyeOff, Folder, LoaderCircle, Pencil, ShieldCheck, X } from
 import type { VaultFolder } from "@/lib/tauri";
 
 type Edit = { name: string; username: string; password: string; uri: string; folderId: string | null };
-type Review = { loginReminder: boolean; manualChange: boolean; edit: Edit; account: string; folders: VaultFolder[]; partial: boolean; edited: boolean; users: string[]; originalOrigin: string | null };
+type Review = { signupAccounts?: [string, string] | null; loginReminder: boolean; manualChange: boolean; edit: Edit; account: string; folders: VaultFolder[]; partial: boolean; edited: boolean; users: string[]; originalOrigin: string | null };
 type Match = { id: string; name: string; folderId: string | null; revision: string | null };
 function request<T = void>(op: string, id: string, extra = {}) {
   return invoke<T>("login_save", { request: { op, id, ...extra } });
@@ -17,15 +17,24 @@ export default function LoginSave() {
   // 仅保留最近一次暂停的界面状态，密码始终由后端内存草稿管理。
   const paused = useRef<{ id: string; editing: boolean; choice: string } | null>(null);
   useEffect(() => {
+    const receive = async () => {
+      const pending = await request<string | null>("pending", "");
+      if (pending) setQueue(q => q.includes(pending) ? q : [...q, pending]);
+    };
     const events = [
-      listen<string>("save-offer", ({ payload }) => setQueue(q => q.includes(payload) ? q : [...q, payload])),
+      listen("save-offer", () => void receive()),
       listen("vault-locked", () => {
         paused.current = null;
         setQueue([]);
         void request("hide", "");
       }),
     ];
-    return () => events.forEach(p => void p.then(off => off()));
+    let active = true;
+    void Promise.all(events).then(() => { if (active) void receive(); });
+    return () => {
+      active = false;
+      events.forEach(p => void p.then(off => off()));
+    };
   }, []);
   return id ? <ReviewPanel key={id} id={id} resume={paused.current?.id === id ? paused.current : null}
     pause={state => { paused.current = { id, ...state }; }} done={() => setQueue(q => q.filter(v => v !== id))} /> : null;
@@ -209,6 +218,15 @@ function ReviewPanel({ id, done, resume, pause }: {
           {editing ? <Check className="size-3.5" /> : <Pencil className="size-3.5" />}{editing ? "收起" : "编辑"}
         </button>
       </div>
+      {review.signupAccounts && origin === review.originalOrigin && <div className="space-y-1.5">
+        <label className="block text-xs text-fg-muted" htmlFor="primary-account">选择登录账号</label>
+        <select id="primary-account" className={control} disabled={busy} value={review.signupAccounts.includes(edit.username) ? edit.username : ""}
+          onChange={e => change({ username: e.target.value })}>
+          <option disabled value="">自定义账号</option>
+          {review.signupAccounts.map((value, i) => <option key={value} value={value}>{i ? "用户名" : "邮箱"} · {value}</option>)}
+        </select>
+        {review.signupAccounts.includes(edit.username) && <p className="break-all text-xs text-fg-muted">同时保存到自定义字段 · {review.signupAccounts.find(v => v !== edit.username)}</p>}
+      </div>}
       {!!users.length && (editing || !edit.username) && <select aria-label="选择本站账号" disabled={busy} className={control}
         value={users.includes(edit.username) ? edit.username : ""}
         onChange={e => change({ username: e.target.value })}>

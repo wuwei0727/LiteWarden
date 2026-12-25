@@ -2397,6 +2397,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               {updateErr && <div className="text-[11px] text-danger break-all">{updateErr}</div>}
             </section>
 
+            <AutofillDiagnostics />
             {/* 诊断日志与问题反馈 */}
             <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
               <div className="flex items-start justify-between gap-3">
@@ -2564,4 +2565,35 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
       </div>
     </div>
   );
+}
+
+function AutofillDiagnostics() {
+  const [rows, setRows] = useState<[string, string, string][]>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  async function refresh() {
+    setBusy(true);
+    setError(false);
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      setRows(await invoke<[string, string, string][]>("autofill_diagnostics"));
+    } catch { setError(true); }
+    finally { setBusy(false); }
+  }
+  return <section className="space-y-3 rounded-xl border border-border bg-surface p-4 text-xs">
+    <div className="flex items-center justify-between gap-3">
+      <h3 className="font-medium text-fg">自动填充诊断中心</h3>
+      <button type="button" disabled={busy} onClick={refresh} className="rounded-lg bg-primary/10 px-3 py-1.5 text-primary hover:bg-primary/20">
+        {busy ? "读取中…" : rows ? "刷新" : "查看最近记录"}
+      </button>
+    </div>
+    <p className="text-fg-muted">按时间倒序显示最近 20 条提示，连续相同的结果已合并。仅在点击时读取本机日志。</p>
+    {error ? <p role="alert">无法读取诊断记录，请稍后重试。</p> : rows && <div className="max-h-64 divide-y divide-border overflow-y-auto">
+      {!rows.length && <p>暂无相关记录，请触发一次自动填充后刷新。</p>}
+      {rows.map(([time, status, tip], i) => <div key={i} className="space-y-1 py-2">
+        <div className="flex flex-wrap justify-between gap-1"><strong>{status}</strong><time className="tabular-nums text-fg-muted">{time}</time></div>
+        <p className="text-fg-muted">{tip}</p>
+      </div>)}
+    </div>}
+  </section>;
 }

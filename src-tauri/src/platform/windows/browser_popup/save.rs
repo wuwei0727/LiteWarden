@@ -255,6 +255,7 @@ impl ManualReminder {
             }
         }
         session.registrations.push(RegistrationDraft {
+            alternate: None,
             id: self.watch.id.clone(),
             site: site_label(&self.target.input_page),
             username: std::mem::take(&mut self.username),
@@ -280,6 +281,19 @@ const PANEL: &str = "login-save";
 // WebView 的可见性缓存可能仍为 false，单独调用 hide 会留下空白的置顶窗口。
 static OWNER: AtomicIsize = AtomicIsize::new(0);
 static CLOSING: AtomicBool = AtomicBool::new(false);
+// 首次创建时前端还没有注册事件，保留草稿 ID 到监听就绪。密码仍只在会话中。
+static PENDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn take_pending() -> Option<String> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+#[test]
+fn first_offer_is_delivered_once_after_listener_is_ready() {
+    *PENDING.lock().unwrap() = Some("fixture".to_owned());
+    assert_eq!(take_pending().as_deref(), Some("fixture"));
+    assert!(take_pending().is_none());
+}
 
 pub(super) fn active() -> bool {
     OWNER.load(Ordering::Acquire) != 0
@@ -314,7 +328,9 @@ fn hide_native(hwnd: HWND) -> Result<(), String> {
 
 fn hide(panel: &WebviewWindow) -> Result<(), String> {
     hide_native(HWND(panel.hwnd().map_err(|_| "无法获取保存浮窗")?.0))?;
+    take_pending();
     OWNER.store(0, Ordering::Release);
+    super::super::webview_memory::defer(panel);
     Ok(())
 }
 
@@ -357,7 +373,7 @@ fn close_panel(app: &AppHandle, dismiss: bool, force_pause: bool) {
     );
 }
 
-pub(super) fn init(app: &AppHandle) {
+fn init(app: &AppHandle) {
     let Ok(panel) =
         WebviewWindowBuilder::new(app, PANEL, tauri::WebviewUrl::App("index.html".into()))
             .title("LiteWarden 保存登录信息")
@@ -370,6 +386,8 @@ pub(super) fn init(app: &AppHandle) {
             .inner_size(408., 460.)
             .build()
     else {
+        take_pending();
+        OWNER.store(0, Ordering::Release);
         crate::diag_log::warn("browser-popup", "保存浮窗启动失败");
         return;
     };
@@ -393,10 +411,28 @@ pub(super) fn offer(app: &AppHandle, id: &str, owner: isize) {
     {
         return;
     }
-    if app.emit_to(PANEL, "save-offer", id).is_err() {
-        crate::diag_log::warn("login-save", "核对窗口消息发送失败");
-        OWNER.store(0, Ordering::Release);
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_owned());
+    if let Some(panel) = app.get_webview_window(PANEL) {
+        super::super::webview_memory::wake(&panel);
+        if panel.emit_to(PANEL, "save-offer", ()).is_err() {
+            crate::diag_log::warn("login-save", "核对窗口消息发送失败");
+            take_pending();
+            OWNER.store(0, Ordering::Release);
+        }
+    } else {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || init(&app));
     }
+    let id = id.to_owned();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.as_ref() == Some(&id) {
+            *pending = None;
+            OWNER.store(0, Ordering::Release);
+            crate::diag_log::warn("login-save", "保存浮窗未就绪，已保留草稿");
+        }
+    });
 }
 
 // 固定在浏览器所在显示器的右上方，只有主动点击编辑时才由用户激活。
@@ -504,6 +540,20 @@ fn unchanged_login(current: &VaultCipher, edit: &RegistrationEdit) -> bool {
         && current.folder_id == edit.folder_id
 }
 
+fn signup_field(email: &str, name: &str, primary: &str) -> Option<litewarden_core::models::VaultField> {
+    let (label, value) = if primary == email { ("注册用户名", name) }
+        else if primary == name { ("注册邮箱", email) } else { return None };
+    Some(litewarden_core::models::VaultField { name: label.into(), value: value.into(), field_type: 0 })
+}
+
+#[test]
+fn signup_secondary_follows_primary_only_for_the_original_pair() {
+    let pair = |user| signup_field("a@example.org", "fox", user);
+    assert_eq!(pair("fox").unwrap().value, "a@example.org");
+    assert_eq!(pair("a@example.org").unwrap().value, "fox");
+    assert!(pair("changed").is_none());
+}
+
 fn details(d: &RegistrationDraft) -> RegistrationEdit {
     d.edit.clone().unwrap_or_else(|| RegistrationEdit {
         name: d.site.trim_start_matches("www.").to_owned(),
@@ -570,6 +620,9 @@ pub async fn login_save(
     if window.label() != PANEL {
         return Err("仅限保存浮窗".into());
     }
+    if op == "pending" {
+        return Ok(json!(take_pending()));
+    }
     if op == "hide" {
         hide(&window)?;
         return Ok(Value::Null);
@@ -598,7 +651,7 @@ pub async fn login_save(
                     matches_login(c, site.as_deref()?, user).then_some(user)
                 })
                 .collect();
-            return Ok(json!({"edit": details(draft), "partial": draft.partial, "manualChange": draft.manual_change,
+            return Ok(json!({"signupAccounts": draft.alternate.as_ref().map(|other| [&draft.username, other]), "edit": details(draft), "partial": draft.partial, "manualChange": draft.manual_change,
             "loginReminder": draft.login_reminder, "users": users, "originalOrigin": site,
             "account": session.meta.email, "folders": session.snapshot.folders, "edited": draft.edit.is_some()}));
         }
@@ -660,6 +713,14 @@ pub async fn login_save(
     } else if matches.next().is_some() && separate != Some(true) {
         return Err("已有匹配条目，请重新选择".into());
     }
+    let mut fields = Vec::new();
+    if let Some(other) = &draft.alternate && origin(&format!("https://{}", draft.site)).as_ref() == Some(&site) {
+        if let Some(field) = signup_field(&draft.username, other, e.username.trim()) {
+            let exists = session.snapshot.ciphers.iter().find(|c| Some(&c.id) == update.as_ref())
+                .is_some_and(|c| c.fields.iter().any(|f| f.name == field.name && f.value == field.value));
+            if !exists { fields.push(field); }
+        }
+    }
     let input = CipherWriteInput {
         cipher_type: 1,
         name: e.name.trim().to_owned(),
@@ -670,7 +731,7 @@ pub async fn login_save(
         uri_entries: None,
         notes: None,
         favorite: false,
-        fields: vec![],
+        fields,
         totp_secret: None,
         card: None,
         identity: None,
@@ -708,6 +769,7 @@ mod tests {
     #[test]
     fn explicit_entry_keeps_password_through_review_pause() {
         let mut draft = RegistrationDraft {
+            alternate: None,
             id: "test".into(), site: "example.test".into(), username: "demo".into(),
             password: zeroize::Zeroizing::new(" test value ".into()), partial: false,
             manual_change: false, login_reminder: true, edit: None,
@@ -722,6 +784,7 @@ mod tests {
     #[test]
     fn pause_keeps_empty_review_but_explicit_close_never_reoffers() {
         let mut draft = RegistrationDraft {
+            alternate: None,
             id: "test".into(), site: "example.test".into(), username: "demo".into(),
             password: Default::default(), partial: false, manual_change: false,
             login_reminder: true, edit: None,

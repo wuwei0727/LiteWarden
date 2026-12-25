@@ -471,6 +471,7 @@ export interface SecuritySettingsDto {
 }
 
 export interface RegistrationReview {
+  signupAccounts?: [string, string] | null;
   name: string;
   uri: string;
   username: string;

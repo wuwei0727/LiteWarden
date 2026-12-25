@@ -11,4 +11,5 @@ pub mod pe_meta;
 pub mod qr_scan;
 pub mod session_watch;
 pub mod win_hello;
+pub(crate) mod webview_memory;
 pub mod window_probe;

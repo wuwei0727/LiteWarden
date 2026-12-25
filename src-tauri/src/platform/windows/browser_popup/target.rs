@@ -200,7 +200,70 @@ fn profile_scope(uia: &IUIAutomation, input: &IUIAutomationElement) -> Option<IU
     }
 }
 
+fn region_combo(input: &IUIAutomationElement, kind: Kind) -> bool {
+    matches!(kind, Kind::Country | Kind::State | Kind::City)
+        && unsafe { input.CurrentControlType() }.ok() == Some(UIA_ComboBoxControlTypeId)
+}
+
+fn placeholder(value: &str) -> bool {
+    matches!(value.trim().trim_matches('-').trim().to_ascii_lowercase().as_str(),
+        "" | "select" | "select..." | "select country" | "select state" | "select city" |
+        "select a country" | "请选择" | "请选择国家" | "请选择省份" | "请选择城市")
+}
+
+fn select_region(uia: &IUIAutomation, input: &IUIAutomationElement, value: &str, window: HWND) -> Option<()> {
+    unsafe {
+        if placeholder(value) { return None; }
+        let condition = uia.CreatePropertyConditionEx(UIA_NamePropertyId, &VARIANT::from(value.trim()),
+            PropertyConditionFlags_IgnoreCase).ok()?;
+        struct Expanded(IUIAutomationExpandCollapsePattern);
+        impl Drop for Expanded {
+            fn drop(&mut self) { unsafe { let _ = self.0.Collapse(); } }
+        }
+        let mut items = input.FindAll(TreeScope_Descendants, &condition).ok()?;
+        let mut _expanded = None;
+        if items.Length().ok()? == 0 && GetForegroundWindow() == window {
+            let combo = input.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).ok()?;
+            if combo.CurrentExpandCollapseState().ok()? != ExpandCollapseState_Collapsed { return None; }
+            combo.Expand().ok()?;
+            _expanded = Some(Expanded(combo));
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(35));
+                if GetForegroundWindow() != window { return None; }
+                items = input.FindAll(TreeScope_Descendants, &condition).ok()?;
+                if items.Length().ok()? > 0 { break; }
+            }
+        }
+        if items.Length().ok()? != 1 { return None; }
+        let item = items.GetElement(0).ok()?;
+        let kind = item.CurrentControlType().ok()?;
+        if (kind != UIA_ListItemControlTypeId && kind != UIA_MenuItemControlTypeId)
+            || !item.CurrentIsEnabled().ok()?.as_bool() { return None; }
+        let pattern = value_pattern(input)?;
+        if !placeholder(&pattern.CurrentValue().ok()?.to_string()) || GetForegroundWindow() != window { return None; }
+        item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).ok()?.Select().ok()?;
+        for _ in 0..6 {
+            if pattern.CurrentValue().ok()?.to_string().trim().eq_ignore_ascii_case(value.trim()) { return Some(()); }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        None
+    }
+}
+
+#[test]
+fn regions_do_not_overwrite_selections() {
+    assert!(placeholder("-- Select a country --"));
+    assert!(placeholder("请选择省份"));
+    assert!(!placeholder("Canada"));
+    assert!(!placeholder("江苏省"));
+}
+
 fn empty_profile_field(input: &IUIAutomationElement, kind: Kind) -> bool {
+    if region_combo(input, kind) {
+        return identity_kind(input) == Some(kind)
+            && value_pattern(input).and_then(|p| unsafe { p.CurrentValue().ok() })
+                .is_some_and(|v| placeholder(&v.to_string()));
+    }
     identity_kind(input) == Some(kind) && registration::eligible(input)
         && value_pattern(input).and_then(|p| unsafe { p.CurrentValue().ok() })
             .is_some_and(|v| v.is_empty())
@@ -595,11 +658,15 @@ fn verification_label(uia: &IUIAutomation, doc: &IUIAutomationElement, input: RE
 fn document_edits(
     uia: &IUIAutomation, doc: &IUIAutomationElement,
 ) -> Option<Vec<IUIAutomationElement>> {
+    controls(uia, doc, UIA_EditControlTypeId)
+}
+
+fn controls(uia: &IUIAutomation, doc: &IUIAutomationElement, kind: UIA_CONTROLTYPE_ID) -> Option<Vec<IUIAutomationElement>> {
     unsafe {
         let edit = uia
             .CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
-                &VARIANT::from(UIA_EditControlTypeId.0),
+                &VARIANT::from(kind.0),
             )
             .ok()?;
         let edits = doc.FindAll(TreeScope_Descendants, &edit).ok()?;
@@ -1680,7 +1747,17 @@ impl Target {
             return None;
         }
         let scope = profile_scope(uia, &self.field)?;
-        let fields: Vec<_> = self.form_edits(uia)?.into_iter().filter_map(|input| {
+        let mut inputs = self.form_edits(uia)?;
+        for input in controls(uia, &scope, UIA_ComboBoxControlTypeId).unwrap_or_default() {
+            probe::check().ok()?;
+            if unsafe { input.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
+                && input.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()) }
+                && identity_kind(&input).is_some_and(|kind| region_combo(&input, kind))
+                && self.same_documents(uia, &input) {
+                inputs.push(input);
+            }
+        }
+        let fields: Vec<_> = inputs.into_iter().filter_map(|input| {
             let kind = identity_kind(&input)?;
             same(uia, &scope, &profile_scope(uia, &input)?).then_some((kind, input))
         }).collect();
@@ -1707,18 +1784,31 @@ impl Target {
         for (kind, input) in &plan.fields {
             if !labels.contains(&kind.label()) { continue; }
             let value = kind.value(profile).ok_or("身份信息已变化")?;
-            let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| "原焦点不可读")?;
-            if unsafe { GetForegroundWindow() } != self.hwnd
-                || !(same(uia, &self.field, &focus) || same(uia, last, &focus))
-                || !self.same_documents(uia, input)
+            // 下拉列表关闭后，浏览器可能短暂将焦点留在选项上。等待原焦点恢复，不抢焦点。
+            let mut focused = false;
+            let attempts = if unsafe { last.CurrentControlType() }.ok() == Some(UIA_ComboBoxControlTypeId) { 8 } else { 1 };
+            for i in 0..attempts {
+                if i > 0 { std::thread::sleep(std::time::Duration::from_millis(30)); }
+                if unsafe { GetForegroundWindow() } != self.hwnd { return Err("身份填充窗口已变化"); }
+                if unsafe { uia.GetFocusedElement() }.is_ok_and(|focus| same(uia, &self.field, &focus) || same(uia, last, &focus)) {
+                    focused = true;
+                    break;
+                }
+            }
+            if !focused { return Err("身份填充焦点未恢复"); }
+            if !self.same_documents(uia, input)
                 || !profile_scope(uia, input).is_some_and(|scope| same(uia, &plan.scope, &scope))
                 || !empty_profile_field(input, *kind)
             {
                 return Err("身份表单或焦点已变化，停止后续填入");
             }
             self.validate_source()?;
-            WritableInput::for_element(input).and_then(|w| w.write(&value))
-                .ok_or("浏览器拒绝写入身份字段")?;
+            if region_combo(input, *kind) {
+                select_region(uia, input, &value, self.hwnd).ok_or("未找到唯一可选地区，请手动选择")?;
+            } else {
+                WritableInput::for_element(input).and_then(|w| w.write(&value))
+                    .ok_or("浏览器拒绝写入身份字段")?;
+            }
             last = input;
         }
         Ok(())
@@ -2238,12 +2328,26 @@ fn isolated_browser_form() {
                 };
                 assert_eq!(target.bundle_kind(&uia).as_deref(), Some(other));
                 target = target.start_bundle(&uia, kind, first, second).unwrap();
+                assert_eq!(target.registration_accounts(&uia), ("test@example.org".into(), Some("Fox123".into())));
                 let value = "Fixture-Only-42!";
                 target.registration_input(&uia, false).unwrap().write(value).unwrap();
                 target.complete_pair(&uia, value).unwrap();
                 return;
             }
-            "https://lw-regression.test/change" => {
+            "https://lw-regression.test/region" => {
+                let profile = VaultIdentity { country: Some("Canada".into()), state: Some("Ontario".into()), city: Some("Toronto".into()), postal_code: Some("12345".into()), ..Default::default() };
+                let plan = target.profile_plan(&uia).expect("no region plan");
+                let labels = plan.labels(&profile);
+                assert_eq!(labels.len(), 4);
+                target.fill_profile(&uia, &plan, &profile, &labels).unwrap();
+                return;
+            }
+            "https://lw-regression.test/changepassword-old" => {
+                assert!(target.old_field(&uia));
+                target.old_input(&uia).unwrap().write("Test-Old-Only").unwrap();
+                return;
+            }
+            "https://lw-regression.test/change" | "https://lw-regression.test/changepassword-new" => {
                 assert!(target.changing() && target.registration_pair() && !target.old_field(&uia));
                 let value = "Fixture-Only-42!";
                 target.registration_input(&uia, false).unwrap().write(value).unwrap();

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -265,6 +266,7 @@ export function QuickAccessWindow() {
   const [error, setError] = useState<string | null>(null);
 
   // 右侧预览状态
+  const [idle, setIdle] = useState(false);
   const [liveTotp, setLiveTotp] = useState<TotpCode | null>(null);
 
   // 锁定态快速解锁（支持 PIN / 主密码切换）
@@ -279,6 +281,7 @@ export function QuickAccessWindow() {
     name: string;
     uri: string;
     registrationId?: string;
+    signupAccounts?: [string, string] | null;
     username?: string;
     password?: string;
     partial?: boolean;
@@ -289,6 +292,13 @@ export function QuickAccessWindow() {
   const contextRequest = useRef(0);
   const opening = useRef(false);
   const [editingCipher, setEditingCipher] = useState<VaultCipher | null>(null);
+  // 常驻事件回调需要看到最新的编辑状态，避免唤醒时卸载未保存的表单。
+  const editorRef = useRef<{ email: QuickAccessContextDto["email"]; serverUrl: QuickAccessContextDto["serverUrl"]; id?: string } | null>(null);
+  useLayoutEffect(() => {
+    editorRef.current = ctx?.status === "unlocked" && (draft || editingCipher)
+      ? { email: ctx.email, serverUrl: ctx.serverUrl, id: editingCipher?.id }
+      : null;
+  }, [ctx, draft, editingCipher]);
 
   // 响应式宽度、极小窗钻取、填充模式菜单与偏好气泡
   const [winWidth, setWinWidth] = useState<number>(() =>
@@ -354,6 +364,14 @@ export function QuickAccessWindow() {
         next.status === "unlocked" && prev?.email === next.email && prev?.serverUrl === next.serverUrl
           ? prev : null,
       );
+      const editor = editorRef.current;
+      if (editor && reason !== "saved" && next.status === "unlocked" &&
+          editor.email === next.email && editor.serverUrl === next.serverUrl &&
+          (!editor.id || next.ciphers.some(c => c.id === editor.id && !c.deleted))) {
+        opening.current = false;
+        return;
+      }
+      setEditingCipher(null);
       setSelectedIndex(savedId ? Math.max(0, next.ranked.findIndex((r) => r.cipherId === savedId)) : 0);
       if (!opening.current && reason === "target" && next.status === "unlocked") return;
       const wasOpening = opening.current;
@@ -361,7 +379,6 @@ export function QuickAccessWindow() {
       setUnlockMethod(next.pinEnabled ? "pin" : "master");
       setUnlockSecret("");
       if (!wasOpening) setQuery("");
-      setEditingCipher(null);
       setNarrowDetailOpen(false);
       setPrefsOpen(false);
       window.setTimeout(() => {
@@ -378,10 +395,19 @@ export function QuickAccessWindow() {
 
   useEffect(() => {
     const off = [
+      subscribe("quick-access-idle", () => {
+        const request = contextRequest.current;
+        void getCurrentWebviewWindow().isVisible().then(visible => {
+          if (!visible && request === contextRequest.current) setIdle(true);
+        });
+      }),
       subscribe("quick-access-opened", () => {
+        setIdle(false);
         opening.current = true;
-        setQuery("");
-        searchRef.current?.focus();
+        if (!editorRef.current) {
+          setQuery("");
+          searchRef.current?.focus();
+        }
         setCtx(prev => prev && { ...prev, target: null, targetPending: true });
         void loadContext();
       }),
@@ -389,7 +415,9 @@ export function QuickAccessWindow() {
         void getCurrentWebviewWindow().isVisible().then(visible => { if (visible) void loadContext("target"); });
       }),
       subscribe<string>("registration-review", ({ payload }) => setReviewId(payload)),
-      subscribe("quick-access-target-changed", () => void loadContext("target")),
+      subscribe("quick-access-target-changed", () => {
+        void getCurrentWebviewWindow().isVisible().then(visible => { if (visible) void loadContext("target"); });
+      }),
       subscribe("vault-locked", () => {
         ++contextRequest.current;
         opening.current = false;
@@ -409,7 +437,7 @@ export function QuickAccessWindow() {
         );
       }),
     ];
-    void loadContext();
+    void getCurrentWebviewWindow().isVisible().then(visible => { if (visible) void loadContext(); });
     return () => {
       ++contextRequest.current;
       off.forEach((unsubscribe) => unsubscribe());
@@ -610,12 +638,21 @@ export function QuickAccessWindow() {
     itemRefs.current[selectedIndex]?.scrollIntoView({ block: "nearest" });
   }, [selectedIndex]);
 
+  // 释放隐藏快捷窗的列表和密码库副本，保留正在编辑的表单。
+  useEffect(() => {
+    if (!idle || draft || editingCipher || busy || reviewId || !ctx) return;
+    ++contextRequest.current;
+    setCtx(null);
+    setUnlockSecret("");
+    itemRefs.current = [];
+  }, [idle, draft, editingCipher, busy, reviewId, ctx]);
+
   const activeItem = orderedItems[selectedIndex] ?? null;
   const activeCipher = activeItem?.cipher ?? null;
 
   // 右侧预览实时 2FA 动态码倒计时（含下一周期预览码）
   useEffect(() => {
-    const secret = activeCipher?.totpSecret;
+    const secret = idle ? null : activeCipher?.totpSecret;
     if (!secret) {
       setLiveTotp(null);
       return;
@@ -637,7 +674,7 @@ export function QuickAccessWindow() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeCipher?.id, activeCipher?.totpSecret]);
+  }, [idle, activeCipher?.id, activeCipher?.totpSecret]);
 
   const copyField = useCallback(
     async (_key: string, value: string, sensitive: boolean, label: string, hideAfter = false) => {
@@ -1280,6 +1317,7 @@ export function QuickAccessWindow() {
                 mode="create"
                 initialName={draft.name}
                 initialUsername={draft.username}
+                signupAccounts={draft.signupAccounts}
                 initialPassword={draft.password}
                 initialUris={draft.uri ? [draft.uri] : []}
                 quickTargetUri={draft.registrationId ? draft.uri : buildQuickSavePreset(ctx.target).uri}
