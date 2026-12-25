@@ -181,6 +181,7 @@ pub struct AppState {
     pub close_to_tray: AtomicBool,
     /// 后台自动同步间隔（分钟；0 表示仅手动，默认 15 分钟）
     pub auto_sync_interval_mins: AtomicU64,
+    pub sync_retry: Mutex<Option<crate::sync_recovery::Retry>>,
     pub sync_in_flight: AtomicBool,
     pub last_sync_success_ms: AtomicU64,
     pub qa_positioned: AtomicBool,
@@ -211,6 +212,7 @@ impl AppState {
             last_activity_unix: AtomicU64::new(now_unix),
             close_to_tray: AtomicBool::new(true),
             auto_sync_interval_mins: AtomicU64::new(15),
+            sync_retry: Mutex::new(None),
             sync_in_flight: AtomicBool::new(false),
             last_sync_success_ms: AtomicU64::new(0),
             qa_positioned: AtomicBool::new(false),
@@ -779,8 +781,8 @@ pub async fn perform_login(
     let device_id = state
         .open_store()
         .ok()
-        .and_then(|s| s.load_account().ok().flatten())
-        .map(|(m, _)| m.device_id)
+        .and_then(|s| s.load_meta().ok().flatten())
+        .map(|m| m.device_id)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let outcome = client
@@ -874,8 +876,8 @@ pub async fn perform_login_api_key(
     let device_id = state
         .open_store()
         .ok()
-        .and_then(|s| s.load_account().ok().flatten())
-        .map(|(m, _)| m.device_id)
+        .and_then(|s| s.load_meta().ok().flatten())
+        .map(|m| m.device_id)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let token = client
@@ -967,6 +969,13 @@ pub async fn perform_login_api_key(
     Ok(snapshot)
 }
 
+fn parse_cached_sync(raw: Option<String>) -> tokio::task::JoinHandle<Result<RawSyncResponse, String>> {
+    tokio::task::spawn_blocking(move || {
+        let json = raw.ok_or("本地尚无同步缓存，请重新登录同步")?;
+        serde_json::from_str(&json).map_err(|e| e.to_string())
+    })
+}
+
 pub async fn perform_unlock(
     state: &AppState,
     master_password: String,
@@ -985,6 +994,8 @@ pub async fn perform_unlock(
     )
     .map_err(|e| e.to_string())?;
 
+    // 与密码派生并行解析密文，验证成功前不解密。
+    let pending_sync = parse_cached_sync(raw_sync_json);
     let email = meta.email.clone();
     let protected_key = meta.protected_key.clone();
     let user_key = tokio::task::spawn_blocking(move || {
@@ -995,10 +1006,7 @@ pub async fn perform_unlock(
     .map_err(|e| format!("解锁线程异常: {e}"))?
     .map_err(|_| "主密码错误，无法解锁本地密码库".to_string())?;
 
-    let raw_sync: RawSyncResponse = match raw_sync_json {
-        Some(json) => serde_json::from_str(&json).map_err(|e| e.to_string())?,
-        None => return Err("本地尚无同步缓存，请重新登录同步".into()),
-    };
+    let raw_sync = pending_sync.await.map_err(|_| "缓存解析线程异常")??;
 
     let snapshot = decrypt_sync_response(
         &raw_sync,
@@ -1103,6 +1111,14 @@ pub async fn perform_unlock_with_pin(
         return Err("PIN 错误次数已达上限，已自动清除本地 PIN，请使用主密码解锁".into());
     }
 
+    let store = state.open_store()?;
+    let (meta, raw_sync_json) = store
+        .load_account()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "尚未登录任何账号".to_string())?;
+
+    // 与密码派生并行解析密文，验证成功前不解密。
+    let pending_sync = parse_cached_sync(raw_sync_json);
     let payload_clone = payload.clone();
     let unseal_res = tokio::task::spawn_blocking(move || unseal_user_key_with_pin(&payload_clone, &pin))
         .await
@@ -1134,16 +1150,7 @@ pub async fn perform_unlock_with_pin(
         }
     };
 
-    let store = state.open_store()?;
-    let (meta, raw_sync_json) = store
-        .load_account()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "尚未登录任何账号".to_string())?;
-
-    let raw_sync: RawSyncResponse = match raw_sync_json {
-        Some(json) => serde_json::from_str(&json).map_err(|e| e.to_string())?,
-        None => return Err("本地尚无同步缓存，请重新登录同步".into()),
-    };
+    let raw_sync = pending_sync.await.map_err(|_| "缓存解析线程异常")??;
 
     let snapshot = decrypt_sync_response(
         &raw_sync,
@@ -1352,7 +1359,7 @@ pub fn now_millis_u64() -> u64 {
         .as_millis() as u64
 }
 
-pub async fn perform_sync(state: &AppState) -> Result<VaultSnapshot, String> {
+pub async fn perform_sync(state: &AppState, expected: Uuid) -> Result<VaultSnapshot, String> {
     if state
         .sync_in_flight
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1363,7 +1370,7 @@ pub async fn perform_sync(state: &AppState) -> Result<VaultSnapshot, String> {
     let _flight_guard = SyncFlightGuard(&state.sync_in_flight);
     let (meta, user_key, existing_access_token) = {
         let guard = state.session.lock().await;
-        let session = guard.as_ref().ok_or_else(|| "密码库处于锁定状态".to_string())?;
+        let session = guard.as_ref().filter(|s| s.session_id == expected).ok_or_else(|| "密码库处于锁定状态".to_string())?;
         (
             session.meta.clone(),
             session.user_key.clone(),
@@ -1390,7 +1397,7 @@ pub async fn perform_sync(state: &AppState) -> Result<VaultSnapshot, String> {
     }
 
     let token_str = access_token.as_deref().unwrap();
-    let raw_sync = match client.sync(token_str).await {
+    let (raw_sync, raw_sync_json) = match client.sync_with_json(token_str).await {
         Ok(res) => res,
         Err(CoreError::ApiError { status: 401, .. }) => {
             let refreshed = acquire_fresh_token(
@@ -1405,7 +1412,7 @@ pub async fn perform_sync(state: &AppState) -> Result<VaultSnapshot, String> {
                 updated_refresh_token = refreshed.refresh_token;
             }
             client
-                .sync(&refreshed.access_token)
+                .sync_with_json(&refreshed.access_token)
                 .await
                 .map_err(|e| e.to_string())?
         }
@@ -1413,20 +1420,23 @@ pub async fn perform_sync(state: &AppState) -> Result<VaultSnapshot, String> {
     };
 
     let synced_at = chrono::Utc::now().to_rfc3339();
+    let previous_sync = meta.synced_at.clone();
     let mut new_meta = meta;
     new_meta.refresh_token = updated_refresh_token;
     new_meta.synced_at = Some(synced_at.clone());
-
-    let raw_sync_json = serde_json::to_string(&raw_sync).map_err(|e| e.to_string())?;
-    let store = state.open_store()?;
-    store
-        .save_account(&new_meta, Some(&raw_sync_json))
-        .map_err(|e| e.to_string())?;
 
     let snapshot = decrypt_sync_response(&raw_sync, &user_key, &new_meta.server_url, Some(synced_at))
         .map_err(|e| e.to_string())?;
 
     let mut guard = state.session.lock().await;
+    if !guard.as_ref().is_some_and(|s| s.session_id == expected && s.meta.synced_at == previous_sync) {
+        return Err("同步期间会话或本地数据已变化，已丢弃旧响应".into());
+    }
+    let store = state.open_store()?;
+    store
+        .save_account(&new_meta, Some(&raw_sync_json))
+        .map_err(|e| e.to_string())?;
+
     if let Some(session) = guard.as_mut() {
         session.meta = new_meta;
         session.access_token = access_token;
@@ -1606,6 +1616,7 @@ pub struct BatchImportOutcome {
 pub async fn perform_batch_import_ciphers<F>(
     state: &AppState,
     inputs: Vec<CipherWriteInput>,
+    expected_session: Option<Uuid>,
     mut on_progress: F,
 ) -> Result<BatchImportOutcome, String>
 where
@@ -1622,6 +1633,9 @@ where
     }
 
     let mut ctx = prepare_authed_write(state).await?;
+    if expected_session.is_some_and(|id| id != ctx.session_id) {
+        return Err("密码库已切换，请重新预览".into());
+    }
     let mut raw_sync = load_cached_raw_sync(state)?;
     let mut imported_count = 0usize;
     let mut failed_count = 0usize;

@@ -53,6 +53,15 @@ pub(super) fn hint(text: &str) -> Hint {
         "图形验证",
         "图片验证",
         "短信",
+        "簡訊",
+        "電子郵件",
+        "備用碼",
+        "備份碼",
+        "復原碼",
+        "recoverykey",
+        "textmessage",
+        "senttoyour",
+        "sentacodeto",
         "smscode",
         "emailcode",
         "cvv",
@@ -103,6 +112,7 @@ pub(in super::super) struct Codes {
     items: Vec<IUIAutomationElement>,
     rects: Vec<RECT>,
     pub automatic: bool,
+    pub contextual: bool,
 }
 
 pub(super) fn empty(e: &IUIAutomationElement) -> bool {
@@ -188,16 +198,47 @@ struct ChallengeText {
     title: bool,
     prompt: bool,
     excluded: bool,
+    fragments: String,
+    nearby: String,
 }
 
 impl ChallengeText {
     fn observe(&mut self, text: &str, close: bool) {
-        let s: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
-        self.excluded |= hint(&format!("{text} verification code")) == Hint::Excluded;
-        self.title |= s.contains("twofactorauthentication") || s.contains("multifactorauthentication");
-        self.prompt |= close && s.contains("secondfactor")
-            && (s.contains("required") || s.contains("enter"))
-            && (s.contains("login") || s.contains("signin"));
+        let part: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+        if part.is_empty() { return; }
+        if self.fragments.len() + part.len() > 4096 {
+            self.excluded = true;
+            return;
+        }
+        self.fragments.push_str(&part);
+        if close { self.nearby.push_str(&part); }
+        let s = &self.fragments;
+        self.excluded |= hint(&format!("{s} verification code")) == Hint::Excluded;
+        self.title |= ["twofactorauthentication", "multifactorauthentication",
+            "twofactorverification", "双因素认证", "双重验证", "雙因素驗證", "兩步驗證"]
+            .iter().any(|t| s.contains(t));
+        let prompt = &self.nearby;
+        self.prompt |= prompt.contains("secondfactor")
+            && (prompt.contains("required") || prompt.contains("enter"))
+            && (prompt.contains("login") || prompt.contains("signin"));
+    }
+
+    fn classify(&self, nearby: Option<Hint>) -> (Hint, bool) {
+        if self.excluded || nearby == Some(Hint::Excluded) {
+            return (Hint::Excluded, false);
+        }
+        if nearby == Some(Hint::Authenticator) {
+            return (Hint::Authenticator, false);
+        }
+        // 通用双因素说明仅可在核对本次登录及唯一候选后升级。
+        if self.qualifies() || (self.title && ["enterthecode", "verificationcode", "onetimecode", "输入验证码", "動態碼", "动态码"]
+            .iter().any(|t| self.nearby.contains(t))) {
+            return (Hint::Manual, true);
+        }
+        if self.title || self.prompt || nearby == Some(Hint::Manual) || hint(&self.nearby) == Hint::Manual {
+            return (Hint::Manual, false);
+        }
+        (Hint::Other, false)
     }
 
     fn qualifies(&self) -> bool {
@@ -293,41 +334,50 @@ fn otp_ignores_tiny_helper_but_keeps_six_boxes() {
 }
 
 impl Target {
-    fn heading(&self, uia: &IUIAutomation, first: RECT, last: RECT) -> Option<Hint> {
+    fn heading(&self, uia: &IUIAutomation, first: RECT, last: RECT) -> Option<(Hint, bool)> {
         unsafe {
-            let text = uia
+            let height = first.bottom - first.top;
+            let wide = first == last && first.right - first.left > 2 * height;
+            let mut text = uia
                 .CreatePropertyCondition(
                     UIA_ControlTypePropertyId,
                     &VARIANT::from(UIA_TextControlTypeId.0),
                 )
                 .ok()?;
+            if wide {
+                let group = uia.CreatePropertyCondition(
+                    UIA_ControlTypePropertyId, &VARIANT::from(UIA_GroupControlTypeId.0)
+                ).ok()?;
+                text = uia.CreateOrCondition(&text, &group).ok()?;
+            }
             let cache = uia.CreateCacheRequest().ok()?;
             cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
             cache.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
             cache.AddProperty(UIA_NamePropertyId).ok()?;
             let labels = self.docs[0].FindAllBuildCache(TreeScope_Descendants, &text, &cache).ok()?;
             let n = labels.Length().ok()?;
-            if n > 128 {
+            if n > 256 {
                 return None;
             }
             let mut nearby = Vec::new();
             let mut challenge = ChallengeText::default();
-            let height = first.bottom - first.top;
-            let wide = first == last && first.right - first.left > 2 * height;
             for i in 0..n {
                 probe::check().ok()?;
                 let e = labels.GetElement(i).ok()?;
                 let bounds = e.CachedBoundingRectangle().ok()?;
                 let gap = label_gap(first, last, bounds);
                 let above = first.top - bounds.bottom;
-                if gap.is_none() && !(wide && (0..=4 * height).contains(&above)
+                if gap.is_none() && !(wide && (0..=6 * height).contains(&above)
                     && bounds.right > first.left && bounds.left < first.right) {
                     continue;
                 }
-                if e.CachedIsOffscreen().ok()?.as_bool() || !self.same_documents(uia, &e) {
+                if e.CachedIsOffscreen().ok()?.as_bool() || bounds.bottom <= bounds.top {
                     continue;
                 }
                 let name = e.CachedName().ok()?.to_string();
+                if name.trim().is_empty() || !self.same_documents(uia, &e) {
+                    continue;
+                }
                 let normalized = name.to_lowercase();
                 if [
                     "改用",
@@ -343,7 +393,7 @@ impl Target {
                     continue;
                 }
                 if wide {
-                    challenge.observe(&name, gap.is_some() && above >= 0);
+                    challenge.observe(&name, (0..=3 * height).contains(&above));
                 }
                 let Some(gap) = gap else { continue };
                 let h = if hint(&format!("{name} verification code")) == Hint::Excluded {
@@ -353,10 +403,8 @@ impl Target {
                 };
                 nearby.push((gap, h));
             }
-            if challenge.qualifies() {
-                return Some(Hint::Authenticator);
-            }
-            nearby_hint(nearby.into_iter())
+            let hint = nearby_hint(nearby.into_iter());
+            Some(if wide { challenge.classify(hint) } else { (hint.unwrap_or(Hint::Other), false) })
         }
     }
 
@@ -397,6 +445,7 @@ impl Target {
             return reject("分组提示为其他验证方式");
         }
         let mut strong = hint(&group) == Hint::Authenticator;
+        let mut contextual = false;
         let mut digit = false;
         let mut unnamed = false;
         for e in edits {
@@ -462,7 +511,7 @@ impl Target {
                     && !matches!(hint(&group), Hint::Manual | Hint::Authenticator));
             if needs_label || !strong {
                 let first = unsafe { items[0].CurrentBoundingRectangle().ok()? };
-                match self.heading(uia, first, last?) {
+                match self.heading(uia, first, last?).map(|pair| pair.0) {
                     Some(Hint::Authenticator) => strong = true,
                     Some(Hint::Manual) => strong = false,
                     Some(Hint::Excluded) => return reject("邻近说明为其他验证方式"),
@@ -472,13 +521,16 @@ impl Target {
             }
         } else if items.len() != 1 || digit {
             return reject("分格数量不完整");
-        } else if unnamed || !strong {
+        } else {
             let r = unsafe { self.field.CurrentBoundingRectangle().ok()? };
-            match self.heading(uia, r, r) {
+            let evidence = self.heading(uia, r, r);
+            contextual = single && !strong && evidence.is_some_and(|(_, context)| context);
+            match evidence.map(|pair| pair.0) {
                 Some(Hint::Excluded) => return reject("邻近说明为其他验证方式"),
                 Some(Hint::Authenticator) if single => strong = true,
                 Some(Hint::Authenticator) if unnamed => strong = false,
                 Some(Hint::Manual) if unnamed => strong = false,
+                Some(Hint::Other) if single && hint(&group) == Hint::Manual => strong = false,
                 _ if unnamed && !(strong && single) => return reject("单框缺少验证器说明"),
                 _ => (),
             }
@@ -491,7 +543,7 @@ impl Target {
             crate::diag_log::debug(
                 "browser-popup",
                 &format!(
-                    "动态码控件已核验 数量={} 自定义={custom} 验证器={strong}",
+                    "动态码控件已核验 数量={} 自定义={custom} 验证器={strong} 登录挑战={contextual}",
                     items.len()
                 ),
             );
@@ -500,6 +552,7 @@ impl Target {
             rects,
             items,
             automatic: strong,
+            contextual,
         })
     }
 
@@ -523,7 +576,7 @@ impl Target {
         let mut fresh = self.clone();
         fresh.field = focus;
         let actual = fresh.scan_codes(uia, false).ok_or("重绘后无法确认控件组")?;
-        if actual.rects != expected.rects || (automatic && !actual.automatic) {
+        if actual.rects != expected.rects || (automatic && !actual.automatic && !(expected.contextual && actual.contextual)) {
             return Err("重绘后布局或验证方式变化");
         }
         if !matches_progress(code, actual.items.len(), sent, |i, v| {
@@ -863,6 +916,23 @@ mod tests {
     }
 
     #[test]
+    fn split_challenge_requires_two_signals_and_rejects_alternate_channels() {
+        let mut labels = ChallengeText::default();
+        labels.observe("Two-Factor", true);
+        labels.observe("Authentication", true);
+        assert_eq!(labels.classify(None), (Hint::Manual, false));
+        labels.observe("Your second", true);
+        labels.observe("factor is required to complete login.", true);
+        assert_eq!(labels.classify(None), (Hint::Manual, true));
+        for text in ["SMS", "Email", "Backup code", "恢复码", "簡訊", "電子郵件"] {
+            let mut other = ChallengeText::default();
+            other.observe(&labels.fragments, true);
+            other.observe(text, true);
+            assert_eq!(other.classify(Some(Hint::Authenticator)), (Hint::Excluded, false));
+        }
+    }
+
+    #[test]
     fn ambiguous_codes_never_trigger_automatic_fill() {
         for s in [
             "OTP",
@@ -935,11 +1005,22 @@ fn inspect_authenticator(expected: usize) {
             let start = std::time::Instant::now();
             let _budget = probe::Budget::begin(&uia, start);
             probe::track(hwnd, &target.field);
-            let codes = target.scan_codes(&uia, false).expect("验证码控件识别失败");
+            let evidence = target.scan_codes(&uia, false);
+            if std::env::var("LW_TEST_CONTEXT").as_deref() == Ok("excluded") {
+                assert!(evidence.is_none());
+                probe::check().unwrap();
+                continue;
+            }
+            let codes = evidence.expect("验证码控件识别失败");
             eprintln!("scan_ms={}", start.elapsed().as_millis());
             probe::check().unwrap();
             assert_eq!(codes.items.len(), expected);
-            assert!(codes.automatic);
+            if let Ok(mode) = std::env::var("LW_TEST_CONTEXT") {
+                assert_eq!(codes.contextual, mode == "linked");
+                assert!(!codes.automatic);
+            } else {
+                assert!(codes.automatic);
+            }
         }
     }
 }

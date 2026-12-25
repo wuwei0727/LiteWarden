@@ -1,14 +1,18 @@
+mod backups;
 mod clipboard;
 mod diag_log;
 mod platform;
 #[cfg(windows)]
 mod quick_hotkey;
 mod state;
+mod sync_recovery;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+static TRIM_TASK: platform::windows::webview_memory::IdleTask = platform::windows::webview_memory::IdleTask::new();
 static TRIM_REVISION: AtomicU64 = AtomicU64::new(0);
 static LAST_QA_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -20,6 +24,8 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn mark_qa_opened_now() {
+    #[cfg(windows)]
+    TRIM_TASK.cancel();
     TRIM_REVISION.fetch_add(1, Ordering::Relaxed);
     LAST_QA_OPEN_MS.store(now_epoch_ms(), Ordering::SeqCst);
 }
@@ -45,10 +51,11 @@ fn schedule_memory_trim(app: &tauri::AppHandle) {
             if let Some(w) = app.get_webview_window(label) { platform::windows::webview_memory::defer(&w); }
         }
         let handle = app.clone();
+        let cancel = TRIM_TASK.replace();
         let revision = TRIM_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
         tauri::async_runtime::spawn(async move {
             // 快速反复切换时保留 WebView 工作集，只在持续空闲后回收一次。
-            tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+            if tokio::time::timeout(std::time::Duration::from_secs(90), cancel).await.is_ok() { return; }
             if TRIM_REVISION.load(Ordering::Relaxed) != revision { return; }
             let main_visible = handle
                 .get_webview_window("main")
@@ -134,7 +141,7 @@ use state::{
     perform_create_folder, perform_delete_folder, perform_enable_winhello, perform_login,
     perform_login_api_key, perform_permanent_delete_cipher, perform_rename_folder,
     perform_restore_cipher, perform_self_test_cipher_passkey, perform_set_pin,
-    perform_soft_delete_cipher, perform_sync, perform_toggle_cipher_favorite, perform_unlock,
+    perform_soft_delete_cipher, perform_toggle_cipher_favorite, perform_unlock,
     perform_batch_import_ciphers,
     perform_unlock_with_pin, perform_unlock_with_winhello, perform_update_cipher,
     perform_update_pin_policy,
@@ -978,11 +985,15 @@ fn spawn_silent_sync_if_stale(app: tauri::AppHandle, min_stale_secs: i64) {
         if state.get_auto_sync_interval_mins() == 0 {
             return;
         }
+        let pending = *state.sync_retry.lock().await;
         let should_sync = {
             let guard = state.session.lock().await;
             let Some(session) = guard.as_ref() else {
                 return;
             };
+            if pending.is_some_and(|task| task.session == session.session_id) {
+                return;
+            }
             match session
                 .meta
                 .synced_at
@@ -1003,7 +1014,7 @@ fn spawn_silent_sync_if_stale(app: tauri::AppHandle, min_stale_secs: i64) {
         }
 
         let _ = app.emit("vault-sync-started", ());
-        match perform_sync(&state).await {
+        match sync_recovery::sync(&state).await {
             Ok(snapshot) => {
                 diag_log::debug("sync", &format!("auto-sync ok ciphers={}", snapshot.ciphers.len()));
                 let _ = app.emit("vault-synced", snapshot);
@@ -1068,7 +1079,7 @@ async fn get_app_status(state: State<'_, AppState>) -> Result<AppStatusDto, Stri
     drop(guard);
 
     let store = state.open_store()?;
-    if let Some((meta, _)) = store.load_account().map_err(|e| e.to_string())? {
+    if let Some(meta) = store.load_meta().map_err(|e| e.to_string())? {
         return Ok(AppStatusDto {
             status: "locked".into(),
             email: Some(meta.email),
@@ -1348,7 +1359,7 @@ async fn sync_vault(
             return Err(format!("刚刚已同步过，请 {wait_secs} 秒后再试"));
         }
     }
-    match perform_sync(&state).await {
+    match sync_recovery::sync(&state).await {
         Ok(snapshot) => {
             diag_log::debug("sync", &format!("manual-sync ok ciphers={}", snapshot.ciphers.len()));
             Ok(snapshot)
@@ -2059,7 +2070,7 @@ async fn execute_vault_import(
     }
 
     let app_for_emit = app.clone();
-    let outcome = perform_batch_import_ciphers(&state, inputs, |done, total| {
+    let outcome = perform_batch_import_ciphers(&state, inputs, None, |done, total| {
         if done == total || done % 3 == 0 {
             let _ = app_for_emit.emit("vault-import-progress", ImportProgressDto { done, total });
         }
@@ -2103,6 +2114,34 @@ fn pick_export_save_path(owner_hwnd: Option<isize>, is_csv: bool, default_name: 
     )
 }
 
+async fn verify_export_password(
+    meta_clone: litewarden_core::store::StoredAccountMeta,
+    master_pwd_clone: String,
+) -> Result<(), String> {
+    let kdf_cfg = match meta_clone.kdf {
+        0 => litewarden_core::crypto::KdfConfig::Pbkdf2Sha256 {
+            iterations: meta_clone.kdf_iterations.max(100_000),
+        },
+        1 => litewarden_core::crypto::KdfConfig::Argon2id {
+            iterations: meta_clone.kdf_iterations.max(1),
+            memory_mib: meta_clone.kdf_memory.unwrap_or(64),
+            parallelism: meta_clone.kdf_parallelism.unwrap_or(4),
+        },
+        other => return Err(format!("不支持的 KDF 类型: {other}")),
+    };
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mk = derive_master_key(&meta_clone.email, &master_pwd_clone, kdf_cfg)
+            .map_err(|e| format!("密钥派生失败: {e}"))?;
+        decrypt_user_key(&meta_clone.protected_key, &mk)
+            .map_err(|_| "主密码验证失败，请检查主密码是否正确".to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("验证任务异常: {e}"))??;
+
+    Ok(())
+}
+
 #[tauri::command]
 async fn export_vault_backup(
     app: tauri::AppHandle,
@@ -2126,29 +2165,8 @@ async fn export_vault_backup(
     };
 
     // 离线验证主密码正确性（防止他人趁未锁屏导出数据）
-    let master_pwd_clone = master_password.clone();
-    let meta_clone = meta.clone();
-    let kdf_cfg = match meta_clone.kdf {
-        0 => litewarden_core::crypto::KdfConfig::Pbkdf2Sha256 {
-            iterations: meta_clone.kdf_iterations.max(100_000),
-        },
-        1 => litewarden_core::crypto::KdfConfig::Argon2id {
-            iterations: meta_clone.kdf_iterations.max(1),
-            memory_mib: meta_clone.kdf_memory.unwrap_or(64),
-            parallelism: meta_clone.kdf_parallelism.unwrap_or(4),
-        },
-        other => return Err(format!("不支持的 KDF 类型: {other}")),
-    };
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let mk = derive_master_key(&meta_clone.email, &master_pwd_clone, kdf_cfg)
-            .map_err(|e| format!("密钥派生失败: {e}"))?;
-        decrypt_user_key(&meta_clone.protected_key, &mk)
-            .map_err(|_| "主密码验证失败，请检查主密码是否正确".to_string())?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("验证任务异常: {e}"))??;
-
+    verify_export_password(meta, master_password.clone()).await?;
+    let backup_dir = backups::directory(&snapshot.profile);
     let effective_backup_pwd = backup_password
         .as_deref()
         .map(str::trim)
@@ -2200,6 +2218,9 @@ async fn export_vault_backup(
     std::fs::write(&save_path, export_out.content.as_bytes())
         .map_err(|e| format!("写入备份文件失败: {e}"))?;
 
+    if format == ExportFormat::EncryptedJson {
+        backups::mark_manual(&backup_dir);
+    }
     Ok(ExportBackupResultDto {
         cancelled: false,
         path: Some(save_path.to_string_lossy().to_string()),
@@ -2767,7 +2788,7 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
     let wh_status = state.get_winhello_status();
 
     let store = state.open_store()?;
-    if let Some((meta, _)) = store.load_account().map_err(|e| e.to_string())? {
+    if let Some(meta) = store.load_meta().map_err(|e| e.to_string())? {
         return Ok(QuickAccessContextDto {
             target_generation, target_pending,
             registrations: vec![],
@@ -3240,6 +3261,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState::new(early_db_path))
         .setup(move |app| {
+            backups::start_scheduler(app.handle().clone());
             #[cfg(windows)]
             {
                 platform::windows::autostart::refresh_autostart_exe_if_enabled();
@@ -3291,7 +3313,7 @@ pub fn run() {
                             let handle = app_handle.clone();
                             tauri::async_runtime::spawn(async move {
                                 let state = handle.state::<AppState>();
-                                if let Ok(snapshot) = perform_sync(&state).await {
+                                if let Ok(snapshot) = sync_recovery::sync(&state).await {
                                     let _ = handle.emit("vault-synced", snapshot);
                                 }
                             });
@@ -3561,9 +3583,21 @@ pub fn run() {
             {
                 let app_for_autosync = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    let mut next = std::time::Instant::now();
                     loop {
-                        interval.tick().await;
+                        let state = app_for_autosync.state::<AppState>();
+                        let due = state.sync_retry.lock().await.as_ref().map(|r| r.due);
+                        if let Some(at) = due {
+                            let wait = at.saturating_duration_since(std::time::Instant::now());
+                            let _ = tokio::time::timeout(wait, sync_recovery::WAKE.notified()).await;
+                            sync_recovery::tick(&app_for_autosync).await;
+                            continue;
+                        }
+                        let wait = next.saturating_duration_since(std::time::Instant::now());
+                        if tokio::time::timeout(wait, sync_recovery::WAKE.notified()).await.is_ok() {
+                            continue;
+                        }
+                        next = std::time::Instant::now() + std::time::Duration::from_secs(60);
                         let mins = app_for_autosync
                             .state::<AppState>()
                             .get_auto_sync_interval_mins();
@@ -3625,6 +3659,10 @@ pub fn run() {
             decode_totp_qr_luma,
             read_clipboard_totp_qr,
             generate_password_cmd,
+            backups::backup_status,
+            backups::backup_policy,
+            backups::backup_pick,
+            backups::backup_restore,
             export_vault_backup,
             generate_passphrase_cmd,
             generate_pin_cmd,

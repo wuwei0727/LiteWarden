@@ -8,6 +8,7 @@ pub mod models;
 pub mod passkey;
 pub mod password_gen;
 pub mod pin;
+pub mod restore;
 pub mod store;
 pub mod totp;
 pub mod vault;

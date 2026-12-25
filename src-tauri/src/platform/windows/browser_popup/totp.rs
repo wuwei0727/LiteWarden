@@ -8,6 +8,10 @@ use litewarden_core::{
 use uuid::Uuid;
 
 pub(super) const WINDOW: Duration = Duration::from_secs(90);
+fn resume_unsent(reason: &str, age: Duration) -> bool {
+    age < WINDOW && matches!(reason, "已离开原浏览器窗口" | "原浏览器已隐藏" | "前台窗口已变化" | "页面或嵌入页来源暂不可读")
+}
+
 fn should_wait(remaining: u64, period: u64) -> bool {
     remaining <= 5.min(period.saturating_sub(1) / 2)
 }
@@ -238,6 +242,15 @@ fn linked_code<'a>(login: &VaultCipher, all: &'a [VaultCipher], page: &tauri::Ur
             && c.password == login.password => Some(c),
         _ => None,
     }
+}
+
+fn unique_direct(all: &[VaultCipher], page: &tauri::Url, input: &tauri::Url, id: &str, username: &str) -> bool {
+    if id.is_empty() || username.trim().is_empty() {
+        return false;
+    }
+    let mut matches = all.iter().filter(|c| code_match(c, page, input) == Some(Match::Direct));
+    matches.next().is_some_and(|c| c.id == id && c.username.as_deref() == Some(username))
+        && matches.next().is_none()
 }
 
 fn auto_code(kind: Match, related_login: bool, enabled: bool, strong: bool) -> bool {
@@ -747,6 +760,11 @@ impl Paused {
                             == Some(self.kind))
             })
             .ok_or("动态码账号或网址变化")?;
+        if self.target.codes.as_ref().is_some_and(|c| c.contextual && !c.automatic)
+            && !unique_direct(all, &self.target.page, &self.target.input_page, &self.cipher, &self.username)
+        {
+            return Err("单框动态码目标已变化");
+        }
         if let Some((key, login)) = &self.binding {
             if binding_key(session, login, &self.target.input_page).as_ref() != Some(key) {
                 return Err("登录账号变化");
@@ -904,6 +922,7 @@ fn bound<'a>(
 
 #[derive(Default)]
 pub(super) struct Request {
+    unsent: Option<Follow>,
     key: Option<String>,
     bound_id: Option<String>,
     source_login: Option<String>,
@@ -999,7 +1018,11 @@ impl Popup {
                         },
                         f.related,
                         self.settings.auto_totp,
-                        self.target.codes.as_ref().is_some_and(|c| c.automatic),
+                        self.target.codes.as_ref().is_some_and(|c| c.automatic ||
+                            (c.contextual && linked.is_none() && unique_direct(
+                                &session.snapshot.ciphers, &self.target.page, &self.target.input_page,
+                                &f.id, &f.username,
+                            ))),
                     ) {
                         self.otp.linked_login = linked.map(|_| f.id.clone());
                         self.otp.pending = Some((0, true));
@@ -1036,6 +1059,9 @@ impl Popup {
                     crate::diag_log::info("browser-popup", &format!("动态码保留点选：{hint}"));
                 }
             }
+            if matches!(self.otp.pending, Some((_, true))) {
+                self.otp.unsent = Some(f);
+            }
         } else {
             crate::diag_log::debug("browser-popup", "动态码保留点选：没有有效登录关联");
         }
@@ -1070,6 +1096,8 @@ impl Popup {
             self.data.code_hint = None;
         } else if !self.settings.auto_totp {
             self.data.code_hint = Some("自动填充已关闭");
+        } else if self.target.codes.as_ref().is_some_and(|c| c.contextual) {
+            self.data.code_hint = Some("无法唯一确认本次登录，请手动选择");
         } else if !self.target.codes.as_ref().is_some_and(|c| c.automatic) {
             self.data.code_hint = Some("缺少验证器标识，请手动选择");
         }
@@ -1131,6 +1159,25 @@ impl Popup {
         Some(())
     }
 
+    // 只退还尚未开始写入的登录关联，不携带旧验证码，也不重置首次登录时间。
+    pub fn return_unsent(&mut self, reason: &str, follow: &mut Option<Follow>) {
+        if follow.is_some() || self.data.expanded || !matches!(self.otp.pending, Some((_, true))) {
+            return;
+        }
+        if let Some(mut original) = self.otp.unsent.take()
+            && resume_unsent(reason, original.at.elapsed())
+        {
+            original.gap = Some(Instant::now());
+            *follow = Some(original);
+            crate::diag_log::info("browser-popup", "换码前失焦，保留未写入的登录关联，等待复核");
+        }
+    }
+
+    pub fn rollover_due(&self) -> bool {
+        self.otp.unsent.is_some() && !self.data.expanded
+            && self.otp.refresh.is_some_and(|at| Instant::now() >= at)
+    }
+
     pub fn code_ready(&self) -> bool {
         self.data.waiting.is_none()
             && self.otp.pending.is_some_and(|(i, automatic)| {
@@ -1172,6 +1219,7 @@ impl Popup {
         self.data.code_hint = None;
         self.data.codes.clear();
         self.data.waiting = None;
+        self.otp.unsent = None;
         self.otp.pending = None;
         self.focus_panel(window)
     }
@@ -1202,6 +1250,7 @@ impl Popup {
     }
 
     pub fn request_code(&mut self, index: usize) {
+        self.otp.unsent = None;
         self.otp.bind = false;
         self.data.waiting = None;
         self.otp.pending = Some((index, false));
@@ -1291,6 +1340,12 @@ impl Popup {
             return Some(());
         };
         self.refresh_codes(guard.as_ref()?)?;
+        if self.otp.unsent.as_ref().is_some_and(|f| f.at.elapsed() >= WINDOW) {
+            self.otp.unsent = None;
+            self.otp.pending = None;
+            self.data.waiting = None;
+            self.data.code_hint = Some("登录关联已过期，请手动选择");
+        }
         if let Some((index, automatic)) = self.otp.pending {
             let (code, remaining) = self.data.codes.get(index)?.as_ref()?;
             let id = &self.data.rows.get(index)?.cipher_id;
@@ -1302,6 +1357,14 @@ impl Popup {
             self.data.reused = used;
             if !used && !should_wait(*remaining, *self.otp.periods.get(index)?) {
                 self.data.waiting = None;
+                if automatic && self.target.codes.as_ref().is_some_and(|c| c.contextual && !c.automatic)
+                    && !unique_direct(&guard.as_ref()?.snapshot.ciphers, &self.target.page,
+                        &self.target.input_page, id, &self.data.rows.get(index)?.username)
+                {
+                    self.otp.pending = None;
+                    self.data.code_hint = Some("账号匹配已变化，请手动选择");
+                    return None;
+                }
                 if automatic && let Some(id) = &self.otp.linked_login {
                     let all = &guard.as_ref()?.snapshot.ciphers;
                     let login = all.iter().find(|c| &c.id == id)?;
@@ -1340,6 +1403,7 @@ impl Popup {
                         return None;
                     }
                 }
+                self.otp.unsent = None;
                 let until = deadline(*remaining);
                 let result = self.target.write_code(uia, code, automatic, 0, until);
                 recent.record(
@@ -1404,6 +1468,9 @@ impl Popup {
                 }
                 return None;
             }
+            if automatic && self.data.waiting.is_none() {
+                crate::diag_log::debug("browser-popup", "自动续填等待下一周期，尚未发送");
+            }
             self.data.waiting = Some(index);
         }
         window.emit_to(LABEL, EVENT, &self.data).ok()
@@ -1412,6 +1479,29 @@ impl Popup {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rollover_focus_regression() {
+        let mut recent = RecentCodes::default();
+        let mut session = Uuid::new_v4();
+        // 模拟连续多日切换账号、单双框、临近过期失焦、重新解锁。
+        for round in 0..10000u64 {
+            if round % 200 == 0 { session = Uuid::new_v4(); }
+            let start = round * 30;
+            let id = (round % 37).to_string();
+            let count = if round % 2 == 0 { 1 } else { 6 };
+            let age = Duration::from_secs(15);
+            assert!(should_wait(5, 30));
+            assert!(resume_unsent("已离开原浏览器窗口", age));
+            assert!(!should_wait(30, 30));
+            assert!(!resume_unsent("用户关闭", age));
+            assert!(!resume_unsent("已离开原浏览器窗口", WINDOW + age));
+            assert!(!recent.used(session, &id, start + 30));
+            recent.record(session, &id, start + 60, count, &Ok(()));
+            assert!(recent.used(session, &id, start + 31));
+            assert_eq!(recent.sent.len(), 1);
+        }
+    }
+
     use super::*;
     #[test]
     fn repeated_login_waits_until_actual_rollover() {
@@ -1518,6 +1608,14 @@ mod tests {
             "hasTotp":true,"favorite":false,"deleted":false,"uris":["https://dash.example.org/login"],
             "desktopRules":[],"passkeys":[],"fields":[]
         })).unwrap();
+        let one = std::slice::from_ref(&c);
+        assert!(unique_direct(one, &page, &page, "id", "test"));
+        assert!(!unique_direct(one, &page, &page, "other", "test"));
+        assert!(!unique_direct(one, &page, &page, "id", "different"));
+        assert!(!unique_direct(one, &page, &tauri::Url::parse("https://other.example.org").unwrap(), "id", "test"));
+        let mut other = c.clone();
+        other.id = "second".into();
+        assert!(!unique_direct(&[c.clone(), other], &page, &page, "id", "test"));
         assert!(manual_login(&[c.clone()], &page, "test").is_some());
         assert!(manual_login(&[c.clone()], &page, "other").is_none());
         assert!(manual_login(&[c.clone(), c.clone()], &page, "test").is_none());

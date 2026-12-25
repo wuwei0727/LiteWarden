@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { subscribe } from "@/lib/events";
 import {
@@ -192,6 +193,27 @@ export function VaultWorkspace({
     setToast(msg);
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   };
+
+  useEffect(() => {
+    let disposed = false;
+    const check = async () => {
+      try {
+        const { last } = await invoke<{ last: number }>("backup_status", { mode: "tick" });
+        if (disposed || (last && Date.now() / 1000 - last < 30 * 86400)) return;
+        const key = "backupNotice:" + JSON.stringify([snapshot.profile.serverUrl, snapshot.profile.id]);
+        if (Date.now() - Number(localStorage.getItem(key)) < 7 * 86400000) return;
+        showToast(last ? "超过 30 天未备份，请查看设置中的存储与备份" : "本机暂无加密备份记录，建议前往设置备份");
+        localStorage.setItem(key, String(Date.now()));
+      } catch {
+        if (!disposed) showToast("备份检查未完成，请查看设置中的存储与备份");
+      }
+    };
+    const timer = window.setTimeout(check, 3000);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [snapshot.profile.id, snapshot.profile.serverUrl]);
 
   useEffect(() => {
     if (focusSearch.current && section === "vault" && !mobileDetailOpen) {

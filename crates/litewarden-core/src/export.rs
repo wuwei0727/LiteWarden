@@ -59,7 +59,7 @@ fn cipher_fields_json(cipher: &VaultCipher) -> Vec<Value> {
         .collect()
 }
 
-fn build_plain_json_value(snapshot: &VaultSnapshot, include_deleted: bool) -> (Value, usize) {
+pub(crate) fn build_plain_json_value(snapshot: &VaultSnapshot, include_deleted: bool) -> (Value, usize) {
     let folders: Vec<Value> = snapshot
         .folders
         .iter()
@@ -437,5 +437,42 @@ mod tests {
         assert!(out.content.contains("\"工作,常用\""));
         assert!(out.content.contains("\"s3cr3t,pass\""));
         assert!(out.content.contains("\"\"Line2\"\""));
+    }
+
+    #[test]
+    fn protected_restore_checks_all_types_and_conflicts() {
+        let mut source = sample_snapshot();
+        source.ciphers.truncate(1);
+        for kind in 2..=4 {
+            let mut c = source.ciphers[0].clone();
+            c.id = format!("kind{kind}");
+            c.cipher_type = kind;
+            c.card = (kind == 3).then(Default::default);
+            c.identity = (kind == 4).then(Default::default);
+            source.ciphers.push(c);
+        }
+        let raw = build_vault_export(&source, ExportFormat::EncryptedJson, Some("demo"), false)
+            .unwrap()
+            .content;
+        let mut target = source.clone();
+        target.ciphers.truncate(2);
+        target.ciphers[0].password = Some("other".into());
+        let rows = crate::restore::inspect(&raw, "demo", &target).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.status).collect::<Vec<_>>(),
+            ["冲突", "重复", "新增", "新增"]
+        );
+        assert_eq!(rows[0].input.password, source.ciphers[0].password);
+        assert_eq!(
+            rows[0].input.uri_entries.as_ref().unwrap()[0].match_type,
+            Some(0)
+        );
+        assert!(rows[2].input.card.is_some() && rows[3].input.identity.is_some());
+        assert!(crate::restore::inspect(&raw, "wrong", &target).is_err());
+        let mut tampered: Value = serde_json::from_str(&raw).unwrap();
+        tampered["data"] = json!("2.invalid");
+        assert!(crate::restore::inspect(&tampered.to_string(), "demo", &target).is_err());
+        tampered["kdfIterations"] = json!(999999999);
+        assert!(crate::restore::inspect(&tampered.to_string(), "demo", &target).is_err());
     }
 }

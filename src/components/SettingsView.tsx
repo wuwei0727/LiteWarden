@@ -1,3 +1,4 @@
+import { BackupPanel } from "./BackupPanel";
 import { SignupPreferences } from "./SignupPreferences";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { getVersion } from "@tauri-apps/api/app";
@@ -481,7 +482,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
     { id: "autofill" as const, label: "自动填充", desc: "全局热键、输入节奏与窗口规则", icon: Keyboard },
     { id: "signup" as const, label: "注册助手", desc: "管理注册时常用的信息，选择浏览器浮窗中显示的建议", icon: UserPlus },
     { id: "passkey" as const, label: "通行密钥", desc: "Win11 系统 Passkey 提供程序", icon: Fingerprint },
-    { id: "storage" as const, label: "存储与备份", desc: "数据目录迁移与加密备份导出", icon: HardDrive },
+    { id: "storage" as const, label: "存储与备份", desc: "数据迁移、自动备份与恢复", icon: HardDrive },
     { id: "about" as const, label: "关于与卸载", desc: "安全架构、版本与一键卸载", icon: Trash2 },
   ] as const;
 
@@ -1924,6 +1925,8 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
           {storageMsg && <div className="text-[11px] text-success">{storageMsg}</div>}
           {storageErr && <div className="text-[11px] text-danger">{storageErr}</div>}
         </section>
+
+        <BackupPanel key={JSON.stringify([snapshot.profile.serverUrl,snapshot.profile.id])} refresh={exportMsg} />
 
         {/* 密码库本地导出备份 */}
         <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">

@@ -107,6 +107,16 @@ impl VaultStore {
         )?)
     }
 
+    /// 锁屏和快捷窗只需要账号信息，避免反复读取整库密文。
+    pub fn load_meta(&self) -> CoreResult<Option<StoredAccountMeta>> {
+        let raw: Option<String> = self.conn.query_row(
+            "SELECT meta_json FROM account_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        ).optional()?;
+        Ok(raw.map(|json| serde_json::from_str(&json)).transpose()?)
+    }
+
     pub fn load_account(&self) -> CoreResult<Option<(StoredAccountMeta, Option<String>)>> {
         let row = self
             .conn
@@ -369,6 +379,19 @@ impl VaultStore {
 #[cfg(test)]
 mod popup_usage_tests {
     use super::*;
+
+    #[test]
+    fn locked_status_never_reads_the_cache_blob() {
+        let store = VaultStore::open_in_memory().unwrap();
+        assert!(store.load_meta().unwrap().is_none());
+        let meta = r#"{"email":"demo@example.test","serverUrl":"https://example.test","deviceId":"demo","kdf":0,"kdfIterations":600000,"protectedKey":"fixture","acceptInvalidCerts":false}"#;
+        store.conn.execute(
+            "INSERT INTO account_state(id,meta_json,raw_sync_json) VALUES(1,?1,zeroblob(1048576))",
+            [meta],
+        ).unwrap();
+        assert_eq!(store.load_meta().unwrap().unwrap().device_id,"demo");
+        assert!(store.load_account().is_err());
+    }
 
     #[test]
     fn popup_counts_are_local_to_the_origin_pair() {

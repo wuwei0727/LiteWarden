@@ -1531,6 +1531,12 @@ fn listen(
                 retry = None;
                 if let Some(p) = active.as_mut() {
                     let Err(reason) = p.poll_visibility(&state, &uia, &window) else {
+                        // 同一控件反复派发焦点事件时，不依赖消息队列空闲才能换码。
+                        if p.rect_gap.is_none() && p.rollover_due()
+                            && p.tick_code(&state, &uia, &window, &mut paused, &mut recent_codes).is_none()
+                        {
+                            close(&window, &mut active);
+                        }
                         due = None;
                         continue;
                     };
@@ -1541,6 +1547,7 @@ fn listen(
                             continue;
                         }
                     }
+                    p.return_unsent(reason, &mut follow);
                     // 先收起旧浮窗，延迟设置只用于识别下一个输入框。
                     if let Some(old) = close(&window, &mut active) {
                         log_close(&old, reason);
@@ -2120,6 +2127,7 @@ fn listen(
                             Err("账号建议已关闭")
                         };
                         if let Err(reason) = visible {
+                            p.return_unsent(reason, &mut follow);
                             log_close(p, reason);
                             close(&window, &mut active);
                         } else {
@@ -2238,7 +2246,7 @@ fn listen(
                             follow = totp::Follow::from_manual(m, &state, true);
                         }
                         if p.data.mode == "totp" && p.settings.auto_totp
-                            && p.target.codes.as_ref().is_some_and(|c| !c.automatic)
+                            && p.target.codes.as_ref().is_some_and(|c| !c.automatic && !c.contextual)
                             && follow.as_ref().is_some_and(|f| f.expects(Field::Totp))
                             && probe_retry("等待验证器说明加载", attempt).is_some()
                         {
@@ -2353,10 +2361,14 @@ fn listen(
                         {
                             due = Some(Instant::now() + Duration::from_millis(p.settings.delay_ms));
                         }
+                        p.return_unsent(reason, &mut follow);
                         log_close(p, reason);
                         close(&window, &mut active);
                     } else if let Some(p) = active.as_mut().filter(|p| p.data.mode == "totp" && !p.data.expanded && p.rect_gap.is_none()) {
                         if p.tick_code(&state, &uia, &window, &mut paused, &mut recent_codes).is_none() {
+                            if paused.is_none() && unsafe { GetForegroundWindow() } != p.target.hwnd {
+                                p.return_unsent("前台窗口已变化", &mut follow);
+                            }
                             close(&window, &mut active);
                         }
                     }

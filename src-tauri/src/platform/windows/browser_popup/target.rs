@@ -998,7 +998,14 @@ impl Target {
                 target.codes = Some(
                     target
                         .code_fields(uia)
-                        .ok_or("动态码分格尚未就绪")?,
+                        .ok_or_else(|| {
+                            let r = target.rect;
+                            if r.right - r.left > 2 * (r.bottom - r.top) {
+                                "等待验证器说明加载"
+                            } else {
+                                "动态码分格尚未就绪"
+                            }
+                        })?,
                 );
             } else if kind == Field::Username {
                 match target.find_pair(uia) {

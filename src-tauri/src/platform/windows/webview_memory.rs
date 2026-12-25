@@ -7,6 +7,32 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use wv_core::Interface;
 
+// 替换发送端立即唤醒旧任务，避免快速切窗时每次隐藏都持有窗口直到超时。
+pub struct IdleTask(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+impl IdleTask {
+    pub const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+    pub fn replace(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+    pub fn cancel(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+fn idle_task(label: &str) -> &'static IdleTask {
+    static TASKS: [IdleTask; 4] = [const { IdleTask::new() }; 4];
+    &TASKS[match label {
+        "main" => 0,
+        "quick-access" => 1,
+        "autofill-popup" => 2,
+        "login-save" => 3,
+        _ => unreachable!(),
+    }]
+}
+
 static MAIN: AtomicU64 = AtomicU64::new(0);
 static QUICK: AtomicU64 = AtomicU64::new(0);
 static SUGGESTIONS: AtomicU64 = AtomicU64::new(0);
@@ -69,16 +95,18 @@ fn apply(window: &WebviewWindow, ticket: u64, idle: bool) {
 }
 
 pub fn wake(window: &WebviewWindow) {
+    idle_task(window.label()).cancel();
     let ticket = revision(window.label()).fetch_add(1, Ordering::AcqRel) + 1;
     apply(window, ticket, false);
 }
 
 pub fn defer(window: &WebviewWindow) {
+    let cancel = idle_task(window.label()).replace();
     let counter = revision(window.label());
     let ticket = counter.fetch_add(1, Ordering::AcqRel) + 1;
     let w = window.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+        if tokio::time::timeout(std::time::Duration::from_secs(12), cancel).await.is_ok() { return; }
         if current(counter, ticket) {
             apply(&w, ticket, true);
         }
@@ -99,4 +127,19 @@ fn reopening_cancels_only_its_own_idle_work() {
     let visible = clock.fetch_add(1, Ordering::AcqRel) + 1;
     assert!(!current(&clock, hidden));
     assert!(current(&clock, visible));
+}
+
+#[test]
+fn repeated_idle_scheduling_releases_previous_waiter() {
+    use tokio::sync::oneshot::error::TryRecvError;
+    let task = IdleTask::new();
+    let mut previous = task.replace();
+    for _ in 0..10_000 {
+        let mut current = task.replace();
+        assert_eq!(previous.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(current.try_recv(), Err(TryRecvError::Empty));
+        previous = current;
+    }
+    task.cancel();
+    assert_eq!(previous.try_recv(), Err(TryRecvError::Closed));
 }
