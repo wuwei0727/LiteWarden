@@ -1642,6 +1642,11 @@ where
     let mut first_error: Option<String> = None;
 
     for (idx, input) in inputs.into_iter().enumerate() {
+        if let Some(id) = expected_session
+            && !state.session.lock().await.as_ref().is_some_and(|s| s.session_id == id)
+        {
+            return Err("恢复已停止，部分条目可能已写入。请解锁并同步后重新预览。".into());
+        }
         let payload = match encrypt_cipher_for_create(&input, &ctx.user_key) {
             Ok(p) => p,
             Err(e) => {
@@ -1658,6 +1663,11 @@ where
             Ok(c) => Ok(c),
             Err(CoreError::ApiError { status: 401, .. }) => {
                 refresh_write_token(&mut ctx).await?;
+                if let Some(id) = expected_session
+                    && !state.session.lock().await.as_ref().is_some_and(|s| s.session_id == id)
+                {
+                    return Err("恢复已停止，请解锁并同步后重新预览".into());
+                }
                 ctx.client
                     .create_cipher(&ctx.access_token, &payload)
                     .await
@@ -1712,41 +1722,37 @@ async fn fetch_latest_raw_cipher(
     }
 }
 
+fn check_edit_revision(expected: &str, latest: Option<&str>) -> Result<(), String> {
+    if expected.trim().is_empty() || latest != Some(expected) {
+        return Err("条目版本已变化或无法核对，未写入。请保留需要的修改，同步后重新打开条目。".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_edit_cannot_replace_remote_changes() {
+    assert!(check_edit_revision("v1", Some("v1")).is_ok());
+    assert!(check_edit_revision("v1", Some("v2")).is_err());
+    assert!(check_edit_revision("v1", None).is_err());
+    assert!(check_edit_revision("", Some("")).is_err());
+}
+
 pub async fn perform_update_cipher(
     state: &AppState,
     cipher_id: String,
     input: CipherWriteInput,
+    revision: &str,
+    draft: Option<&str>,
 ) -> Result<VaultSnapshot, String> {
-    update_for_draft(state, cipher_id, input, None).await
-}
-
-pub async fn update_for_draft(
-    state: &AppState,
-    cipher_id: String,
-    input: CipherWriteInput,
-    draft: Option<(&str, &str)>,
-) -> Result<VaultSnapshot, String> {
-    let mut ctx = prepare_write_for_draft(state, draft.map(|d| d.0)).await?;
+    let mut ctx = prepare_write_for_draft(state, draft).await?;
     let mut raw_sync = load_cached_raw_sync(state)?;
-
-    // 写回前先从云端拉取最新单条记录，确保 revisionDate、Passkey 与其他设备修改绝不被旧缓存覆盖
-    let latest_existing = match fetch_latest_raw_cipher(&mut ctx, &cipher_id).await {
-        Ok(c) => c,
-        Err(_) if draft.is_some() => return Err("无法核对最新条目，请同步后重试".into()),
-        Err(_) => raw_sync
-            .ciphers
-            .iter()
-            .find(|c| c.id == cipher_id)
-            .cloned()
-            .ok_or_else(|| "找不到要修改的条目，请先同步刷新".to_string())?,
-    };
-
-    if let Some((_, revision)) = draft {
-        if latest_existing.revision_date.as_deref() != Some(revision)
-            || latest_existing.deleted_date.is_some() || latest_existing.organization_id.is_some()
-            || latest_existing.cipher_type != 1 {
-            return Err("条目已变化，请同步后再试".into());
-        }
+    let latest_existing = fetch_latest_raw_cipher(&mut ctx, &cipher_id).await
+        .map_err(|_| "无法核对云端版本，未写入。请检查网络并同步后再试。")?;
+    check_edit_revision(revision, latest_existing.revision_date.as_deref())?;
+    if latest_existing.deleted_date.is_some() || latest_existing.organization_id.is_some()
+        || (draft.is_some() && latest_existing.cipher_type != 1)
+    {
+        return Err("条目已删除或不可编辑，请同步后再试".into());
     }
     let mut encrypted = encrypt_cipher_for_update(&latest_existing, &input, &ctx.user_key)
         .map_err(|e| e.to_string())?;
@@ -1803,16 +1809,11 @@ pub async fn perform_toggle_cipher_favorite(
     let mut ctx = prepare_authed_write(state).await?;
     let mut raw_sync = load_cached_raw_sync(state)?;
 
-    let mut latest_existing = match fetch_latest_raw_cipher(&mut ctx, &cipher_id).await {
-        Ok(c) => c,
-        Err(_) => raw_sync
-            .ciphers
-            .iter()
-            .find(|c| c.id == cipher_id)
-            .cloned()
-            .ok_or_else(|| "找不到指定条目".to_string())?,
-    };
-
+    let mut latest_existing = fetch_latest_raw_cipher(&mut ctx, &cipher_id).await
+        .map_err(|_| "无法核对云端版本，收藏状态未修改，请同步后重试")?;
+    if latest_existing.deleted_date.is_some() {
+        return Err("条目已删除，请同步后再试".into());
+    }
     if latest_existing.organization_id.is_some() {
         return Err("组织共享条目当前处于只读保护模式，暂不支持修改".into());
     }

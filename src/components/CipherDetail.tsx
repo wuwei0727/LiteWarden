@@ -181,19 +181,28 @@ function TotpCard({ cipherId, totpSecret, pairedWithCreds, onCopy }: TotpCardPro
       pending = true;
       try {
         const res = await api.getTotp(totpSecret);
-        if (!cancelled) setTotp(res);
+        if (!cancelled && !document.hidden) setTotp(res);
       } catch {
         if (!cancelled) setTotp(null);
       } finally {
         pending = false;
       }
     };
-    void refresh();
-    const timer = window.setInterval(() => {
+    let timer: number | undefined;
+    const updateVisibility = () => {
+      window.clearInterval(timer);
+      if (document.hidden) {
+        setTotp(null);
+        return;
+      }
       void refresh();
-    }, 1000);
+      timer = window.setInterval(refresh, 1000);
+    };
+    updateVisibility();
+    document.addEventListener("visibilitychange", updateVisibility);
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", updateVisibility);
       window.clearInterval(timer);
     };
   }, [cipherId, totpSecret]);

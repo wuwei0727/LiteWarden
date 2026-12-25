@@ -51,7 +51,6 @@ import {
   type MatchReason,
   type QuickAccessContextDto,
   type VaultFolder,
-  type TotpCode,
   type VaultCipher,
 } from "@/lib/tauri";
 
@@ -267,7 +266,6 @@ export function QuickAccessWindow() {
 
   // 右侧预览状态
   const [idle, setIdle] = useState(false);
-  const [liveTotp, setLiveTotp] = useState<TotpCode | null>(null);
 
   // 锁定态快速解锁（支持 PIN / 主密码切换）
   const [unlockMethod, setUnlockMethod] = useState<"pin" | "master">("master");
@@ -425,7 +423,6 @@ export function QuickAccessWindow() {
         setDraft(null);
         setEditingCipher(null);
         setCtx(null);
-        setLiveTotp(null);
         setUnlockSecret("");
         setQuery("");
         setNotice(null);
@@ -650,32 +647,6 @@ export function QuickAccessWindow() {
   const activeItem = orderedItems[selectedIndex] ?? null;
   const activeCipher = activeItem?.cipher ?? null;
 
-  // 右侧预览实时 2FA 动态码倒计时（含下一周期预览码）
-  useEffect(() => {
-    const secret = idle ? null : activeCipher?.totpSecret;
-    if (!secret) {
-      setLiveTotp(null);
-      return;
-    }
-    let cancelled = false;
-    const refresh = () => {
-      void api
-        .getTotp(secret)
-        .then((res) => {
-          if (!cancelled) setLiveTotp(res);
-        })
-        .catch(() => {
-          if (!cancelled) setLiveTotp(null);
-        });
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 1000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [idle, activeCipher?.id, activeCipher?.totpSecret]);
-
   const copyField = useCallback(
     async (_key: string, value: string, sensitive: boolean, label: string, hideAfter = false) => {
       if (!value) {
@@ -815,6 +786,7 @@ export function QuickAccessWindow() {
   };
 
   useEffect(() => {
+    let cancelled = false;
     const onKeyDown = (e: KeyboardEvent) => {
       if (draft) return; // 新增时由编辑器处理 Esc，其他按键交给表单。
       if (e.key === "Escape") {
@@ -858,8 +830,13 @@ export function QuickAccessWindow() {
         void runFill("smart");
       } else if (e.ctrlKey && e.altKey && keyLower === "c") {
         e.preventDefault();
-        if (liveTotp?.code) {
-          void copyField("totp", liveTotp.code, true, "动态验证码", true);
+        if (idle || e.repeat) return;
+        if (activeCipher?.totpSecret) {
+          void api.getTotp(activeCipher.totpSecret).then(({ code }) => {
+            if (!cancelled) void copyField("totp", code, true, "动态验证码", true);
+          }).catch(() => {
+            if (!cancelled) showTempNotice("无法生成动态码，请检查条目设置");
+          });
         } else {
           showTempNotice("该条目未配置 2FA 动态验证码");
         }
@@ -894,7 +871,10 @@ export function QuickAccessWindow() {
     };
 
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [
     activeCipher?.password,
     activeCipher?.username,
@@ -902,7 +882,9 @@ export function QuickAccessWindow() {
     ctx?.status,
     draft,
     editingCipher,
-    liveTotp?.code,
+    activeCipher?.id,
+    activeCipher?.totpSecret,
+    idle,
     orderedItems.length,
     runBindTarget,
     runFill,
@@ -1567,7 +1549,7 @@ export function QuickAccessWindow() {
                             fields: cipher.fields,
                             card: cipher.card ?? null,
                             identity: cipher.identity ?? null,
-                          });
+                          }, cipher.revisionDate);
                           const refreshed = await api.getQuickAccessContext();
                           setCtx(refreshed);
                           showTempNotice(successMsg);

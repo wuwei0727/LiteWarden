@@ -287,7 +287,7 @@ function CodePanel({ data }: { data: Suggestions }) {
       <Close id={data.id} />
     </header>
     {data.destination && <Destination data={data} />}
-    {data.code_hint && !data.remember_code && <div className="flex h-9 shrink-0 items-center border-b bg-primary-soft px-2.5 text-xs text-fg-muted">{data.code_hint}</div>}
+    {data.code_hint && !data.remember_code && <div role="status" className="flex h-9 shrink-0 items-center gap-1.5 border-b bg-primary-soft px-2.5 text-xs text-fg"><ShieldCheck className="size-4 shrink-0 text-primary" /><span className="truncate" title={data.code_hint}>{data.code_hint}</span></div>}
     {!data.rows.length && <div className="flex flex-1 items-center justify-center text-xs text-fg-muted">本站没有匹配的动态码</div>}
     <div className="lw-scroll min-h-0 flex-1 overflow-y-auto px-1.5" ref={list}>
       {data.rows.map((row, i) => {
@@ -300,7 +300,7 @@ function CodePanel({ data }: { data: Suggestions }) {
             <Account row={row} />
             <span className="shrink-0 text-right">
               <span className="block font-mono text-sm font-semibold tracking-wider text-primary-hover">
-                {waiting ? (data.reused ? "本轮已填" : "即将换码") : code?.[0].replace(/^(\d{3})(\d{3})$/, "$1 $2") || "不可用"}
+                {waiting ? (data.reused ? "本轮已填" : "等待新码") : code?.[0].replace(/^(\d{3})(\d{3})$/, "$1 $2") || "不可用"}
               </span>
               {code && <span className="text-[11px] text-fg-muted">{code[1]} {waiting ? "秒后自动填入" : data.remember_code && i === 0 ? "秒 · 仅填这次" : row.related ? "秒 · 相关 · 手动填入" : "秒 · 填入"}</span>}
             </span>

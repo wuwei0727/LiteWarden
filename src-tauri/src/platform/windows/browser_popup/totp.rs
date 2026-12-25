@@ -1123,6 +1123,15 @@ impl Popup {
         self.refresh_codes(session).ok_or("动态码不可用")
     }
 
+    fn manual_code_fallback(&mut self, hint: &'static str) {
+        self.otp.unsent = None;
+        self.otp.pending = None;
+        self.otp.bind = false;
+        self.data.waiting = None;
+        self.data.reused = false;
+        self.data.code_hint = Some(hint);
+    }
+
     fn refresh_codes(&mut self, session: &UnlockedSession) -> Option<()> {
         if Some(session.session_id) != self.otp.session {
             return None;
@@ -1155,7 +1164,9 @@ impl Popup {
             return None;
         }
         self.data.codes = codes;
-        self.otp.refresh = Some(Instant::now() + Duration::from_millis(850));
+        // 对齐下一秒，避免同一秒内反复生成动态码，写入前仍重新核验。
+        let ms = chrono::Utc::now().timestamp_millis().rem_euclid(1000) as u64;
+        self.otp.refresh = Some(Instant::now() + Duration::from_millis(1010 - ms));
         Some(())
     }
 
@@ -1253,6 +1264,7 @@ impl Popup {
         self.otp.unsent = None;
         self.otp.bind = false;
         self.data.waiting = None;
+        self.data.code_hint = None;
         self.otp.pending = Some((index, false));
     }
 
@@ -1341,13 +1353,16 @@ impl Popup {
         };
         self.refresh_codes(guard.as_ref()?)?;
         if self.otp.unsent.as_ref().is_some_and(|f| f.at.elapsed() >= WINDOW) {
-            self.otp.unsent = None;
-            self.otp.pending = None;
-            self.data.waiting = None;
-            self.data.code_hint = Some("登录关联已过期，请手动选择");
+            self.manual_code_fallback("登录关联已过期，请手动选择");
+            drop(guard);
+            return present(window, self);
         }
         if let Some((index, automatic)) = self.otp.pending {
-            let (code, remaining) = self.data.codes.get(index)?.as_ref()?;
+            let Some((code, remaining)) = self.data.codes.get(index)?.as_ref() else {
+                self.manual_code_fallback("当前动态码不可用，请选择其他条目");
+                drop(guard);
+                return present(window, self);
+            };
             let id = &self.data.rows.get(index)?.cipher_id;
             let session = self.otp.session?;
             let used = recent.used(session, id, self.otp.generated_at);
@@ -1361,9 +1376,9 @@ impl Popup {
                     && !unique_direct(&guard.as_ref()?.snapshot.ciphers, &self.target.page,
                         &self.target.input_page, id, &self.data.rows.get(index)?.username)
                 {
-                    self.otp.pending = None;
-                    self.data.code_hint = Some("账号匹配已变化，请手动选择");
-                    return None;
+                    self.manual_code_fallback("账号匹配已变化，请手动选择");
+                    drop(guard);
+                    return present(window, self);
                 }
                 if automatic && let Some(id) = &self.otp.linked_login {
                     let all = &guard.as_ref()?.snapshot.ciphers;
@@ -1449,11 +1464,9 @@ impl Popup {
                     if automatic && self.pause_code(paused, sent, until) {
                         return None;
                     }
-                    if automatic && sent == 0 && self.target.current(uia) {
-                        self.otp.pending = None;
-                        self.data.waiting = None;
-                        self.data.code_hint = Some("自动填入中断，请手动选择");
-                        return Some(());
+                    if sent == 0 && self.target.current(uia) {
+                        self.manual_code_fallback("未填入，请核对输入框后重试");
+                        return present(window, self);
                     }
                 } else {
                     state.touch_activity();

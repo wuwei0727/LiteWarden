@@ -2400,7 +2400,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               {updateErr && <div className="text-[11px] text-danger break-all">{updateErr}</div>}
             </section>
 
-            <AutofillDiagnostics />
+            <AutofillDiagnostics status={diagStatus} onStatus={setDiagStatus} />
             {/* 诊断日志与问题反馈 */}
             <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
               <div className="flex items-start justify-between gap-3">
@@ -2410,7 +2410,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                     诊断日志与问题反馈
                   </div>
                   <p className="mt-0.5 text-[11px] text-fg-muted">
-                    遇到闪退、同步或自动填充异常时，可一键导出脱敏诊断报告（绝不包含密码库、账号、密码或密钥）。
+                    报告只含运行环境、日志分类统计和填充事件摘要，不导出原始日志、网址或账号。
                   </p>
                 </div>
                 {diagStatus && (
@@ -2570,7 +2570,10 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   );
 }
 
-function AutofillDiagnostics() {
+function AutofillDiagnostics({ status, onStatus }: {
+  status: DiagnosticLogStatusDto | null;
+  onStatus: (s: DiagnosticLogStatusDto) => void;
+}) {
   const [rows, setRows] = useState<[string, string, string][]>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -2579,18 +2582,25 @@ function AutofillDiagnostics() {
     setError(false);
     try {
       const { invoke } = await import("@tauri-apps/api/core");
+      onStatus(await api.getDiagnosticLogStatus());
       setRows(await invoke<[string, string, string][]>("autofill_diagnostics"));
     } catch { setError(true); }
     finally { setBusy(false); }
   }
   return <section className="space-y-3 rounded-xl border border-border bg-surface p-4 text-xs">
     <div className="flex items-center justify-between gap-3">
-      <h3 className="font-medium text-fg">自动填充诊断中心</h3>
+      <h3 className="font-medium text-fg">运行与自动填充诊断</h3>
       <button type="button" disabled={busy} onClick={refresh} className="rounded-lg bg-primary/10 px-3 py-1.5 text-primary hover:bg-primary/20">
         {busy ? "读取中…" : rows ? "刷新" : "查看最近记录"}
       </button>
     </div>
-    <p className="text-fg-muted">按时间倒序显示最近 20 条提示，连续相同的结果已合并。仅在点击时读取本机日志。</p>
+    {status && <dl className="grid grid-cols-2 gap-2 rounded-lg bg-bg-subtle/50 p-3">
+      <div><dt className="text-fg-muted">密码库</dt><dd>{status.unlocked ? "已解锁" : "已锁定"}</dd></div>
+      <div><dt className="text-fg-muted">自动同步</dt><dd>{status.syncMinutes ? `每 ${status.syncMinutes} 分钟` : "已关闭"}</dd></div>
+      <div><dt className="text-fg-muted">同步状态</dt><dd>{status.syncBusy ? "同步中" : status.retrySecs != null ? `约 ${status.retrySecs} 秒后重试` : "空闲"}</dd></div>
+      <div><dt className="text-fg-muted">本次运行最近同步成功</dt><dd>{status.lastSyncMs ? new Date(status.lastSyncMs).toLocaleString() : "暂无记录"}</dd></div>
+    </dl>}
+    <p className="text-fg-muted">点击刷新可重新读取状态和最近 20 条填充提示。相邻重复提示已合并。</p>
     {error ? <p role="alert">无法读取诊断记录，请稍后重试。</p> : rows && <div className="max-h-64 divide-y divide-border overflow-y-auto">
       {!rows.length && <p>暂无相关记录，请触发一次自动填充后刷新。</p>}
       {rows.map(([time, status, tip], i) => <div key={i} className="space-y-1 py-2">

@@ -45,6 +45,10 @@ pub async fn sync(state: &AppState) -> Result<VaultSnapshot, String> {
 
 async fn attempt(state: &AppState, session: Uuid, n: usize) -> Result<VaultSnapshot, String> {
     let result = perform_sync(state, session).await;
+    // 并发触发被拒绝时，不覆盖正在执行的任务所安排的恢复计划。
+    if matches!(&result, Err(e) if e == "正在同步中，请稍候") {
+        return result;
+    }
     let mut retry = state.sync_retry.lock().await;
     if !state
         .session
@@ -63,8 +67,13 @@ async fn attempt(state: &AppState, session: Uuid, n: usize) -> Result<VaultSnaps
         *retry = None;
     }
     WAKE.notify_one();
-    if retry.is_some() {
+    if let Some(r) = retry.as_ref() {
         crate::diag_log::info("sync", "同步网络异常，已安排延迟重试");
+        return Err(format!("同步暂时失败，{} 秒后自动重试（第 {} 次，共 {} 次）",
+            DELAYS[r.attempt], r.attempt + 1, DELAYS.len()));
+    }
+    if n >= DELAYS.len() && result.as_ref().is_err_and(|e| transient(e)) {
+        return Err("自动重试已结束，网络恢复后可手动同步".into());
     }
     result
 }
@@ -104,6 +113,19 @@ pub async fn tick(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_backoff_never_retries_conflicts() {
+        let now = Instant::now();
+        let owner = Uuid::new_v4();
+        let mut pending = next(owner, 0, "网络请求失败: offline", now);
+        assert!(pending.take_if(|r| r.due <= now).is_none());
+        let task = pending.take_if(|r| r.due <= now + Duration::from_secs(10)).unwrap();
+        assert!(pending.is_none());
+        let backoff = next(owner, task.attempt + 1, "服务端返回错误 (503): busy", task.due).unwrap();
+        assert_eq!(backoff.due - task.due, Duration::from_secs(30));
+        assert!(next(owner, 0, "服务端返回错误 (409): conflict", now).is_none());
+    }
+
     #[test]
     fn bounded_recovery() {
         let session = Uuid::new_v4();

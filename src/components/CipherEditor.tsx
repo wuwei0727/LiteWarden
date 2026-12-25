@@ -136,6 +136,7 @@ export function CipherEditor({
   onCancel,
 }: CipherEditorProps) {
   const isEdit = mode === "edit" && !!initialCipher;
+  const openedRevision = useRef(initialCipher?.revisionDate);
 
   const [cipherType, setCipherType] = useState<number>(
     isEdit ? initialCipher.cipherType : defaultCipherType,
@@ -634,7 +635,7 @@ export function CipherEditor({
     setSaving(true);
     try {
       if (isEdit) {
-        const snap = await api.updateCipher(initialCipher.id, payload);
+        const snap = await api.updateCipher(initialCipher.id, payload, openedRevision.current);
         onSaved(initialCipher.id, snap, "已加密保存并同步到云端");
       } else {
         const res = await api.createCipher(payload);

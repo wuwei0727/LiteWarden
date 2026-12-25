@@ -2361,7 +2361,8 @@ fn isolated_browser_form() {
                 target.complete_pair(&uia, value).unwrap();
                 return;
             }
-            "https://lw-regression.test/single" | "https://lw-regression.test/six" => {
+            "https://lw-regression.test/single" | "https://lw-regression.test/six"
+            | "https://lw-second.test/single" | "https://lw-second.test/six" => {
                 assert_eq!(target.kind, Field::Totp);
                 assert_eq!(target.code_count(), if expected.ends_with("/six") { 6 } else { 1 });
                 target.write_code(&uia, "123456", true, 0,

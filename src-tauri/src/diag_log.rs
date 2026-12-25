@@ -173,23 +173,37 @@ pub fn install_panic_hook() {
 
 /// 读取文件末尾最多 `max_bytes` 字节的 UTF-8 文本（从完整换行符对齐开始）
 pub fn read_tail_text(path: &Path, max_bytes: usize) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let slice = if bytes.len() > max_bytes {
-        let start = bytes.len() - max_bytes;
-        // 跳过不完整首行
-        let line_offset = bytes[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|p| start + p + 1)
-            .unwrap_or(start);
-        &bytes[line_offset.min(bytes.len())..]
-    } else {
-        &bytes[..]
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size == 0 { return None; }
+    let start = size.saturating_sub(max_bytes as u64);
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(start)).ok()?;
+    file.take(max_bytes as u64).read_to_end(&mut bytes).ok()?;
+    let offset = if start == 0 { 0 } else {
+        bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1)
     };
-    Some(String::from_utf8_lossy(slice).into_owned())
+    Some(String::from_utf8_lossy(&bytes[offset..]).into_owned())
+}
+
+// 导出仅使用固定分类，避免将浏览器网址、账户、系统路径及第三方报错原文带出本机。
+pub fn report_summary(text: &str) -> String {
+    let mut counts = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let level = ["ERROR", "WARN", "INFO", "DEBUG"].into_iter()
+            .find(|level| line.contains(&format!("[{level}]"))).unwrap_or("OTHER");
+        let area = ["browser-popup", "desktop-popup", "sync", "backup", "app", "passkey", "update", "hotkey"]
+            .into_iter().find(|area| line.contains(&format!("[{area}]"))).unwrap_or("other");
+        *counts.entry((area, level)).or_insert(0usize) += 1;
+    }
+    counts.into_iter().map(|((area, level), count)| format!("{area} {level} {count}\n")).collect()
+}
+
+#[test]
+fn exported_report_drops_arbitrary_log_content() {
+    let line = "[WARN] [sync] https://private.example/a user@example.org 123456";
+    assert_eq!(report_summary(&format!("{line}\n{line}")), "sync WARN 2\n");
 }
 
 pub fn file_size_or_zero(path: &Path) -> u64 {

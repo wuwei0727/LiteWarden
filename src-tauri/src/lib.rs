@@ -542,6 +542,11 @@ struct DiagnosticLogStatusDto {
     log_dir: String,
     main_log_bytes: u64,
     passkey_log_bytes: u64,
+    sync_busy: bool,
+    last_sync_ms: u64,
+    retry_secs: Option<u64>,
+    sync_minutes: u64,
+    unlocked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -552,7 +557,7 @@ struct ExportDiagnosticResultDto {
 }
 
 #[tauri::command]
-fn get_diagnostic_log_status(state: State<'_, AppState>) -> DiagnosticLogStatusDto {
+async fn get_diagnostic_log_status(state: State<'_, AppState>) -> Result<DiagnosticLogStatusDto, String> {
     let log_dir = diag_log::current_log_dir();
     let main_log_bytes = diag_log::file_size_or_zero(&diag_log::main_log_path())
         + diag_log::file_size_or_zero(&diag_log::main_log_old_path());
@@ -564,12 +569,21 @@ fn get_diagnostic_log_status(state: State<'_, AppState>) -> DiagnosticLogStatusD
     #[cfg(not(windows))]
     let passkey_log_bytes = 0;
 
-    DiagnosticLogStatusDto {
+    let pending = *state.sync_retry.lock().await;
+    let session = state.session.lock().await.as_ref().map(|s| s.session_id);
+    let sync_minutes = state.get_auto_sync_interval_mins();
+    Ok(DiagnosticLogStatusDto {
+        sync_busy: state.sync_in_flight.load(std::sync::atomic::Ordering::Relaxed),
+        last_sync_ms: state.last_sync_success_ms.load(std::sync::atomic::Ordering::Relaxed),
+        retry_secs: pending.filter(|r| Some(r.session) == session && sync_minutes > 0)
+            .map(|r| r.due.saturating_duration_since(std::time::Instant::now()).as_secs()),
+        sync_minutes,
+        unlocked: session.is_some(),
         verbose_logging: state.verbose_logging.load(std::sync::atomic::Ordering::Relaxed),
         log_dir: log_dir.to_string_lossy().into_owned(),
         main_log_bytes,
         passkey_log_bytes,
-    }
+    })
 }
 
 #[tauri::command]
@@ -694,14 +708,17 @@ async fn export_diagnostic_report(
     ));
     report.push_str("--- 环境摘要 ---\n");
     report.push_str(&env_summary);
+    report.push_str(&format!("sync_interval_minutes: {}\nsync_busy: {}\n",
+        state.get_auto_sync_interval_mins(), state.sync_in_flight.load(std::sync::atomic::Ordering::Relaxed)));
     report.push('\n');
 
     let mut append_section = |title: &str, path: &std::path::Path, max_bytes: usize| {
         report.push_str(&format!("--- {title} ---\n"));
         if let Some(text) = diag_log::read_tail_text(path, max_bytes) {
-            report.push_str(&text);
-            if !text.ends_with('\n') {
-                report.push('\n');
+            report.push_str(&diag_log::report_summary(&text));
+            #[cfg(windows)]
+            for (time, status, _) in platform::windows::browser_popup::diagnostic_events(&text) {
+                report.push_str(&format!("{time} {status}\n"));
             }
         } else {
             report.push_str("(无记录)\n");
@@ -1389,9 +1406,10 @@ async fn update_cipher(
     state: State<'_, AppState>,
     cipher_id: String,
     input: CipherWriteInput,
+    revision: Option<String>,
 ) -> Result<litewarden_core::models::VaultSnapshot, String> {
     state.touch_activity();
-    let snapshot = perform_update_cipher(&state, cipher_id, input).await?;
+    let snapshot = perform_update_cipher(&state, cipher_id, input, revision.as_deref().unwrap_or_default(), None).await?;
     let _ = app.emit("vault-synced", &snapshot);
     Ok(snapshot)
 }

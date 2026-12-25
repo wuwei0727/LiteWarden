@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::{RegistrationDraft, RegistrationEdit, create_for_draft, update_for_draft};
+use crate::state::{RegistrationDraft, RegistrationEdit, create_for_draft, perform_update_cipher};
 use litewarden_core::models::{CipherWriteInput, VaultCipher};
 use serde_json::{Value, json};
 use tauri::Url;
@@ -740,11 +740,12 @@ pub async fn login_save(
     drop(guard);
     state.touch_activity();
     let snapshot = if let Some(key) = update {
-        update_for_draft(
+        perform_update_cipher(
             &state,
             key,
             input,
-            Some((&id, revision.as_deref().ok_or("缺少版本")?)),
+            revision.as_deref().ok_or("缺少版本")?,
+            Some(&id),
         )
         .await?
     } else {

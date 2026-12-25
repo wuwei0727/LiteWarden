@@ -1,5 +1,5 @@
 # 需前台授权。先执行 cargo test -p litewarden --lib。仅使用虚构数据，不提交表单。
-param([ValidateRange(1, 5)][int]$Rounds = 1, [switch]$SignupOnly, [switch]$RegionOnly)
+param([ValidateRange(1, 5)][int]$Rounds = 1, [switch]$SignupOnly, [switch]$RegionOnly, [switch]$OtpOnly)
 $ErrorActionPreference = 'Stop'
 $session = "lw-forms-$([guid]::NewGuid().ToString('N'))"
 $test = Get-ChildItem "$PSScriptRoot\..\..\target\debug\deps\litewarden_lib-*.exe" |
@@ -30,6 +30,39 @@ $forms = @{
 }
 $forms['signup-name'] = $forms.signup.Replace('id=focus type=email', 'type=email').Replace('Username <input>', 'Username <input id=focus>')
 try {
+    if ($OtpOnly) {
+        Invoke-FormBrowser --headed open about:blank | Out-Null
+        foreach ($site in 'lw-regression.test','lw-second.test') {
+            Invoke-FormBrowser network route "https://$site/*" --body '{}' | Out-Null
+        }
+        Invoke-FormBrowser open https://lw-regression.test/single | Out-Null
+        Invoke-FormBrowser eval "document.title='$session';true" | Out-Null
+        Start-Sleep -Milliseconds 300
+        $window = @(Get-FormWindows | Where-Object { $_.id -notin $before -and $_.title -like "*$session*" })
+        if ($window.Count -ne 1) { throw 'Cannot identify isolated Chrome' }
+        if (!$window[0].is_focused) { slipwing desktop focus-window --headed --window-id $window[0].id | Out-Null }
+        $env:LW_TEST_HWND = $window[0].id.Substring(2)
+        foreach ($round in 1..$Rounds) {
+            foreach ($case in 'single','six') {
+                foreach ($site in 'lw-regression.test','lw-second.test') {
+                    $env:LW_TEST_URL = "https://$site/$case"
+                    Invoke-FormBrowser open $env:LW_TEST_URL | Out-Null
+                    if ((Invoke-FormBrowser get url) -ne $env:LW_TEST_URL) { throw 'Unexpected origin' }
+                    $html = "<form aria-label='Test form'>$($forms[$case])</form>" | ConvertTo-Json -Compress
+                    Invoke-FormBrowser eval "document.body.innerHTML=$html;document.querySelector('input').focus();true" | Out-Null
+                    Start-Sleep -Milliseconds 400
+                    & $test.FullName isolated_browser_form --ignored --nocapture
+                    if ($LASTEXITCODE) { throw "Failed: $site $case" }
+                    $expected = if ($case -eq 'six') { '1|2|3|4|5|6' } else { '123456' }
+                    if ((Invoke-FormBrowser eval "Array.from(document.querySelectorAll('input'),e=>e.value).join('|')==='$expected'") -ne 'true') {
+                        throw "Incorrect value: $site $case"
+                    }
+                    Write-Output "PASS $round $site $case"
+                }
+            }
+        }
+        return
+    }
     $profile = 'https://rsolomakhin.github.io/autofill/'
     Invoke-FormBrowser --headed open $profile | Out-Null
     $window = @(Get-FormWindows | Where-Object { $_.id -notin $before -and $_.title -match 'Autofill Smoke Test' })

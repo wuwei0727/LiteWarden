@@ -324,6 +324,11 @@ export interface DiagnosticLogStatusDto {
   logDir: string;
   mainLogBytes: number;
   passkeyLogBytes: number;
+  syncBusy: boolean;
+  lastSyncMs: number;
+  retrySecs: number | null;
+  syncMinutes: number;
+  unlocked: boolean;
 }
 
 export interface ExportDiagnosticResultDto {
@@ -537,8 +542,8 @@ export const api = {
   syncVault: () => invoke<VaultSnapshot>("sync_vault"),
   createCipher: (input: CipherWriteInput) =>
     invoke<CipherMutationResultDto>("create_cipher", { input }),
-  updateCipher: (cipherId: string, input: CipherWriteInput) =>
-    invoke<VaultSnapshot>("update_cipher", { cipherId, input }),
+  updateCipher: (cipherId: string, input: CipherWriteInput, revision: string | null | undefined) =>
+    invoke<VaultSnapshot>("update_cipher", { cipherId, input, revision: revision ?? null }),
   toggleCipherFavorite: (cipherId: string, favorite: boolean) =>
     invoke<VaultSnapshot>("toggle_cipher_favorite", { cipherId, favorite }),
   softDeleteCipher: (cipherId: string) =>

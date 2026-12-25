@@ -264,13 +264,20 @@ export function VaultWorkspace({
       }),
     ];
 
-    const relTimer = window.setInterval(() => {
+    let relTimer: number | undefined;
+    const updateClock = () => {
+      window.clearInterval(relTimer);
+      if (document.hidden) return;
       setNowTick(Date.now());
-    }, 30_000);
+      relTimer = window.setInterval(() => setNowTick(Date.now()), 30_000);
+    };
+    updateClock();
+    document.addEventListener("visibilitychange", updateClock);
 
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.clearInterval(relTimer);
+      document.removeEventListener("visibilitychange", updateClock);
       disposed = true;
       window.clearTimeout(toastTimer.current);
       unsubscribe.forEach((off) => off());
@@ -415,7 +422,7 @@ export function VaultWorkspace({
       fields: cipher.fields,
       card: cipher.card ?? null,
       identity: cipher.identity ?? null,
-    });
+    }, cipher.revisionDate);
     onSnapshotUpdated(next);
     showToast(successMsg);
   };

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 use tauri::{Emitter, Manager, State};
@@ -96,6 +96,27 @@ fn files(dir: &Path) -> Result<Vec<FileInfo>, String> {
     list.sort_by_key(|f| std::cmp::Reverse(f.time));
     Ok(list)
 }
+// 读取时若文件正在变化，停止恢复。自动备份额外核对落盘时的摘要。
+fn read_backup(path: &Path) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|_| "无法打开备份")?;
+    let size = file.metadata().map_err(|_| "无法读取备份大小")?.len();
+    let mut raw = String::new();
+    file.take(size.saturating_add(1)).read_to_string(&mut raw)
+        .map_err(|_| "无法读取备份，请检查文件是否完整")?;
+    if raw.len() as u64 != size {
+        return Err("备份文件正在变化，请稍后重试".into());
+    }
+    if let Some((stamp, sum)) = path.file_stem().and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("auto-")).and_then(|s| s.split_once('-'))
+        && stamp.parse::<i64>().is_ok() && sum.len() == 64
+        && sum.bytes().all(|b| b.is_ascii_hexdigit())
+        && !hash(raw.as_bytes()).eq_ignore_ascii_case(sum)
+    {
+        return Err("自动备份与原始文件不一致，请选择其他备份".into());
+    }
+    Ok(raw)
+}
+
 fn prune(dir: &Path, keep: usize) -> Result<(), String> {
     if keep == 0 {
         return Ok(());
@@ -301,6 +322,7 @@ pub async fn backup_restore(
             .collect::<Vec<_>>()
     };
     let before = revision(&snapshot);
+    let snapshot_stamp = serde_json::to_vec(&before).map_err(|_| "无法核对密码库版本")?;
     let (token, rows) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         if path
             .extension()
@@ -309,10 +331,11 @@ pub async fn backup_restore(
         {
             return Err("请选择 JSON 文件".into());
         }
-        let raw = fs::read_to_string(path).map_err(|_| "读取备份失败")?;
+        let raw = read_backup(&path)?;
         let rows = inspect(&raw, &password, &snapshot)?;
         let mut digest = Sha256::new();
         digest.update(sid.as_bytes());
+        digest.update(snapshot_stamp);
         digest.update(raw.as_bytes());
         for r in &rows {
             digest.update(r.status.as_bytes());
@@ -362,6 +385,21 @@ pub async fn backup_restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_backup_never_replaces_valid_history() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join(format!("auto-1-{}.json", hash(b"complete")));
+        atomic(&path, b"complete").unwrap();
+        atomic(&dir.join("unfinished"), b"partial").unwrap();
+        let damaged = dir.join(format!("auto-2-{}.json", hash(b"new file")));
+        atomic(&damaged, b"new").unwrap();
+        assert!(read_backup(&damaged).is_err());
+        prune(&dir, 1).unwrap();
+        assert_eq!(read_backup(&path).unwrap(), "complete");
+        assert_eq!(files(&dir).unwrap().len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn schedule_is_opt_in() {
         assert!(!due(0, 0, 999999, "force"));
