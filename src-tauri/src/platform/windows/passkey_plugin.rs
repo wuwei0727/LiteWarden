@@ -307,6 +307,11 @@ pub fn passkey_log_paths() -> (std::path::PathBuf, std::path::PathBuf) {
     )
 }
 
+// 测试会模拟失败和重复凭据，不能把这些事件写入用户的排障日志。
+#[cfg(test)]
+pub(super) fn log_plugin_event(_msg: &str) {}
+
+#[cfg(not(test))]
 pub(super) fn log_plugin_event(msg: &str) {
     use std::io::Write;
     const MAX_LOG_BYTES: u64 = 512 * 1024;

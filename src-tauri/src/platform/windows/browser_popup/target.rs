@@ -2181,3 +2181,56 @@ mod tests {
         ));
     }
 }
+
+#[test]
+#[ignore = "需运行 tests/browser-forms.ps1，限定测试页面，仅写入虚构数据"]
+fn isolated_browser_form() {
+    use windows::Win32::System::Com::*;
+    use litewarden_core::models::VaultIdentity;
+    let raw: isize = std::env::var("LW_TEST_HWND").unwrap().parse().unwrap();
+    let hwnd = HWND(raw as _);
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        assert_eq!(GetForegroundWindow(), hwnd);
+        let uia = crate::platform::windows::browser_url::automation().unwrap();
+        let pid = uia.ElementFromHandle(hwnd).unwrap().CurrentProcessId().unwrap() as u32;
+        let mut target = Target::capture(
+            &uia, hwnd, pid, &mut Default::default(), std::iter::empty(), None, None,
+        ).unwrap();
+        assert_eq!(target.docs.len(), 1);
+        let expected = std::env::var("LW_TEST_URL").unwrap();
+        assert_eq!(target.page.as_str(), expected);
+        match expected.as_str() {
+            "https://lw-regression.test/change" => {
+                assert!(target.changing() && target.registration_pair() && !target.old_field(&uia));
+                let value = "Fixture-Only-42!";
+                target.registration_input(&uia, false).unwrap().write(value).unwrap();
+                target.complete_pair(&uia, value).unwrap();
+                return;
+            }
+            "https://lw-regression.test/single" | "https://lw-regression.test/six" => {
+                assert_eq!(target.kind, Field::Totp);
+                assert_eq!(target.code_count(), if expected.ends_with("/six") { 6 } else { 1 });
+                target.write_code(&uia, "123456", true, 0,
+                    std::time::Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+                return;
+            }
+            "https://rsolomakhin.github.io/autofill/" => {}
+            _ => panic!("unexpected test page"),
+        }
+        assert_eq!(target.kind, Field::Identity(Kind::City));
+        let profile = VaultIdentity {
+            first_name: Some("Example".into()),
+            city: Some("Testville".into()),
+            company: Some("Example Company".into()),
+            postal_code: Some("12345".into()),
+            ..Default::default()
+        };
+        let plan = target.profile_plan(&uia).expect("no safe profile scope");
+        let labels = plan.labels(&profile);
+        assert!(labels.contains(&Kind::City.label()));
+        assert!(labels.contains(&Kind::Zip.label()));
+        assert!(!labels.contains(&Kind::Company.label()));
+        target.fill_profile(&uia, &plan, &profile, &labels).unwrap();
+    }
+}

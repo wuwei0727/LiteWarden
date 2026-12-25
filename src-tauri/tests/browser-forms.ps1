@@ -1,0 +1,65 @@
+# 需前台授权。先执行 cargo test -p litewarden --lib。仅使用虚构数据，不提交表单。
+param([ValidateRange(1, 5)][int]$Rounds = 1)
+$ErrorActionPreference = 'Stop'
+$session = "lw-forms-$([guid]::NewGuid().ToString('N'))"
+$test = Get-ChildItem "$PSScriptRoot\..\..\target\debug\deps\litewarden_lib-*.exe" |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (!$test -or !(& $test.FullName --list | Select-String 'isolated_browser_form: test')) {
+    throw 'Build litewarden library tests first'
+}
+function Invoke-FormBrowser {
+    $result = slipwing browser --session $session @args
+    if ($LASTEXITCODE) { throw "Browser command failed: $($args[0])" }
+    $result
+}
+function Get-FormWindows {
+    (slipwing desktop list-windows --app chrome | ConvertFrom-Json).data
+}
+$before = @(Get-FormWindows | ForEach-Object { $_.id })
+$oldHwnd = $env:LW_TEST_HWND
+$oldUrl = $env:LW_TEST_URL
+$forms = @{
+    single = '<h1>Two-factor authentication</h1><label>Authenticator code <input id=focus autocomplete=one-time-code></label>'
+    six = '<h1>Two-factor authentication</h1><p>Enter the code from your authenticator app</p>' +
+        ((1..6 | ForEach-Object { "<input id=d$_ style='width:40px;height:40px' aria-label='Digit $_ of 6' maxlength=1 inputmode=numeric>" }) -join ' ')
+    change = '<h1>Change password</h1><label>Current password <input type=password autocomplete=current-password value=KeepMe></label><br><label>New password <input id=focus type=password autocomplete=new-password></label><br><label>Confirm new password <input type=password autocomplete=new-password></label>'
+}
+try {
+    $profile = 'https://rsolomakhin.github.io/autofill/'
+    Invoke-FormBrowser --headed open $profile | Out-Null
+    $window = @(Get-FormWindows | Where-Object { $_.id -notin $before -and $_.title -match 'Autofill Smoke Test' })
+    if ($window.Count -ne 1) { throw 'Cannot identify isolated Chrome' }
+    if (!$window[0].is_focused) { slipwing desktop focus-window --headed --window-id $window[0].id | Out-Null }
+    $env:LW_TEST_HWND = $window[0].id.Substring(2)
+    Invoke-FormBrowser network route 'https://lw-regression.test/*' --body '{}' | Out-Null
+    foreach ($round in 1..$Rounds) {
+        foreach ($case in 'profile','single','six','change') {
+            if ($case -eq 'profile') {
+                if ($round -gt 1) { continue }
+                $env:LW_TEST_URL = $profile
+                Invoke-FormBrowser fill '#form1 input[name=company]' KeepMe | Out-Null
+                $selector = '#form1 input[name=city]'
+                $check = "(()=>{const f=document.forms[0].elements;return f.city.value==='Testville'&&f.zip.value==='12345'&&f.company.value==='KeepMe'&&f.namedItem('name').value==='Example'&&!f.email.value&&!f.address.value})()"
+            } else {
+                $env:LW_TEST_URL = "https://lw-regression.test/$case"
+                Invoke-FormBrowser open $env:LW_TEST_URL | Out-Null
+                if ((Invoke-FormBrowser get url) -ne $env:LW_TEST_URL) { throw 'Unexpected origin' }
+                $html = "<form aria-label='Test form'>$($forms[$case])</form>" | ConvertTo-Json -Compress
+                Invoke-FormBrowser eval "document.body.innerHTML=$html;document.title='LW form';true" | Out-Null
+                $selector = if ($case -eq 'six') { '#d1' } else { '#focus' }
+                $check = if ($case -eq 'change') {
+                    "Array.from(document.querySelectorAll('input'),e=>e.value).join('|')==='KeepMe|Fixture-Only-42!|Fixture-Only-42!'"
+                } else { "Array.from(document.querySelectorAll('input'),e=>e.value).join('')==='123456'" }
+            }
+            Invoke-FormBrowser click $selector | Out-Null
+            Start-Sleep -Milliseconds 500
+            & $test.FullName isolated_browser_form --ignored --nocapture
+            if ($LASTEXITCODE -or (Invoke-FormBrowser eval $check) -ne 'true') { throw "Failed: $case" }
+            Write-Output "PASS $round $case"
+        }
+    }
+} finally {
+    $env:LW_TEST_HWND = $oldHwnd
+    $env:LW_TEST_URL = $oldUrl
+    slipwing browser --session $session close | Out-Null
+}
