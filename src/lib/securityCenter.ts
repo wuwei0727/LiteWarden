@@ -1,45 +1,85 @@
 import type { VaultCipher } from "./tauri";
 
 export const levels = ["很弱", "较弱", "一般", "较强", "很强"];
-// 仅做本机风险初筛。长而重复、常见口令附加数字等模式不能靠长度获得高分。
-export function strength(value: string, username?: string | null) {
-  const chars = Array.from(value);
-  const n = chars.length;
-  const base = username?.split("@")[0]?.toLowerCase();
-  const lower = value.toLowerCase();
-  if (
-    n < 8 ||
-    new Set(chars).size < 4 ||
-    /^(password|qwerty|letmein|admin|welcome|123456|abcdef|iloveyou)[\d\W_]*$/i.test(value) ||
-    /^(.{1,32})\1+$/u.test(value) ||
-    lower === username?.toLowerCase()
-  )
-    return 0;
-  if (
-    n < 12 ||
-    /^\d+$/.test(value) ||
-    new Set(chars).size < 6 ||
-    (base && base.length >= 4 && lower.includes(base)) ||
-    /123456|abcdef|qwerty|password|654321/.test(lower)
-  )
-    return 1;
-  const types = [/[a-z]/, /[A-Z]/, /\d/, /[^a-zA-Z0-9]/].filter((r) => r.test(value)).length;
-  if (n >= 20 && new Set(chars).size >= 12 && types >= 2) return 4;
-  if (n >= 16 || (n >= 14 && types >= 3)) return 3;
-  return 2;
-}
+import { totpDomains, passkeyDomains } from "./securityDomains.ts";
 
-export function audit(items: VaultCipher[]) {
+export function supportedSite(uris: string[], directory: Set<string>) {
+  for (const raw of uris) {
+    try {
+      const url = new URL(raw.includes("://") ? raw : "https://" + raw);
+      if (!/^https?:$/.test(url.protocol) || url.username || url.password) continue;
+      let host = url.hostname.replace(/\.$/, "");
+      while (host.includes(".")) {
+        if (directory.has(host)) return host;
+        host = host.slice(host.indexOf(".") + 1);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return "";
+}
+export function audit(items: VaultCipher[], scores = new Map<string, number>()) {
+  const counts = new Map<string, { size: number; group: number }>();
   const logins = items.filter((c) => !c.deleted && c.cipherType === 1);
-  const counts = new Map<string, number>();
-  for (const c of logins) if (c.password) counts.set(c.password, (counts.get(c.password) ?? 0) + 1);
+  for (const c of logins)
+    if (c.password) {
+      if (!counts.has(c.password)) counts.set(c.password, { size: 0, group: counts.size });
+      counts.get(c.password)!.size++;
+    }
   return logins.map((c) => {
     const sites = c.uris.filter((uri) => /^https?:\/\//i.test(uri.trim()));
     const http = sites.some((uri) => /^http:\/\//i.test(uri.trim()));
-    const level = c.password ? strength(c.password, c.username) : null;
-    const reuse = c.password ? counts.get(c.password)! : 0;
-    return { c, level, reuse, http, web: sites.length > 0 };
+    const level = c.password ? (scores.get(c.id) ?? null) : null;
+    const info = c.password ? counts.get(c.password) : undefined;
+    const uris = c.uriEntries?.length
+      ? c.uriEntries.filter((e) => e.matchType !== 4 && e.matchType !== 5).map((e) => e.uri)
+      : c.uris;
+    const totp = c.password && !c.hasTotp && !c.passkeys?.length ? supportedSite(uris, totpDomains) : "";
+    const passkey = c.password && !c.passkeys?.length ? supportedSite(uris, passkeyDomains) : "";
+    return {
+      c,
+      level,
+      reuse: info?.size ?? 0,
+      group: info?.group ?? -1,
+      http,
+      web: sites.length > 0,
+      totp,
+      passkey,
+    };
   });
+}
+
+export function groupReuse(rows: ReturnType<typeof audit>) {
+  const groups = new Map<number, typeof rows>();
+  for (const r of rows)
+    if (r.reuse > 1) {
+      if (!groups.has(r.group)) groups.set(r.group, []);
+      groups.get(r.group)!.push(r);
+    }
+  return [...groups.values()].sort((a, b) => b.length - a.length);
+}
+
+export type Report = { time: number; keys: string[] };
+export function localReport(rows: ReturnType<typeof audit>): Report {
+  const keys: string[] = [];
+  for (const { c, level, reuse, http } of rows) {
+    if (level !== null && level < 2) keys.push("weak:" + c.id);
+    if (reuse > 1) keys.push("reuse:" + c.id);
+    if (http) keys.push("http:" + c.id);
+  }
+  return { time: Date.now(), keys };
+}
+export function compareReports(current: Report, previous?: Report) {
+  const now = new Set(current.keys),
+    before = new Set(previous?.keys);
+  return {
+    added: previous ? current.keys.filter((k) => !before.has(k)).length : 0,
+    resolved: previous?.keys.filter((k) => !now.has(k)).length ?? 0,
+  };
+}
+export function reminderKey(category: string, c: VaultCipher) {
+  return JSON.stringify([category, c.id, c.revisionDate ?? ""]);
 }
 
 async function digest(value: string) {

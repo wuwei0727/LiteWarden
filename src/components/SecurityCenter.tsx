@@ -12,13 +12,86 @@ import {
   X,
 } from "lucide-react";
 import type { VaultSnapshot } from "@/lib/tauri";
-import { audit, levels, checkExposure } from "@/lib/securityCenter";
+import {
+  audit,
+  levels,
+  checkExposure,
+  groupReuse,
+  compareReports,
+  localReport,
+  reminderKey,
+  type Report,
+} from "@/lib/securityCenter";
 
 const colors = ["#e96a72", "#e7a350", "#929db0", "#32a5ae", "#20bc88"];
 const button = "rounded-lg border border-border px-3 py-2 text-xs font-medium hover:bg-primary-soft";
 type Props = { snapshot: VaultSnapshot; onView: (id: string, category: string) => void };
 export default function SecurityCenter({ snapshot, onView }: Props) {
-  const rows = useMemo(() => audit(snapshot.ciphers), [snapshot.ciphers]);
+  const items = snapshot.ciphers;
+  const key = "security:v1:" + JSON.stringify([snapshot.profile.serverUrl, snapshot.profile.id]);
+  const [storageError, setStorageError] = useState(false);
+  const [ignored, setIgnored] = useState<Set<string>>(() => {
+    try {
+      return new Set(JSON.parse(localStorage.getItem(key + ":ignored") ?? "[]"));
+    } catch {
+      return new Set();
+    }
+  });
+  const [showIgnored, setShowIgnored] = useState(false);
+  const [previous] = useState<Report | undefined>(() => {
+    try {
+      const value = JSON.parse(localStorage.getItem(key) ?? "null");
+      if (Number.isFinite(value?.time) && Array.isArray(value.keys)) return value;
+    } catch {
+      return undefined;
+    }
+  });
+  function persist(id: string, value: unknown) {
+    try {
+      localStorage.setItem(id, JSON.stringify(value));
+    } catch {
+      setStorageError(true);
+    }
+  }
+  function toggle(id: string) {
+    const next = new Set(ignored);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setIgnored(next);
+    persist(key + ":ignored", [...next]);
+  }
+  const [assessment, setAssessment] = useState<{ items: typeof items; scores?: Map<string, number> }>();
+  useEffect(() => {
+    let worker: Worker | undefined;
+    const fail = () => {
+      worker?.terminate();
+      setAssessment({ items });
+    };
+    try {
+      worker = new Worker(new URL("../lib/strength.worker.ts", import.meta.url), { type: "module" });
+      worker.onerror = fail;
+      worker.onmessage = ({ data }: MessageEvent<[string, number][]>) => {
+        worker?.terminate();
+        setAssessment({ items, scores: new Map(data) });
+      };
+      worker.postMessage(
+        items
+          .filter((c) => !c.deleted && c.cipherType === 1 && c.password)
+          .map((c) => [c.id, c.password!.slice(0, 64), c.username ?? "", c.name]),
+      );
+    } catch {
+      fail();
+    }
+    return () => worker?.terminate();
+  }, [items]);
+  const scores = assessment?.items === items ? assessment.scores : undefined;
+  const status = scores ? "" : assessment?.items === items ? "评估失败" : "评估中…";
+  const rows = useMemo(() => audit(items, scores), [items, scores]);
+  const report = useMemo(() => (scores ? localReport(rows) : undefined), [rows, scores]);
+  useEffect(() => {
+    if (report) persist(key, report);
+  }, [key, report]);
+  const changes = report && compareReports(report, previous);
   const [view, setView] = useState("");
   const [detailId, setDetailId] = useState<string | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -74,7 +147,7 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
   const distribution = levels
     .map((name, i) => ({ name, color: colors[i], items: rows.filter((r) => r.level === i) }))
     .reverse();
-  const total = rows.filter((r) => r.level !== null).length;
+  const total = rows.filter((r) => r.c.password).length;
   const cards = [
     {
       name: "泄露密码",
@@ -107,20 +180,30 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
     {
       name: "双因素认证",
       icon: Smartphone,
-      items: rows.filter((r) => r.web && r.c.password && !r.c.hasTotp && !r.c.passkeys.length),
+      items: rows.filter((r) => r.totp),
       tip: "库中未记录动态码或通行密钥，可到网站核对。",
-      advice: "可能已使用其他验证器或短信。仅凭密码库无法判断网站是否支持或已经启用。",
+      advice: "依据 2FA Directory 离线名单。网站可能支持验证器动态码，请核对是否已在其他设备启用。",
     },
     {
       name: "通行密钥",
       icon: ScanFace,
-      items: rows.filter((r) => r.web && r.c.password && !r.c.passkeys.length),
+      items: rows.filter((r) => r.passkey),
       tip: "未在本库保存通行密钥。若网站支持，可考虑启用。",
-      advice: "仅核对本库记录。网站支持情况和其他设备上的密钥需要自行确认。",
+      advice: "依据 Passkeys Directory 离线名单。网站可能支持无密码登录，请核对当前账号和设备。",
     },
-  ];
+  ].map((card) => {
+    const active = card.items.filter((r) => !ignored.has(reminderKey(card.name, r.c)));
+    return {
+      ...card,
+      items: active,
+      hidden: card.items.filter((r) => ignored.has(reminderKey(card.name, r.c))),
+    };
+  });
   const card = cards.find((c) => c.name === view);
-  const list = card?.items ?? distribution.find((d) => d.name === view)?.items ?? [];
+  const list =
+    (showIgnored ? card?.hidden : card?.items) ?? distribution.find((d) => d.name === view)?.items ?? [];
+  const grouped = view === "重复使用的密码";
+  const groups = grouped ? groupReuse(list) : [list];
   const online = view === cards[0].name;
   return (
     <main className="min-w-0 flex-1 overflow-y-auto bg-bg p-4 text-fg md:p-6">
@@ -132,6 +215,7 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
               aria-label="返回安全中心"
               onClick={() => {
                 cancel();
+                setShowIgnored(false);
                 setView("");
               }}
             >
@@ -147,8 +231,29 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
             <p className="mt-1 text-xs text-fg-muted">只读建议 · 本机分析 · 不含回收站</p>
           </div>
         </header>
+        {storageError && <p role="alert">本机记录写入失败，本次变化可能无法保留。</p>}
         {!view ? (
           <>
+            <div className="flex flex-wrap items-center gap-3 text-xs text-fg-muted" role="status">
+              {report && changes ? (
+                <>
+                  <span>本次检查 {new Date(report.time).toLocaleString()}</span>
+                  {previous ? (
+                    <>
+                      <span>上次 {new Date(previous.time).toLocaleString()}</span>
+                      <strong className="text-fg">
+                        新增 {changes.added} · 不再检出 {changes.resolved}
+                      </strong>
+                    </>
+                  ) : (
+                    <span>首次检查</span>
+                  )}
+                  <span>统计弱密码、复用和 HTTP 风险，含已忽略项</span>
+                </>
+              ) : (
+                status
+              )}
+            </div>
             <section className="rounded-2xl border border-border bg-surface p-5">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold">密码强度</h3>
@@ -161,6 +266,7 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
                       <button
                         key={d.name}
                         aria-label={d.name + " " + d.items.length + " 条"}
+                        disabled={!scores}
                         onClick={() => setView(d.name)}
                         style={{ background: d.color, flex: d.items.length }}
                       />
@@ -171,32 +277,39 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
                 {distribution.map((d) => (
                   <button
                     key={d.name}
+                    disabled={!scores}
                     onClick={() => setView(d.name)}
                     className="flex items-center gap-2 rounded-lg bg-surface-muted px-3 py-2 text-xs hover:text-primary"
                   >
                     <i className="h-2 w-2 rounded-full" style={{ background: d.color }} />
                     {d.name}
-                    <b>{d.items.length}</b>
+                    <b>{scores ? d.items.length : "—"}</b>
                   </button>
                 ))}
               </div>
               <p className="mt-3 text-xs text-fg-muted">
-                按长度、字符种类和常见模式估算。强度高的密码也可能被复用或泄露。
+                使用 zxcvbn 结合长度、常见模式和账号信息估算，最多分析前 64
+                个字符。强度高的密码也可能被复用或泄露。
               </p>
             </section>
             {[0, 4].map((start) => (
               <section key={start}>
                 <h3 className="mb-3 text-sm font-semibold">{start ? "建议核对" : "风险检查"}</h3>
                 <div className={"grid gap-3 sm:grid-cols-2 " + (start ? "" : "xl:grid-cols-4")}>
-                  {cards.slice(start, start ? 6 : 4).map(({ name, items, icon: Icon, tip }) => (
+                  {cards.slice(start, start ? 6 : 4).map(({ name, items, hidden, icon: Icon, tip }) => (
                     <button
                       key={name}
                       className="flex flex-col rounded-2xl border border-border bg-surface p-4 text-left hover:border-primary"
+                      disabled={name === "弱密码" && !scores}
                       onClick={() => setView(name)}
                     >
                       <div className="flex w-full items-center justify-between">
                         <strong className="text-2xl tabular-nums">
-                          {name === cards[0].name && !hits ? "未检查" : items.length}
+                          {name === cards[0].name && !hits
+                            ? "未检查"
+                            : name === "弱密码" && status
+                              ? status
+                              : items.length}
                         </strong>
                         <Icon
                           size={22}
@@ -205,7 +318,15 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
                           }
                         />
                       </div>
-                      <h4 className="my-2 text-sm font-semibold">{name}</h4>
+                      <h4 className="my-2 text-sm font-semibold">
+                        {name}
+                        {name === "重复使用的密码" &&
+                          items.length > 0 &&
+                          " · " + groupReuse(items).length + " 组"}
+                      </h4>
+                      {hidden.length > 0 && (
+                        <span className="text-xs text-fg-muted">已忽略 {hidden.length} 条</span>
+                      )}
                       <p className="text-xs leading-5 text-fg-muted">{tip}</p>
                     </button>
                   ))}
@@ -257,23 +378,61 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
                 <p className="bg-surface-muted p-3 text-xs text-fg-muted">
                   {list.length} 条记录{online ? " · 未命中不代表绝对安全" : ""}
                 </p>
-                {list.map(({ c, reuse }) => (
-                  <button
-                    key={c.id}
-                    onClick={() => setDetailId(c.id)}
-                    aria-haspopup="dialog"
-                    className="flex w-full items-center gap-3 border-t border-border px-4 py-3 text-left hover:bg-primary-soft"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium">{c.name}</p>
-                      <p className="truncate text-xs text-fg-muted">{c.username}</p>
-                    </div>
-                    {view === "重复使用的密码" && (
-                      <span className="text-xs text-fg-muted">{reuse} 条共用</span>
+                {card && (
+                  <div className="flex gap-2 p-2">
+                    <button
+                      className={button}
+                      aria-pressed={!showIgnored}
+                      disabled={!showIgnored}
+                      onClick={() => setShowIgnored(false)}
+                    >
+                      待核对 {card.items.length}
+                    </button>
+                    <button
+                      className={button}
+                      aria-pressed={showIgnored}
+                      disabled={showIgnored}
+                      onClick={() => setShowIgnored(true)}
+                    >
+                      已忽略 {card.hidden.length}
+                    </button>
+                  </div>
+                )}
+                {groups.map((group, i) => (
+                  <section key={group[0]?.group ?? i}>
+                    {grouped && (
+                      <h4 className="bg-surface-muted px-4 py-2 text-xs font-semibold">
+                        第 {i + 1} 组 · 共 {group[0].reuse} 条使用相同密码
+                      </h4>
                     )}
-                    <span className="text-xs text-primary">查看条目</span>
-                    <ArrowRight size={14} />
-                  </button>
+                    {group.map(({ c, totp, passkey }) => (
+                      <div key={c.id} className="flex items-center border-t border-border pr-3">
+                        <button
+                          key={c.id}
+                          onClick={() => setDetailId(c.id)}
+                          aria-haspopup="dialog"
+                          className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left hover:bg-primary-soft"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium">{c.name}</p>
+                            <p className="truncate text-xs text-fg-muted">{c.username}</p>
+                          </div>
+                          {(view === "双因素认证" || view === "通行密钥") && (
+                            <span className="max-w-[30%] truncate text-xs text-fg-muted">
+                              {view === "双因素认证" ? totp : passkey}
+                            </span>
+                          )}
+                          <span className="text-xs text-primary">查看条目</span>
+                          <ArrowRight size={14} />
+                        </button>
+                        {card && (
+                          <button className={button} onClick={() => toggle(reminderKey(view, c))}>
+                            {showIgnored ? "恢复提醒" : "忽略提醒"}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </section>
                 ))}
               </div>
             )}
@@ -290,34 +449,59 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
           <>
             <header className="flex items-start justify-between gap-3">
               <div className="min-w-0 break-all">
-                <h3 className="text-base font-semibold" id="security-detail-name">{detail.c.name}</h3>
+                <h3 className="text-base font-semibold" id="security-detail-name">
+                  {detail.c.name}
+                </h3>
                 <p className="mt-1 text-fg-muted">{detail.c.username || "未填写账号"}</p>
               </div>
-              <button className="rounded p-1 hover:bg-surface-muted" aria-label="关闭详情" onClick={() => dialog.current?.close()}>
+              <button
+                className="rounded p-1 hover:bg-surface-muted"
+                aria-label="关闭详情"
+                onClick={() => dialog.current?.close()}
+              >
                 <X size={18} />
               </button>
             </header>
             <dl className="my-4 grid grid-cols-[auto_1fr] gap-x-5 gap-y-3 rounded-xl bg-surface-muted p-4 text-xs">
               <dt>密码强度</dt>
-              <dd>{detail.level === null ? "没有密码" : levels[detail.level]}
-                {detail.reuse > 1 && ` · ${detail.reuse} 条记录共用`}</dd>
-              <dt>动态码</dt><dd>{detail.c.hasTotp ? "已保存" : "本库未记录"}</dd>
-              <dt>通行密钥</dt><dd>{detail.c.passkeys.length} 个</dd>
+              <dd>
+                {detail.level === null ? (detail.c.password ? status : "没有密码") : levels[detail.level]}
+                {detail.reuse > 1 && ` · ${detail.reuse} 条记录共用`}
+              </dd>
+              <dt>动态码</dt>
+              <dd>{detail.c.hasTotp ? "已保存" : "本库未记录"}</dd>
+              <dt>通行密钥</dt>
+              <dd>{detail.c.passkeys.length} 个</dd>
               <dt>关联网址</dt>
               <dd className="min-w-0 space-y-1 break-all">
-                {detail.c.uris.filter(uri => /^https?:\/\//i.test(uri.trim())).map((uri,i) =>
-                  <p key={i}>{uri.split(/[?#]/)[0]}</p>)}
+                {detail.c.uris
+                  .filter((uri) => /^https?:\/\//i.test(uri.trim()))
+                  .map((uri, i) => (
+                    <p key={i}>{uri.split(/[?#]/)[0]}</p>
+                  ))}
                 {!detail.web && "未记录 HTTP 或 HTTPS 网址"}
               </dd>
             </dl>
-            <p className="text-xs leading-5 text-fg-muted">{card?.advice ?? "请在对应网站核对密码安全性。"}</p>
+            <p className="text-xs leading-5 text-fg-muted">
+              {card?.advice ?? "请在对应网站核对密码安全性。"}
+            </p>
             <footer className="mt-5 flex flex-wrap justify-end gap-2">
-              <button className={button} onClick={() => {
-                dialog.current?.close();
-                setDetailId(null);
-                onView(detail.c.id, view);
-              }}>在密码库中打开</button>
-              <button className="rounded-lg bg-primary px-3 py-2 text-xs text-white" onClick={() => dialog.current?.close()}>返回列表</button>
+              <button
+                className={button}
+                onClick={() => {
+                  dialog.current?.close();
+                  setDetailId(null);
+                  onView(detail.c.id, view);
+                }}
+              >
+                在密码库中打开
+              </button>
+              <button
+                className="rounded-lg bg-primary px-3 py-2 text-xs text-white"
+                onClick={() => dialog.current?.close()}
+              >
+                返回列表
+              </button>
             </footer>
           </>
         )}
