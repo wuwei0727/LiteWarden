@@ -1,104 +1,55 @@
-# LiteWarden
+<p align="center">
+  <img src="src-tauri/icons/icon.png" width="84" alt="LiteWarden">
+</p>
+<h1 align="center">LiteWarden</h1>
+<p align="center">Windows 上的 Bitwarden 与 Vaultwarden 第三方客户端</p>
+<p align="center">不用安装浏览器扩展，在登录框旁选择账号，也能为桌面应用填入密码。</p>
 
-面向 Windows 的 Bitwarden / Vaultwarden 第三方桌面客户端。用 Rust 直接连接服务端，界面基于 Tauri 2 和 React。无需安装浏览器扩展或 Bitwarden CLI。
+<p align="center">
+  <a href="https://github.com/wuwei0727/LiteWarden/releases/latest"><img src="https://img.shields.io/github/v/release/wuwei0727/LiteWarden?label=Release&amp;color=2563eb" alt="最新版本"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-2563eb" alt="GPL-3.0-only"></a>
+  <a href="https://github.com/wuwei0727/LiteWarden/actions/workflows/ci.yml"><img src="https://github.com/wuwei0727/LiteWarden/actions/workflows/ci.yml/badge.svg" alt="构建状态"></a>
+</p>
 
-[观看四段演示](docs/demos.md) · [Windows 0.1.6.140 更新记录](docs/windows-0.1.6.140.md) · [本地开发与验证](#本地开发与验证) · [公开发布检查](docs/public-release.md)
+<p align="center">
+  <a href="https://github.com/wuwei0727/LiteWarden/releases/latest/download/LiteWarden_Setup.exe"><strong>下载 Windows x64 安装包</strong></a> ·
+  <a href="https://github.com/wuwei0727/LiteWarden/releases">更新历史</a> ·
+  <a href="docs/demos.md">观看演示</a> ·
+  <a href="docs/features.md">使用指南</a>
+</p>
 
-## 在登录框旁选择账号
+[![点选登录框旁的账号建议，填入邮箱与密码](docs/assets/autofill-demo.gif)](docs/assets/autofill.mp4)
 
-解锁密码库，点进 HTTPS 页面的登录框，核对目标网站和账号，再点选建议。也可以按 ↑ / ↓ 选择、Enter 填入、Esc 关闭。默认不会提交登录表单。
+> 演示使用开发版界面和虚构账号，登录页与填入动作由本地环境模拟。可下载版本的功能以 [Releases](https://github.com/wuwei0727/LiteWarden/releases/latest) 为准。
 
-[![聚焦登录框，核对建议并填入虚构账号与遮挡的密码](docs/assets/autofill-demo.gif)](docs/assets/autofill.mp4)
+## 快速开始
 
-演示使用实际前端组件与虚构数据。登录页、原生填入和服务端写入由本地测试环境模拟。[查看 Windows 实测范围](docs/windows-0.1.6.140.md)
+1. **安装**　在 Windows 11 x64（系统版本 22621 或更高）上运行 [LiteWarden_Setup.exe](https://github.com/wuwei0727/LiteWarden/releases/latest/download/LiteWarden_Setup.exe)。
+2. **登录**　选择 Bitwarden 美区、欧区或自建 Vaultwarden，登录后同步密码库。
+3. **填充**　打开已保存网址的 HTTPS 登录页，点进账号框。核对网站与账号后点选建议，确认无误再提交。
 
-## 整理密码库
+没有看到建议？先检查密码库是否已解锁、条目网址是否匹配。按 **Ctrl + Alt + Space** 可以呼出快捷窗口。跨域嵌入页可能被拦截，请直接打开可信登录页。
 
-![密码库的分组、条目列表与登录详情](docs/assets/vault-light.png)
+## 日常使用
 
-| 操作 | 使用方法 | 视频 |
-| --- | --- | --- |
-| 查找登录项 | 输入名称、拼音或首字母。右键可复制账号、复制密码或切换收藏状态。 | [搜索与快捷键](docs/assets/search.mp4) |
-| 批量移动与收藏 | 先筛选列表，再点「批量管理」。勾选个人条目，选择分组或收藏操作，核对后确认。 | [批量移动](docs/assets/move.mp4) |
-| 查找重复 | 对比分组和修改时间，手动选择要移入回收站的副本。每组至少保留一条。 | [清理重复项](docs/assets/cleanup.mp4) |
+| 登录与解锁 | 整理密码库 |
+| --- | --- |
+| 在浏览器里点选账号，或为桌面应用绑定填充规则 | 用名称、拼音或首字母搜索条目 |
+| 用 Windows Hello、PIN 或主密码解锁 | 批量移动、收藏，逐组核对疑似重复项 |
+| 管理 TOTP 动态码和 Windows 11 通行密钥 | 管理登录账号、安全笔记、银行卡与身份信息 |
 
-在「快捷键」中可更改复制账号、复制密码和批量管理的组合键。默认分别为 Ctrl + Alt + U、P、M，仅当列表条目获得键盘焦点时生效。
+[![LiteWarden 三栏密码库，左侧选择分组，中间查找条目，右侧查看登录详情](docs/assets/vault-light.png)](docs/demos.md)
 
-## 自动填充的适用范围
+[搜索与快捷键](docs/assets/search.mp4) · [批量分组](docs/assets/move.mp4) · [清理重复项](docs/assets/cleanup.mp4)
 
-- **网页表单**。Chrome、Edge 和 Firefox 通过 Windows UI Automation 识别登录框。横排和竖排都需要能够确认唯一、相邻的账号密码组合。页面切换、焦点改变或表单不可读时可能停止填充。
-- **嵌入式登录**。每层文档都必须能确认 HTTPS 来源，协议、主机和端口必须相同。跨域或来源不明的 iframe 会被拦截。请直接打开可信登录页。
-- **账号匹配**。条目的网址规则与网页嵌入检查分开处理。标题推荐、手动搜索或不同端口的条目可能与当前网址不同。网站可以自行设置标题，请在填入前核对实际接收网站。
-- **快捷填充**。默认按 Ctrl + Alt + Space 打开快捷窗口。也可在详情中绑定桌面应用规则。只在确认目标应用和输入位置后使用「填充并提交」。
-- **设置**。在「设置与安全 → 自动填充」调整建议弹出延迟、锁定提示及排除网站。
+## 参与项目
 
-<details>
-<summary>更多填充设置与注册草稿</summary>
+LiteWarden 使用 Rust、Tauri 2 和 React，直接连接服务端，无需安装 Bitwarden CLI。
 
-- **快捷新增草稿**：点击「新增」后锁定当时的网站或应用。切换窗口、隐藏浮窗再呼出都能继续填写。点击「关联当前网站」或「关联当前应用」可更换自动关联，保留名称和其他字段。返回、取消或按 Esc 时，已修改的草稿会提示确认。草稿仅在内存中保留一份，保存成功、放弃、锁库、注销或退出后清除。
-- **注册密码建议**：解锁后在 Chrome 或 Edge 的 HTTPS 注册页点击密码框，可按生成器偏好使用建议密码，也可重新生成、调整本次长度和字符类型。识别到同一表单相邻的确认框时会填入相同密码，不提交表单。点击“查看草稿”或从快捷浮窗找回临时草稿，核对邮箱、网址和分组，注册成功后点“保存并同步”。仅保存实际接收密码的站点来源，不带页面路径、参数或片段。草稿可多份并存，关闭提示不丢失，锁库、退出或切换账号后清除。
-- **悬浮与搜索**：折叠时只显示一条建议，不因计时或截图组合键收起。点“其他登录信息”或“搜索密码库”展开，支持名称、账号、域名和常用汉字简拼。↑ ↓ 选条目，左右键切换当前表单可用的填充方式（有搜索词时用 Alt + 左右键），Enter 填充，Esc 收起。手动搜索可选择其他网站的登录条目，请先核对接收网站。锁库后清除列表。截图可能包含账号信息，分享前请检查。
-- **匹配范围**：网址匹配要求相同 HTTPS 主机。默认和主域名规则允许不同端口，同端口优先，跨端口条目标注“不同端口”。域（含端口）、前缀和完全匹配仍要求端口一致，从不匹配的 URI 不参与推荐。
-- **智能推荐**：网址匹配优先。对仅使用默认或主域名规则的 HTTPS 登录条目，网页标题与条目名称或品牌词相符时也可跨域推荐。网页标题可由网站自行设置，请核对“填入网站”。点选直接填入，不弹出二次确认，也不新增关联网址。
-- **设置与安全 → 自动填充 → 浏览器账号建议**：可切换账号框、密码框、锁定时的解锁入口，调整弹出延迟、展开可见行数或排除指定主机。默认开启建议，锁定时不显示。
-- **桌面客户端 / 游戏启动器**：支持「拖拽准星识窗」绑定 `litewarden://` 桌面规则；智能自动切换硬件扫描码模式，自动临时保护 `CapsLock` 与中文输入法状态，并在切回前台后精确还原自绘子控件焦点。
-- **高权限兼容**：开启「管理员运行（一次性 UAC 授权，开机免弹窗）」后，可向以管理员身份运行的软件直接执行自动输入。
+[本地开发与构建](CONTRIBUTING.md) · [反馈使用问题](https://github.com/wuwei0727/LiteWarden/issues)
 
-</details>
+反馈时请用虚构数据复现。不要公开密码库、验证码、令牌或含个人信息的截图。
 
-## Windows 11 系统级 Passkey（通行密钥）
-- 注册为 Windows 11 原生 Passkey 提供程序（`IPluginAuthenticator`），直接在浏览器或系统安全中心创建、验证并加密同步到 Bitwarden / Vaultwarden 云端。
-- **权限隔离桥接**：即便主程序开启了「管理员运行」，浏览器请求 Passkey 时仍会由系统按需拉起无 WebView2 的轻量普通权限 COM 代理（~3–5 MB），通过严格限制当前用户 SID 的安全命名管道转发完成创建与签名，私钥不出主进程。
+## 许可证
 
----
-
-## 已实现核心功能
-
-- **纯 Rust 共享核心（`crates/litewarden-core`）**：
-  - 原生直连 Bitwarden 官方（美区/欧区）与自建 Vaultwarden，**零 `bw.exe` 依赖**。
-  - 支持主密码（含 2FA 两步验证）与 API Key 登录；支持 PBKDF2-SHA256 / Argon2id 密钥派生、HKDF 扩展、AES-256-CBC + HMAC-SHA256（EncString Type 0/2）加解密与 MAC 校验、RSA-OAEP 组织共享条目解密。
-  - 支持登录凭据、安全笔记、银行卡、身份信息等条目全生命周期管理（增删改、收藏、软删除回收站、恢复、永久删除）及文件夹管理。
-  - 支持 TOTP（RFC 6238）与 Steam Guard 动态验证码、屏幕/剪贴板二维码识别录入、密码学安全随机密码/密码短语/PIN 生成、DuckDuckGo `@duck.com` 转发邮箱生成（支持编辑器内嵌弹窗直调）。
-  - 支持 Bitwarden 加密 JSON 与 CSV 导出。CSV 含明文，请勿上传或用于演示。
-  - 本地 SQLite（`vault.db`）保存加密的密码库缓存及本地设置，支持离线解锁；锁定时通过 `zeroize` 自动清零内存对称密钥。
-
-- **安全、性能与桌面深度集成（`src/` + `src-tauri/`）**：
-  - **多方式解锁与安全策略**：主密码、PIN 码、Windows Hello 生物识别解锁；支持锁屏自动锁定、安全剪贴板（自动排除 Windows 剪贴板历史 `Win+V` 与云同步，到期核对哈希清空）。
-  - **轻量驻留与内存优化**：前端重型模块按需懒加载、双窗口资源解耦；隐藏至系统托盘后自动启用 WebView2 后台效率模式（EcoQoS）并回收进程树空闲工作集。
-  - **自定义数据目录**：支持在设置中将 `vault.db` 迁移至本机任意固定磁盘目录，迁移前请备份数据（引导路径记录于 `%APPDATA%\com.litewarden.app\bootstrap.json`）。
-
----
-
-## 本地开发与验证
-
-Windows 开发环境需要 Git、Node.js、pnpm、Rust stable（MSVC）、Visual Studio C++ 生成工具、Windows SDK 和 WebView2。请在仓库根目录执行。
-
-```powershell
-pnpm install --frozen-lockfile
-
-# 运行核心与桌面单元测试
-cargo test -p litewarden-core
-cargo test -p litewarden --lib
-
-# 前端类型检查
-pnpm exec tsc --noEmit
-
-# Rust 工作区编译检查
-cargo check --workspace
-
-# 启动桌面开发模式
-pnpm tauri dev
-
-# 仅构建前端
-pnpm build
-```
-
-## Windows 打包与安装（MSIX 唯一规范）
-
-> 请勿直接执行 `pnpm tauri build` 安装 NSIS 版（会导致无 Passkey 身份且出现双份应用）。
-
-```powershell
-# 打包并原地升级安装到本机（生成单文件安装包 packaging/win11-passkey/out/LiteWarden_Setup.exe）
-.\packaging\win11-passkey\build-msix.ps1 -Build -Install
-```
-
+LiteWarden 当前源码采用 [GNU GPL 第 3 版](LICENSE)（GPL-3.0-only）。此前依 MIT 许可发布的版本保留原授权。第三方组件和数据遵循各自的许可条款。
