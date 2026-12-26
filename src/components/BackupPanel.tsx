@@ -60,12 +60,12 @@ export function BackupPanel({ refresh }: { refresh: string | null }) {
     setError("");
   }
   return (
-    <fieldset disabled={busy} className="min-w-0 space-y-4">
+    <fieldset disabled={busy} className="min-w-0 space-y-3">
       <section className={panel}>
-        <div className="flex flex-wrap items-center gap-2 font-medium">
+        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
           <Archive size={16} className="text-primary" />
           自动加密备份
-          <span className="ml-auto text-fg-muted">
+          <span className="ml-auto text-xs font-normal text-fg-muted">
             {info ? (info.days === 1 ? "每天" : info.days === 7 ? "每周" : "已关闭") : "读取设置中"}
           </span>
         </div>
@@ -76,7 +76,7 @@ export function BackupPanel({ refresh }: { refresh: string | null }) {
           </p>
         )}
         <p className={hint}>
-          解锁时和运行期间每小时检查到期情况，锁定期间顺延。仅备份个人条目，不含回收站。请另存一份到其他设备。
+          仅备份个人条目，不含回收站。建议另存一份到其他设备。
         </p>
         <div className="flex flex-wrap items-center gap-2">
           频率
@@ -101,9 +101,9 @@ export function BackupPanel({ refresh }: { refresh: string | null }) {
         {days > 0 && (
           <>
             <p className={hint}>
-              备份密码使用密码库密钥加密保存在本机。请另行妥善保管，修改后旧文件仍需原密码。
+              请妥善保管备份密码，旧文件仍需使用原密码。
             </p>
-            <div className="grid gap-2 sm:grid-cols-2">
+            <div className="grid gap-2 @min-[480px]/settings:grid-cols-2">
               <input
                 className={field}
                 type="password"
@@ -162,7 +162,7 @@ export function BackupPanel({ refresh }: { refresh: string | null }) {
           <strong>自动备份历史 · {info?.history.length ?? 0} 份</strong>
           {!!info?.days && (
             <button
-              className="ml-auto text-primary"
+              className="ml-auto rounded-lg bg-primary-soft px-3 py-2 text-xs font-medium text-primary"
               onClick={() =>
                 task(async () => {
                   await load("force");
@@ -180,7 +180,7 @@ export function BackupPanel({ refresh }: { refresh: string | null }) {
             <div key={f.name} className="flex items-center gap-3 py-2">
               {date(f.time)}
               <span className="text-fg-muted">{Math.ceil(f.size / 1024)} KB</span>
-              <button className="ml-auto text-primary" onClick={() => select(info.dir + "/" + f.name)}>
+              <button className="ml-auto rounded-lg bg-primary-soft px-3 py-2 text-xs font-medium text-primary" onClick={() => select(info.dir + "/" + f.name)}>
                 选择并核对
               </button>
             </div>
@@ -193,11 +193,11 @@ export function BackupPanel({ refresh }: { refresh: string | null }) {
         </p>
       )}
       <section className={panel}>
-        <div className="flex items-center gap-2 font-medium">
+        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
           <ShieldCheck size={16} className="text-primary" />
-          校验与恢复加密 JSON
+          恢复加密备份
           <button
-            className="ml-auto text-primary"
+            className="ml-auto rounded-lg bg-primary-soft px-3 py-2 text-xs font-medium text-primary"
             onClick={() =>
               task(async () => {
                 const file = await invoke<string | null>("backup_pick");
@@ -209,8 +209,7 @@ export function BackupPanel({ refresh }: { refresh: string | null }) {
           </button>
         </div>
         <p className={hint}>
-          支持 LiteWarden 密码保护
-          JSON。先在本机解密校验，确认后仅新增到当前个人库并同步。原分组、附件、通行密钥和桌面规则不会恢复。
+          仅支持 LiteWarden 加密 JSON。校验后只新增个人条目，不恢复分组、附件、通行密钥或桌面规则。
         </p>
         {path && (
           <>

@@ -162,6 +162,8 @@ pub struct AppState {
     browser_popup: std::sync::RwLock<BrowserPopupSettings>,
     pub db_path: std::sync::RwLock<PathBuf>,
     pub session: Mutex<Option<UnlockedSession>>,
+    metadata_write: Mutex<()>,
+    write_client: Mutex<Option<(Uuid, BitwardenClient)>>,
     capture: std::sync::Mutex<Capture>,
     pub session_pin: std::sync::Mutex<Option<PinProtectedPayload>>,
     pub hide_on_blur: AtomicBool,
@@ -199,6 +201,8 @@ impl AppState {
             browser_popup: std::sync::RwLock::new(BrowserPopupSettings::default()),
             db_path: std::sync::RwLock::new(db_path),
             session: Mutex::new(None),
+            metadata_write: Mutex::new(()),
+            write_client: Mutex::new(None),
             capture: std::sync::Mutex::default(),
             session_pin: std::sync::Mutex::new(None),
             hide_on_blur: AtomicBool::new(true),
@@ -1479,9 +1483,18 @@ async fn prepare_write_for_draft(state: &AppState, draft: Option<&str>) -> Resul
         (session.session_id, session.meta.clone(), session.user_key.clone(), session.access_token.clone())
     };
 
-    let endpoints = ServerEndpoints::from_input(&meta.server_url).map_err(|e| e.to_string())?;
-    let client =
-        BitwardenClient::new(endpoints, meta.accept_invalid_certs).map_err(|e| e.to_string())?;
+    // 连接池只在同一解锁会话内复用，认证信息仍逐请求传入。
+    let client = {
+        let mut cached = state.write_client.lock().await;
+        if let Some((_, client)) = cached.as_ref().filter(|(id, _)| *id == session_id) {
+            client.clone()
+        } else {
+            let endpoints = ServerEndpoints::from_input(&meta.server_url).map_err(|e| e.to_string())?;
+            let client = BitwardenClient::new(endpoints, meta.accept_invalid_certs).map_err(|e| e.to_string())?;
+            *cached = Some((session_id, client.clone()));
+            client
+        }
+    };
 
     let access_token = match existing_access_token {
         Some(t) => t,
@@ -1549,14 +1562,41 @@ async fn commit_raw_sync_mutation(
     ctx: AuthedWriteCtx,
     raw_sync: RawSyncResponse,
 ) -> Result<VaultSnapshot, String> {
+    commit_mutation(state, ctx, raw_sync, None).await
+}
+
+async fn commit_mutation(
+    state: &AppState,
+    ctx: AuthedWriteCtx,
+    raw_sync: RawSyncResponse,
+    metadata_only: Option<&[String]>,
+) -> Result<VaultSnapshot, String> {
     let synced_at = chrono::Utc::now().to_rfc3339();
     let mut new_meta = ctx.meta;
     let base_sync = new_meta.synced_at.replace(synced_at.clone());
 
     let raw_sync_json = serde_json::to_string(&raw_sync).map_err(|e| e.to_string())?;
-    let snapshot =
+    // 仅收藏/分组变化时直接更新已解锁的快照，避免重复解密整库。
+    let snapshot = if let Some(ids) = metadata_only {
+        let mut snapshot = {
+            let guard = state.session.lock().await;
+            guard.as_ref().filter(|s| s.session_id == ctx.session_id && s.meta.synced_at == base_sync)
+                .ok_or("本地密码库已变化，请同步后核对")?.snapshot.clone()
+        };
+        for id in ids {
+            let saved = raw_sync.ciphers.iter().find(|c| &c.id == id).ok_or("条目已变化")?;
+            let row = snapshot.ciphers.iter_mut().find(|c| &c.id == id).ok_or("条目已变化")?;
+            row.favorite = saved.favorite;
+            row.folder_id.clone_from(&saved.folder_id);
+            row.revision_date.clone_from(&saved.revision_date);
+        }
+        snapshot.ciphers.sort_by_cached_key(|c| (!c.favorite, c.name.to_lowercase()));
+        snapshot.synced_at = Some(synced_at);
+        snapshot
+    } else {
         decrypt_sync_response(&raw_sync, &ctx.user_key, &new_meta.server_url, Some(synced_at))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+    };
 
     // 保存浮窗发起请求后可能发生锁库或切换账号，旧响应不能写回新会话。
     let mut guard = state.session.lock().await;
@@ -1860,7 +1900,9 @@ pub async fn perform_toggle_cipher_favorite(
     cipher_id: String,
     favorite: bool,
 ) -> Result<VaultSnapshot, String> {
-    change_metadata(state, cipher_id, MetadataAction::Favorite(favorite), None).await
+    let result = change_metadata(state, vec![MetadataTarget { id: cipher_id, revision: None }],
+        MetadataAction::Favorite(favorite)).await?;
+    Ok(result.snapshot)
 }
 
 #[derive(serde::Deserialize)]
@@ -1882,70 +1924,165 @@ fn metadata_commands_match_vault_actions() {
     assert!(from_value::<MetadataAction>(json!({"kind":"delete"})).is_err());
 }
 
+#[derive(Deserialize)]
+pub struct MetadataTarget {
+    pub id: String,
+    pub revision: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct MetadataResult {
+    pub snapshot: VaultSnapshot,
+    pub completed: Vec<String>,
+    pub error: Option<String>,
+}
+
+// 同一条目在写响应和同步结果中的时间精度可能不同。仅元数据更新允许
+// 不到 2ms 的舍入差，且必须核对原密文、收藏和分组，删除仍严格匹配版本。
+fn same_metadata_base(cached: &RawCipher, remote: &RawCipher) -> bool {
+    let (Some(a), Some(b)) = (&cached.revision_date, &remote.revision_date) else { return false };
+    if a == b { return true; }
+    let (Ok(a), Ok(b)) = (chrono::DateTime::parse_from_rfc3339(a), chrono::DateTime::parse_from_rfc3339(b))
+        else { return false };
+    if (a - b).abs() >= chrono::Duration::milliseconds(2) { return false; }
+    let mut normalized = cached.clone();
+    normalized.revision_date.clone_from(&remote.revision_date);
+    build_cipher_update_request(&normalized) == build_cipher_update_request(remote)
+}
+
+#[cfg(test)]
+#[path = "metadata_tests.rs"]
+mod metadata_tests;
+
+#[test]
+fn metadata_rounding_does_not_hide_changes() {
+    let cached: RawCipher = serde_json::from_value(serde_json::json!({
+        "id":"a","type":1,"name":"ciphertext","revisionDate":"2026-12-26T12:52:17.6394487Z"
+    })).unwrap();
+    let mut remote = cached.clone();
+    remote.revision_date = Some("2026-12-26T12:52:17.64Z".into());
+    assert!(same_metadata_base(&cached, &remote));
+    remote.favorite = true;
+    assert!(!same_metadata_base(&cached, &remote));
+    remote.favorite = false;
+    remote.name = Some("changed".into());
+    assert!(!same_metadata_base(&cached, &remote));
+    remote.name.clone_from(&cached.name);
+    remote.revision_date = Some("2026-12-26T12:52:18Z".into());
+    assert!(!same_metadata_base(&cached, &remote));
+}
+
 pub async fn change_metadata(
-    state: &AppState, cipher_id: String, action: MetadataAction, revision: Option<String>,
-) -> Result<VaultSnapshot, String> {
+    state: &AppState, targets: Vec<MetadataTarget>, action: MetadataAction,
+) -> Result<MetadataResult, String> {
+    let _write = state.metadata_write.lock().await;
+    let trash = matches!(action, MetadataAction::Trash);
+    if targets.is_empty() || targets.len() > 4 || (trash && targets.len() != 1) {
+        return Err("批量操作条数无效".into());
+    }
     let mut ctx = prepare_authed_write(state).await?;
-    let mut raw_sync = load_cached_raw_sync(state)?;
-    let index = raw_sync.ciphers.iter().position(|c| c.id == cipher_id)
-        .ok_or("找不到条目，请刷新列表")?;
-    if let Some(base) = &revision {
-        check_edit_revision(base, raw_sync.ciphers[index].revision_date.as_deref())?;
+    let mut raw = load_cached_raw_sync(state)?;
+    if let MetadataAction::Folder(Some(id)) = &action
+        && !raw.folders.iter().any(|f| &f.id == id) {
+        return Err("分组不存在，请重新选择".into());
     }
-    let mut latest_existing = fetch_latest_raw_cipher(&mut ctx, &cipher_id).await
-        .map_err(|_| "无法核对云端版本，未修改条目，请同步后重试")?;
-    if latest_existing.deleted_date.is_some() {
-        return Err("条目已删除，请同步后再试".into());
-    }
-    if latest_existing.organization_id.is_some() {
-        return Err("组织共享条目当前处于只读保护模式，暂不支持修改".into());
+    let mut indices = Vec::new();
+    for target in &targets {
+        let index = raw.ciphers.iter().position(|c| c.id == target.id)
+            .ok_or("找不到条目，请刷新列表")?;
+        let cached = &raw.ciphers[index];
+        if indices.contains(&index) || cached.deleted_date.is_some() || cached.organization_id.is_some() {
+            return Err("条目重复、已删除或只读".into());
+        }
+        if let Some(base) = &target.revision {
+            check_edit_revision(base, cached.revision_date.as_deref())?;
+        }
+        indices.push(index);
     }
 
-    if let Some(base) = &revision {
-        check_edit_revision(base, latest_existing.revision_date.as_deref())?;
+    let fetch = async |ctx: &AuthedWriteCtx| {
+        futures_util::future::join_all(targets.iter().map(|t|
+            ctx.client.get_cipher(&ctx.access_token, &t.id)
+        )).await
+    };
+    let mut latest = fetch(&ctx).await;
+    if latest.iter().any(|r| matches!(r, Err(CoreError::ApiError { status: 401, .. }))) {
+        refresh_write_token(&mut ctx).await?;
+        validate_pending_write(state, &ctx).await?;
+        latest = fetch(&ctx).await;
+    }
+    let mut rows = Vec::new();
+    for ((target, &index), result) in targets.iter().zip(&indices).zip(latest) {
+        let mut c = result.map_err(|_| "无法核对云端版本，未修改条目，请同步后重试")?;
+        if c.id != target.id || c.deleted_date.is_some() || c.organization_id.is_some() {
+            return Err("云端条目已变化或只读，请同步后重试".into());
+        }
+        if let Some(base) = &target.revision {
+            if trash || !same_metadata_base(&raw.ciphers[index], &c) {
+                check_edit_revision(base, c.revision_date.as_deref())?;
+            }
+        }
+        let unchanged = match &action {
+            MetadataAction::Favorite(value) => {
+                let same = c.favorite == *value;
+                c.favorite = *value;
+                same
+            }
+            MetadataAction::Folder(folder) => {
+                let same = c.folder_id == *folder;
+                c.folder_id.clone_from(folder);
+                same
+            }
+            MetadataAction::Trash => false,
+        };
+        rows.push((c, unchanged));
     }
     validate_pending_write(state, &ctx).await?;
-    match action {
-        MetadataAction::Favorite(value) => latest_existing.favorite = value,
-        MetadataAction::Folder(folder) => {
-            if let Some(id) = &folder
-                && !raw_sync.folders.iter().any(|f| &f.id == id) {
-                return Err("分组不存在，请重新选择".into());
-            }
-            latest_existing.folder_id = folder;
+    let save = async |ctx: &AuthedWriteCtx, mut c: RawCipher, unchanged: bool| {
+        if unchanged { return Ok(c); }
+        if trash {
+            ctx.client.soft_delete_cipher(&ctx.access_token, &c.id).await?;
+            c.deleted_date = Some(chrono::Utc::now().to_rfc3339());
+            return Ok(c);
         }
-        MetadataAction::Trash => {
-            ctx.client.soft_delete_cipher(&ctx.access_token, &cipher_id).await
-                .map_err(|e| e.to_string())?;
-            raw_sync.ciphers[index].deleted_date = Some(chrono::Utc::now().to_rfc3339());
-            return commit_raw_sync_mutation(state, ctx, raw_sync).await;
-        }
-    }
-    let req_body = build_cipher_update_request(&latest_existing);
-
-    let updated = match ctx
-        .client
-        .update_cipher(&ctx.access_token, &cipher_id, &req_body)
-        .await
-    {
-        Ok(c) => c,
-        Err(CoreError::ApiError { status: 401, .. }) => {
-            refresh_write_token(&mut ctx).await?;
-            validate_pending_write(state, &ctx).await?;
-            ctx.client
-                .update_cipher(&ctx.access_token, &cipher_id, &req_body)
-                .await
-                .map_err(|e| e.to_string())?
-        }
-        Err(e) => return Err(e.to_string()),
+        ctx.client.update_cipher_metadata(&ctx.access_token, &c.id, c.favorite, c.folder_id.as_deref()).await
     };
-
-    if let Some(pos) = raw_sync.ciphers.iter().position(|c| c.id == cipher_id) {
-        raw_sync.ciphers[pos] = updated;
-    } else {
-        raw_sync.ciphers.push(updated);
+    let results = futures_util::future::join_all(rows.iter().map(|(c, same)| save(&ctx, c.clone(), *same))).await;
+    let mut completed = Vec::new();
+    let mut error = None;
+    let mut metadata_only = !trash;
+    let mut refreshed = false;
+    for ((index, (c, same)), mut result) in indices.into_iter().zip(rows).zip(results) {
+        if matches!(result, Err(CoreError::ApiError { status: 401, .. })) {
+            if !refreshed {
+                refresh_write_token(&mut ctx).await?;
+                refreshed = true;
+            }
+            validate_pending_write(state, &ctx).await?;
+            result = save(&ctx, c, same).await;
+        }
+        match result {
+            Ok(saved) => {
+                completed.push(saved.id.clone());
+                let cached = &mut raw.ciphers[index];
+                cached.favorite = saved.favorite;
+                cached.folder_id.clone_from(&saved.folder_id);
+                cached.revision_date.clone_from(&saved.revision_date);
+                metadata_only &= build_cipher_update_request(cached) == build_cipher_update_request(&saved);
+                *cached = saved;
+            }
+            Err(e) => error = Some(match e {
+                CoreError::Validation(msg) => msg,
+                CoreError::ApiError { status, .. } => format!("云端更新失败（HTTP {status}），请同步后核对"),
+                _ => "无法确认云端更新，请同步后核对".into(),
+            }),
+        }
     }
-    commit_raw_sync_mutation(state, ctx, raw_sync).await
+    if completed.is_empty() {
+        return Err(error.unwrap_or_else(|| "操作失败".into()));
+    }
+    let snapshot = commit_mutation(state, ctx, raw, metadata_only.then_some(&completed)).await?;
+    Ok(MetadataResult { snapshot, completed, error })
 }
 
 pub async fn perform_soft_delete_cipher(

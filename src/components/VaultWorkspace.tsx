@@ -163,7 +163,8 @@ export function VaultWorkspace({
   const [syncError, setSyncError] = useState<string | null>(null);
   const syncCooldownUntilRef = useRef<number>(0);
   const [nowTick, setNowTick] = useState(() => Date.now());
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; favoriteId?: string } | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const [editorState, setEditorState] = useState<
     | null
     | { mode: "create"; initialUsername?: string; initialPassword?: string }
@@ -190,10 +191,10 @@ export function VaultWorkspace({
 
   const toastTimer = useRef<number | undefined>(undefined);
   const focusSearch = useRef(false);
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, favoriteId?: string) => {
     window.clearTimeout(toastTimer.current);
-    setToast(msg);
-    toastTimer.current = window.setTimeout(() => setToast(null), 2600);
+    setToast({ message: msg, favoriteId });
+    toastTimer.current = window.setTimeout(() => setToast(null), favoriteId ? 6500 : 2600);
   };
 
   useEffect(() => {
@@ -404,7 +405,11 @@ export function VaultWorkspace({
     try {
       const next = await api.toggleCipherFavorite(cipher.id, !cipher.favorite);
       onSnapshotUpdated(next);
-      showToast(!cipher.favorite ? "已加入收藏夹" : "已取消收藏");
+      if (next.ciphers.find(c => c.id === cipher.id)?.favorite !== !cipher.favorite) {
+        showToast("收藏状态未确认，请同步后核对");
+        return;
+      }
+      showToast(!cipher.favorite ? "已加入收藏夹" : "已取消收藏", !cipher.favorite ? cipher.id : undefined);
     } catch (err) {
       showToast(`操作失败：${typeof err === "string" ? err : String(err)}`);
     }
@@ -534,7 +539,7 @@ export function VaultWorkspace({
     }
   };
 
-  const actions = useVaultActions({ rows: filteredCiphers, snapshot, copy: handleCopy, toast: showToast, updated: onSnapshotUpdated });
+  const actions = useVaultActions({ rows: filteredCiphers, inVault: section === "vault", snapshot, copy: handleCopy, toast: showToast, updated: onSnapshotUpdated });
 
   const isFilterActive = (target: VaultFilter) => {
     if (section !== "vault" || filter.kind !== target.kind) return false;
@@ -580,6 +585,10 @@ export function VaultWorkspace({
                   title={`${item.label} (${item.count})`}
                   onClick={() => {
                     setSection("vault");
+                    if (!actions.managing && item.f.kind === "favorites") {
+                      setQuery("");
+                      listRef.current?.scrollTo(0, 0);
+                    }
                     setFilter(item.f);
                   }}
                   className={`flex w-full items-center rounded-lg py-2 font-medium transition-colors cursor-pointer ${
@@ -845,6 +854,7 @@ export function VaultWorkspace({
         </div>
       </aside>
 
+      {actions.overlays}
       {/* 主内容区域 */}
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {/* 从检查结果进入密码库时保留原列表、滚动位置和本次查询结果。 */}
@@ -852,6 +862,7 @@ export function VaultWorkspace({
           <div className={section === "tools" ? "flex min-w-0 flex-1" : "hidden"}>
             <Suspense fallback={<SectionLoadingFallback />}>
               <SecurityCenter
+                onDuplicates={actions.reviewDuplicates}
                 key={snapshot.profile.id + snapshot.profile.serverUrl}
                 snapshot={snapshot}
                 onView={(id, category) => {
@@ -928,14 +939,18 @@ export function VaultWorkspace({
                 </Button>
               </div>
 
-              <div className="flex items-center justify-between gap-2 border-b border-border px-4 pb-3">
+              <div className="flex shrink-0 items-center gap-1 border-b border-border px-3 pb-2">
                 <h2 className="hidden truncate text-sm font-semibold md:block">{filterLabel}</h2>
                 <select
                   aria-label="筛选条目"
-                  className="min-w-0 max-w-2/3 rounded-md bg-surface-muted px-2 py-1 text-sm md:hidden"
+                  className="min-w-0 max-w-1/2 rounded-md bg-surface-muted px-2 py-1 text-sm md:hidden"
                   value={filter.kind === "folder" ? `folder:${filter.folderId}` : filter.kind}
                   onChange={(event) => {
                     const value = event.target.value;
+                    if (!actions.managing && value === "favorites") {
+                      setQuery("");
+                      listRef.current?.scrollTo(0, 0);
+                    }
                     const category = categories.find(({ f }) => f.kind === value);
                     setFilter(category?.f ?? { kind: "folder", folderId: value.slice(7) });
                   }}
@@ -945,12 +960,13 @@ export function VaultWorkspace({
                     <option key={id} value={`folder:${id}`}>分组 · {name}</option>
                   ))}
                 </select>
-                <span className="shrink-0 text-xs tabular-nums text-fg-subtle">
+                <span className="ml-auto shrink-0 text-xs tabular-nums text-fg-subtle">
                   {query.trim() ? "找到 " : "共 "}{filteredCiphers.length} 条
                 </span>
+                {actions.toolbar}
               </div>
-              {actions.toolbar}
-              <div className="lw-scroll flex-1 space-y-1 overflow-y-auto p-2">
+              {actions.selection}
+              <div ref={listRef} className="lw-scroll flex-1 space-y-1 overflow-y-auto p-2">
                 {filteredCiphers.length === 0 ? (
                   <div className="flex h-48 flex-col items-center justify-center text-center text-xs text-fg-subtle">
                     <ShieldCheck className="mb-2 h-8 w-8 opacity-40" />
@@ -963,7 +979,14 @@ export function VaultWorkspace({
                   </div>
                 ) : (
                   filteredCiphers.map((item) => {
-                    const active = selectedCipher?.id === item.id;
+                    const active = actions.managing ? actions.checked(item) : selectedCipher?.id === item.id;
+                    const disabled = actions.managing && !actions.writable(item);
+                    const activate = () => {
+                      if (actions.managing) return actions.toggle(item);
+                      setSelectedId(item.id);
+                      setEditorState(null);
+                      setMobileDetailOpen(true);
+                    };
                     const tintClass = active
                       ? "bg-primary text-primary-fg border-transparent"
                       : getAvatarTint(item.name);
@@ -971,29 +994,31 @@ export function VaultWorkspace({
                       <div
                         key={item.id}
                         onContextMenu={e => actions.context(e, item)}
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => {
-                          setSelectedId(item.id);
-                          setEditorState(null);
-                          setMobileDetailOpen(true);
-                        }}
+                        aria-current={!actions.managing && active ? "true" : undefined}
+                        role={actions.managing ? "checkbox" : "button"}
+                        aria-checked={actions.managing ? active : undefined}
+                        aria-disabled={disabled}
+                        title={disabled ? "仅可批量修改未删除的个人条目" : undefined}
+                        tabIndex={disabled ? -1 : 0}
+                        onClick={activate}
                         onKeyDown={(e) => {
                           actions.shortcut(e, item);
                           if (e.target !== e.currentTarget) return;
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
-                            setSelectedId(item.id);
-                            setEditorState(null);
-                            setMobileDetailOpen(true);
+                            activate();
                           }
                         }}
-                        className={`group flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-left transition-colors cursor-pointer ${
+                        className={`${actions.managing ? "" : "group"} flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-left transition-colors ${disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer"} ${
                           active
                             ? "bg-primary-soft ring-1 ring-primary/30"
                             : "hover:bg-surface-muted"
                         }`}
                       >
+                        {actions.managing && (
+                          <input type="checkbox" aria-hidden="true" tabIndex={-1} readOnly
+                            checked={active} disabled={disabled} className="pointer-events-none size-4 shrink-0 accent-primary" />
+                        )}
                         <div
                           className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border text-xs font-semibold ${tintClass}`}
                         >
@@ -1034,7 +1059,7 @@ export function VaultWorkspace({
                             </Badge>
                           )}
                         </div>
-                        {(item.username || item.password) && (
+                        {!actions.managing && (item.username || item.password) && (
                           <div
                             className="hidden shrink-0 items-center gap-1 group-hover:flex group-focus-within:flex"
                             onClick={(e) => e.stopPropagation()}
@@ -1066,6 +1091,7 @@ export function VaultWorkspace({
                   })
                 )}
               </div>
+              {actions.footer}
             </div>
 
             {/* 可拖拽列表宽度分割线（仅桌面端显示） */}
@@ -1245,7 +1271,24 @@ export function VaultWorkspace({
           role="status"
           className="fixed bottom-16 left-1/2 z-50 w-max max-w-[90vw] break-all -translate-x-1/2 rounded-full border border-border-strong bg-surface px-4 py-2 text-xs font-medium text-fg shadow-lg md:bottom-5"
         >
-          {toast}
+          {toast.message}
+          {toast.favoriteId && section === "vault" && !actions.managing && !editorState && (
+            <button
+              className="ml-3 font-medium text-primary hover:underline"
+              onClick={() => {
+                setQuery("");
+                setFilter({ kind: "favorites" });
+                setSelectedId(toast.favoriteId!);
+                setMobileDetailOpen(false);
+                setToast(null);
+                requestAnimationFrame(() => {
+                  listRef.current?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "center" });
+                });
+              }}
+            >
+              查看已收藏
+            </button>
+          )}
         </div>
       )}
     </div>

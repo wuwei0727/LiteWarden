@@ -53,9 +53,9 @@ export function SignupPreferences({ active, enabled, onOpenAutofill }: Props) {
     update({ [kind]: [v, ...list.filter(x => x !== v)] });
     setInput("");
   }
-  function toggle(key: keyof typeof flags) {
-    return <label className="flex cursor-pointer items-center gap-2 py-1">
-      <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={prefs?.[key] ?? false}
+  function toggle(key: keyof typeof flags, compact = false) {
+    return <label className={compact ? "flex cursor-pointer items-center gap-2 py-1" : "flex min-h-10 cursor-pointer flex-row-reverse items-center justify-between gap-3 py-2 text-[13px]"}>
+      <input type="checkbox" role={compact ? undefined : "switch"} className="size-4 shrink-0 accent-primary" checked={prefs?.[key] ?? false}
         onChange={e => update({ [key]: e.target.checked })} />
       {flags[key]}
     </label>;
@@ -68,12 +68,12 @@ export function SignupPreferences({ active, enabled, onOpenAutofill }: Props) {
 
   const card = "space-y-3 rounded-xl border border-border bg-surface p-4";
   const title = "flex items-center gap-2 text-sm font-semibold";
-  return <div className="space-y-4 text-xs">
+  return <div className="space-y-3 text-xs">
     {!enabled && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary-soft px-3 py-2.5">
       <span>浏览器账号建议已关闭，开启后才会显示注册浮窗。</span>
-      <button className="font-medium text-primary" onClick={onOpenAutofill}>前往自动填充 →</button>
+      <button className="font-medium text-primary" onClick={onOpenAutofill}>前往浏览器填充 →</button>
     </div>}
-    <fieldset disabled={busy} className="min-w-0 space-y-4">
+    <fieldset disabled={busy} className="min-w-0 space-y-3">
       <section className={card}>
         <h3 className={title}><Contact className="size-4 text-primary" />常用信息</h3>
         <div className="flex gap-1 rounded-lg bg-surface-muted p-1">{(Object.keys(fields) as Field[]).map(f =>
@@ -97,17 +97,17 @@ export function SignupPreferences({ active, enabled, onOpenAutofill }: Props) {
               onClick={() => update({ [kind]: list.filter(x => x !== v) })}><Trash2 className="size-3.5" /></button>
           </div>)}
         </div>}
-        <p className="leading-5 text-fg-muted">每类最多 30 条，仅在本机加密保存。移除常用信息不会删除密码库条目。</p>
+
       </section>
       <section className={card}>
         <h3 className={title}><SlidersHorizontal className="size-4 text-primary" />浏览器推荐</h3>
         <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
-          <span className="text-fg-muted">注册时推荐</span>{toggle("suggestEmail")}{toggle("suggestName")}{toggle("suggestPhone")}
+          <span className="text-fg-muted">注册时推荐</span>{toggle("suggestEmail", true)}{toggle("suggestName", true)}{toggle("suggestPhone", true)}
         </div>
-        <div className="space-y-1.5 border-t border-border/70 pt-2">
+        <div className="divide-y divide-border border-t border-border">
           {toggle("history")}{toggle("duck")}{toggle("strong")}
+          {toggle("matchedOnly")}
         </div>
-        <div className="border-t border-border/70 pt-2">{toggle("matchedOnly")}</div>
       </section>
       <section className={card}>
         <h3 className={title}><Shuffle className="size-4 text-primary" />随机用户名</h3>
@@ -118,7 +118,7 @@ export function SignupPreferences({ active, enabled, onOpenAutofill }: Props) {
               onChange={e => update({ length: Number(e.target.value) })} />
             <span className="w-10 text-right font-medium tabular-nums">{prefs.length} 位</span>
           </label>
-          <div className="flex flex-wrap gap-x-5">{toggle("uppercase")}{toggle("digits")}{toggle("underscore")}</div>
+          <div className="flex flex-wrap gap-x-5">{toggle("uppercase", true)}{toggle("digits", true)}{toggle("underscore", true)}</div>
         </div>}
       </section>
     </fieldset>

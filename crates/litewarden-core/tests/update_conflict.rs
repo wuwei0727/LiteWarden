@@ -77,3 +77,54 @@ async fn concurrent_updates_send_the_base_revision_and_never_replay_a_conflict()
     };
     assert_eq!(updated.revision_date.as_deref(), Some("v2"));
 }
+
+#[tokio::test]
+async fn metadata_writes_only_user_fields_and_checks_the_readback() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let client = BitwardenClient::new(ServerEndpoints::from_input(&url).unwrap(), false).unwrap();
+    let server = std::thread::spawn(move || {
+        for (favorite, folder, stored) in [
+            (true, Some("work"), true),
+            (false, None, false),
+            (true, Some("work"), false),
+        ] {
+            for write in [true, false] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(if write {
+                    "PUT /api/ciphers/fixture/partial "
+                } else {
+                    "GET /api/ciphers/fixture "
+                }));
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line.trim().is_empty() { break; }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let data = if write {
+                    let mut bytes = vec![0; len];
+                    reader.read_exact(&mut bytes).unwrap();
+                    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                        json!({"favorite":favorite,"folderId":folder}));
+                    String::new()
+                } else {
+                    json!({"id":"fixture","type":1,"favorite":stored,"folderId":folder}).to_string()
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}", data.len()).unwrap();
+            }
+        }
+    });
+    let save = |favorite, folder| client.update_cipher_metadata("test", "fixture", favorite, folder);
+    assert!(save(true, Some("work")).await.unwrap().favorite);
+    assert!(!save(false, None).await.unwrap().favorite);
+    assert!(matches!(save(true, Some("work")).await, Err(CoreError::Validation(_))));
+    server.join().unwrap();
+}

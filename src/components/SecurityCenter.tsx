@@ -5,12 +5,14 @@ import {
   ShieldCheck,
   KeyRound,
   Copy,
+  Files,
   GlobeLock,
   Smartphone,
   ScanFace,
   ShieldAlert,
   X,
 } from "lucide-react";
+import { duplicateGroups } from "./VaultActions";
 import type { VaultSnapshot } from "@/lib/tauri";
 import {
   audit,
@@ -25,9 +27,14 @@ import {
 
 const colors = ["#e96a72", "#e7a350", "#929db0", "#32a5ae", "#20bc88"];
 const button = "rounded-lg border border-border px-3 py-2 text-xs font-medium hover:bg-primary-soft";
-type Props = { snapshot: VaultSnapshot; onView: (id: string, category: string) => void };
-export default function SecurityCenter({ snapshot, onView }: Props) {
+type Props = {
+  snapshot: VaultSnapshot;
+  onView: (id: string, category: string) => void;
+  onDuplicates: (groups: ReturnType<typeof duplicateGroups>, ids: Set<string>) => void;
+};
+export default function SecurityCenter({ snapshot, onView, onDuplicates }: Props) {
   const items = snapshot.ciphers;
+  const duplicates = useMemo(() => duplicateGroups(items), [items]);
   const key = "security:v1:" + JSON.stringify([snapshot.profile.serverUrl, snapshot.profile.id]);
   const [storageError, setStorageError] = useState(false);
   const [ignored, setIgnored] = useState<Set<string>>(() => {
@@ -93,6 +100,10 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
   }, [key, report]);
   const changes = report && compareReports(report, previous);
   const [view, setView] = useState("");
+  const reviewingDuplicates = view === "重复条目";
+  const [marked, setMarked] = useState(new Set<string>());
+  useEffect(() => setMarked(new Set()), [items, view]);
+  const canRemove = marked.size > 0 && duplicates.every(group => group.some(c => !marked.has(c.id)));
   const [detailId, setDetailId] = useState<string | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const detail = rows.find(({ c }) => c.id === detailId);
@@ -226,9 +237,9 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
           )}
           <div>
             <h2 className="text-lg font-semibold">
-              {card?.name || (view ? "密码强度 · " + view : "安全中心")}
+              {reviewingDuplicates ? view : card?.name || (view ? "密码强度 · " + view : "安全中心")}
             </h2>
-            <p className="mt-1 text-xs text-fg-muted">只读建议 · 本机分析 · 不含回收站</p>
+            <p className="mt-1 text-xs text-fg-muted">{reviewingDuplicates ? "个人登录项" : "只读建议"} · 本机分析 · 不含回收站</p>
           </div>
         </header>
         {storageError && <p role="alert">本机记录写入失败，本次变化可能无法保留。</p>}
@@ -295,7 +306,7 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
             {[0, 4].map((start) => (
               <section key={start}>
                 <h3 className="mb-3 text-sm font-semibold">{start ? "建议核对" : "风险检查"}</h3>
-                <div className={"grid gap-3 sm:grid-cols-2 " + (start ? "" : "xl:grid-cols-4")}>
+                <div className={"grid gap-3 sm:grid-cols-2 " + (start ? "xl:grid-cols-3" : "xl:grid-cols-4")}>
                   {cards.slice(start, start ? 6 : 4).map(({ name, items, hidden, icon: Icon, tip }) => (
                     <button
                       key={name}
@@ -330,9 +341,80 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
                       <p className="text-xs leading-5 text-fg-muted">{tip}</p>
                     </button>
                   ))}
+                  {start === 4 && (
+                    <button
+                      className="flex flex-col rounded-2xl border border-border bg-surface p-4 text-left hover:border-primary"
+                      onClick={() => setView("重复条目")}
+                    >
+                      <div className="flex w-full items-center justify-between">
+                        <strong className="text-2xl tabular-nums">{duplicates.flat().length}</strong>
+                        <Files size={22} className="text-primary" />
+                      </div>
+                      <h4 className="my-2 text-sm font-semibold">重复条目 · {duplicates.length} 组</h4>
+                      <p className="text-xs leading-5 text-fg-muted">查找全库中内容相同的个人登录项，每组至少保留一条。</p>
+                    </button>
+                  )}
                 </div>
               </section>
             ))}
+          </>
+        ) : reviewingDuplicates ? (
+          <>
+            <p className="text-sm leading-6 text-fg-muted">
+              名称、账号、密码、网址、备注和自定义字段都相同的条目归为一组。跳过含通行密钥、动态码或桌面规则的条目。每组至少保留一条。
+            </p>
+            <div className="overflow-hidden rounded-xl border border-border bg-surface">
+              <p className="bg-surface-muted p-3 text-xs text-fg-muted">
+                {duplicates.flat().length} 条记录 · {duplicates.length} 组
+              </p>
+              <div className="flex flex-wrap items-center gap-2 p-2 text-xs">
+                <span className="mr-auto pl-2 text-fg-muted" aria-live="polite">已选 {marked.size} 条</span>
+                <button className={button} disabled={!marked.size} onClick={() => setMarked(new Set())}>
+                  清空选择
+                </button>
+                <button
+                  className={button + " text-danger disabled:opacity-50"}
+                  disabled={!canRemove}
+                  onClick={() => onDuplicates(duplicates, marked)}
+                >
+                  {marked.size && !canRemove ? "每组请至少保留一条" : "将勾选项移入回收站"}
+                </button>
+              </div>
+              {!duplicates.length && <p className="border-t border-border p-6 text-center text-sm text-fg-muted">未找到重复条目</p>}
+              {duplicates.map((group, i) => (
+                <section key={group[0].id}>
+                  <h4 className="bg-surface-muted px-4 py-2 text-xs font-semibold">第 {i + 1} 组 · 共 {group.length} 条</h4>
+                  {group.map(c => (
+                    <div key={c.id} className="flex items-center border-t border-border pr-3">
+                      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 px-4 py-3 hover:bg-primary-soft has-checked:bg-primary-soft">
+                        <input
+                          type="checkbox"
+                          className="size-4 shrink-0 accent-primary"
+                          checked={marked.has(c.id)}
+                          onChange={() => setMarked(prev => {
+                            const next = new Set(prev);
+                            if (next.has(c.id)) next.delete(c.id);
+                            else next.add(c.id);
+                            return next;
+                          })}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-medium">{c.name}{c.favorite && " ★"}</span>
+                          <span className="block truncate text-xs text-fg-muted">{c.username}</span>
+                        </span>
+                        <span className="max-w-[40%] text-right text-xs text-fg-muted">
+                          <span className="block truncate">{snapshot.folders.find(f => f.id === c.folderId)?.name ?? "未分组"}</span>
+                          <span className="block truncate">{new Date(c.revisionDate!).toLocaleString()}</span>
+                        </span>
+                      </label>
+                      <button className="flex items-center gap-2 px-2 py-3 text-xs text-primary" aria-haspopup="dialog" onClick={() => setDetailId(c.id)}>
+                        查看条目 <ArrowRight size={14} />
+                      </button>
+                    </div>
+                  ))}
+                </section>
+              ))}
+            </div>
           </>
         ) : (
           <>
@@ -483,7 +565,7 @@ export default function SecurityCenter({ snapshot, onView }: Props) {
               </dd>
             </dl>
             <p className="text-xs leading-5 text-fg-muted">
-              {card?.advice ?? "请在对应网站核对密码安全性。"}
+              {reviewingDuplicates ? "请核对账号和网址，确认需要保留的条目。" : card?.advice ?? "请在对应网站核对密码安全性。"}
             </p>
             <footer className="mt-5 flex flex-wrap justify-end gap-2">
               <button

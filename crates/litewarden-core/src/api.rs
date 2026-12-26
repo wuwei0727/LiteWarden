@@ -61,6 +61,7 @@ impl ServerEndpoints {
     }
 }
 
+#[derive(Clone)]
 pub struct BitwardenClient {
     http: Client,
     endpoints: ServerEndpoints,
@@ -444,6 +445,46 @@ impl BitwardenClient {
             });
         }
         Ok(serde_json::from_str(&body_text)?)
+    }
+
+    /// partial 同时更新两个用户属性。调用方从最新记录保留未修改的那一项。
+    pub async fn update_cipher_metadata(
+        &self,
+        access_token: &str,
+        cipher_id: &str,
+        favorite: bool,
+        folder_id: Option<&str>,
+    ) -> CoreResult<RawCipher> {
+        let url = format!("{}/ciphers/{}/partial", self.endpoints.api_url, cipher_id);
+        let resp = self.http.put(url)
+            .bearer_auth(access_token)
+            .json(&serde_json::json!({"favorite": favorite, "folderId": folder_id}))
+            .send()
+            .await?;
+        Self::update_clock_offset_from_headers(resp.headers());
+        if !resp.status().is_success() {
+            return Err(CoreError::ApiError {
+                status: resp.status().as_u16(),
+                message: "更新收藏或分组失败".into(),
+            });
+        }
+        let matches = |c: &RawCipher| {
+            c.id == cipher_id && c.deleted_date.is_none() && c.organization_id.is_none()
+                && c.favorite == favorite && c.folder_id.as_deref() == folder_id
+        };
+        // 支持返回完整条目的服务器，空响应或不一致时再单独核对。
+        if let Ok(saved) = resp.json::<RawCipher>().await
+            && saved.name.is_some() && saved.revision_date.is_some() && matches(&saved)
+        {
+            return Ok(saved);
+        }
+        let saved = self.get_cipher(access_token, cipher_id).await.map_err(|_| {
+            CoreError::Validation("已提交，但无法读回云端条目，请同步后核对".into())
+        })?;
+        if !matches(&saved) {
+            return Err(CoreError::Validation("云端收藏或分组与提交结果不一致，请同步后核对".into()));
+        }
+        Ok(saved)
     }
 
     /// 6. 更新个人条目（PUT /api/ciphers/{id}，使用严格规范化的 CipherRequestModel 载荷）

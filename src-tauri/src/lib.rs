@@ -1421,13 +1421,14 @@ async fn update_cipher(
 #[tauri::command]
 async fn change_vault_metadata(
     window: tauri::WebviewWindow, app: tauri::AppHandle, state: State<'_, AppState>,
-    cipher_id: String, action: state::MetadataAction, revision: String,
-) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    targets: Vec<state::MetadataTarget>, action: state::MetadataAction,
+) -> Result<state::MetadataResult, String> {
     if window.label() != "main" { return Err("仅允许在主窗口管理条目".into()); }
+    if targets.iter().any(|t| t.revision.is_none()) { return Err("条目缺少版本，请先同步".into()); }
     state.touch_activity();
-    let snapshot = state::change_metadata(&state, cipher_id, action, Some(revision)).await?;
-    let _ = app.emit("vault-synced", &snapshot);
-    Ok(snapshot)
+    let result = state::change_metadata(&state, targets, action).await?;
+    let _ = app.emit("vault-synced", &result.snapshot);
+    Ok(result)
 }
 
 #[tauri::command]

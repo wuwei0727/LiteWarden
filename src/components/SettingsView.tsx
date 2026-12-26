@@ -5,6 +5,15 @@ import { getVersion } from "@tauri-apps/api/app";
 import { subscribe } from "@/lib/events";
 import { listen } from "@tauri-apps/api/event";
 import {
+  Activity,
+  ArrowLeftRight,
+  ChevronDown,
+  RefreshCw,
+  X,
+  CircleUserRound,
+  CircleHelp,
+  Globe,
+  Info,
   Check,
   Copy,
   Crosshair,
@@ -64,10 +73,33 @@ interface SettingsViewProps {
   onLogout: () => Promise<void>;
 }
 
+const settingsGroups = [
+  { label: "基础设置", tabs: [
+    { id: "general", label: "外观与启动", desc: "设置主题、系统托盘和启动权限", icon: Monitor },
+    { id: "account", label: "账号与同步", desc: "查看当前密码库，调整后台同步频率", icon: CircleUserRound },
+    { id: "security", label: "安全与解锁", desc: "管理解锁方式、自动锁定和剪贴板清理", icon: Shield },
+  ] },
+  { label: "登录与填充", tabs: [
+    { id: "autofill", label: "浏览器填充", desc: "支持 Chrome、Edge、Chromium 系浏览器和 Firefox（实验性）。点击 HTTPS 登录框时提供建议，选择后填入但不自动提交。默认和主域名规则允许同一主机的不同端口，优先匹配同端口。无法确认来源时，请用快捷键手动选择。", icon: Globe },
+    { id: "desktop", label: "桌面填充", desc: "全局快捷键呼出浮窗，回车填入账号和密码，移动鼠标或按键可中止。完整填充后会记住选择，可在快捷浮窗中清除。视觉识别仅在本机运行，不保存或上传图像。排除应用后将停用建议和视觉识别。", icon: Keyboard },
+    { id: "signup", label: "注册助手", desc: "常用信息仅在本机加密保存，每类最多 30 条。移除常用信息不会删除密码库条目。", icon: UserPlus },
+    { id: "passkey", label: "通行密钥", desc: "管理 Windows 11 通行密钥提供程序", icon: Fingerprint },
+  ] },
+  { label: "数据管理", tabs: [
+    { id: "storage", label: "存储与备份", desc: "密码库缓存、快捷填充规则、安全与热键配置保存在 vault.db 中。解锁时和运行期间每小时检查自动备份，锁定时顺延。", icon: HardDrive },
+    { id: "transfer", label: "导入与导出", desc: "导出文件在本机生成。导入支持 Chrome、Edge 的 CSV 和 Bitwarden 明文 JSON，可先预览、去重并指定分组。", icon: ArrowLeftRight },
+  ] },
+  { label: "应用维护", tabs: [
+    { id: "diagnostics", label: "诊断与反馈", desc: "最多显示最近 20 条填充提示，相邻重复提示已合并。诊断报告只含运行环境、分类统计和事件摘要，不导出原始日志、网址或账号。", icon: Activity },
+    { id: "about", label: "关于与更新", desc: "查看版本、检查更新或卸载 LiteWarden", icon: Info },
+  ] },
+] as const;
+
+const settingsNav = settingsGroups.flatMap(group => [...group.tabs]);
+type SettingsTab = typeof settingsNav[number]["id"];
+
 export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) {
-  const [activeTab, setActiveTab] = useState<
-    "general" | "security" | "autofill" | "signup" | "passkey" | "storage" | "about"
-  >("general");
+  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
   const [systemScheme, setSystemScheme] = useState<"light" | "dark">(() =>
     getSystemResolvedScheme(),
@@ -476,112 +508,234 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
     applyThemePreference(next);
   };
 
-  const settingsNav = [
-    { id: "general" as const, label: "常规与账号", desc: "主题外观与当前密码库连接", icon: Monitor },
-    { id: "security" as const, label: "安全与解锁", desc: "PIN、Windows Hello 与锁定策略", icon: Shield },
-    { id: "autofill" as const, label: "自动填充", desc: "全局热键、输入节奏与窗口规则", icon: Keyboard },
-    { id: "signup" as const, label: "注册助手", desc: "管理注册时常用的信息，选择浏览器浮窗中显示的建议", icon: UserPlus },
-    { id: "passkey" as const, label: "通行密钥", desc: "Win11 系统 Passkey 提供程序", icon: Fingerprint },
-    { id: "storage" as const, label: "存储与备份", desc: "数据迁移、自动备份与恢复", icon: HardDrive },
-    { id: "about" as const, label: "关于与卸载", desc: "安全架构、版本与一键卸载", icon: Trash2 },
-  ] as const;
-
   const settingsBody = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    setRecordingHotkey(false);
+    setPopupError("");
     if (settingsBody.current) settingsBody.current.scrollTop = 0;
   }, [activeTab]);
 
   const currentNav = settingsNav.find((n) => n.id === activeTab) ?? settingsNav[0];
 
   return (
-    <div className="flex h-full flex-col overflow-hidden @min-[840px]/tools:flex-row">
-      {/* 左侧二级分类导航（窄屏转为顶部紧凑横向栏） */}
-      <aside className="shrink-0 border-b border-border/70 bg-surface/40 p-3 @min-[840px]/tools:w-48 @min-[840px]/tools:border-b-0 @min-[840px]/tools:border-r @min-[840px]/tools:p-4">
-        <div className="mb-2 hidden px-2 text-xs font-semibold text-fg-muted @min-[840px]/tools:block">设置</div>
-        <nav className="lw-scroll flex gap-1 overflow-x-auto @min-[840px]/tools:flex-col @min-[840px]/tools:overflow-visible">
-          {settingsNav.map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                aria-current={active ? "page" : undefined}
-                className={`flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
-                  active
-                    ? "bg-primary-soft text-primary"
-                    : "text-fg-muted hover:bg-surface-muted hover:text-fg"
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span className="truncate">{tab.label}</span>
-              </button>
-            );
-          })}
+    <div className="flex h-full min-w-0 flex-col overflow-hidden @min-[760px]/tools:flex-row">
+      <aside className="lw-scroll hidden w-44 shrink-0 overflow-y-auto border-r border-border bg-surface/50 p-3 @min-[760px]/tools:block">
+        <nav aria-label="设置分类" className="space-y-3">
+          {settingsGroups.map(group => (
+            <div key={group.label} className="space-y-0.5">
+              <h3 className="px-3 pb-1 pt-1 text-xs font-medium text-fg-subtle">{group.label}</h3>
+              {group.tabs.map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveTab(id)}
+                  aria-current={activeTab === id ? "page" : undefined}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-[13px] text-fg-muted transition-colors hover:bg-surface-muted hover:text-fg aria-[current=page]:bg-primary-soft aria-[current=page]:font-semibold aria-[current=page]:text-primary"
+                >
+                  <Icon size={16} />{label}
+                </button>
+              ))}
+            </div>
+          ))}
         </nav>
       </aside>
-
-      {/* 右侧聚焦内容区 */}
-      <div ref={settingsBody} className="@container/settings lw-scroll min-h-0 min-w-0 flex-1 overflow-y-auto p-4 @min-[620px]/tools:p-6">
-        <div className="mx-auto max-w-3xl space-y-5">
-          <div className="border-b border-border/60 pb-3">
-            <h2 className="text-base font-semibold text-fg">{currentNav.label}</h2>
-            <p className="mt-1 text-[13px] leading-5 text-fg-muted">{currentNav.desc}</p>
-          </div>
+      <label className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-4 py-2 text-sm @min-[760px]/tools:hidden">
+        设置
+        <select className="rounded-lg border border-border bg-surface-muted px-3 py-1.5" aria-label="设置分类"
+          value={activeTab} onChange={e => setActiveTab(e.target.value as SettingsTab)}>
+          {settingsGroups.map(group => (
+            <optgroup key={group.label} label={group.label}>
+              {group.tabs.map(tab => <option key={tab.id} value={tab.id}>{tab.label}</option>)}
+            </optgroup>
+          ))}
+        </select>
+      </label>
+      <div ref={settingsBody} className="lw-settings @container/settings lw-scroll min-h-0 min-w-0 flex-1 overflow-y-auto p-3 @min-[620px]/tools:p-5 @min-[1080px]/tools:px-8">
+        <div className="mx-auto max-w-4xl space-y-3.5">
+          <header>
+            <details key={currentNav.id} className="group">
+              <summary className="flex w-fit cursor-pointer list-none items-center gap-2 rounded-md" title="展开或收起说明">
+                <h2 className="text-base font-semibold text-fg">{currentNav.label}</h2>
+                <CircleHelp size={15} aria-hidden="true" className="text-fg-subtle group-hover:text-primary group-open:text-primary" />
+              </summary>
+              <p className="mt-1.5 max-w-prose text-xs leading-5 text-fg-muted">{currentNav.desc}</p>
+            </details>
+          </header>
 
           {activeTab === "general" && (
-            <div className="space-y-4">
+            <div className="space-y-3">
               {/* 外观设置：三态主题控制 */}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3">
-          <div className="text-xs font-medium text-fg">外观配色</div>
-          <div className="grid grid-cols-1 gap-2 @min-[560px]/settings:grid-cols-3">
-            {(
-              [
-                {
-                  id: "system" as const,
-                  label: `跟随系统（当前${systemScheme === "dark" ? "深色" : "浅色"}）`,
-                  icon: Monitor,
-                },
-                { id: "light" as const, label: "浅色模式", icon: Sun },
-                { id: "dark" as const, label: "深色模式", icon: Moon },
-              ] as const
-            ).map((opt) => {
-              const Icon = opt.icon;
-              const active = theme === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => selectTheme(opt.id)}
-                  className={`flex items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition-colors cursor-pointer ${
-                    active
-                      ? "border-primary bg-primary-soft text-primary"
-                      : "border-border bg-surface-muted/40 text-fg-muted hover:text-fg"
-                  }`}
-                >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span className="leading-snug">{opt.label}</span>
-                </button>
-              );
-            })}
+          <h3 className="text-sm font-semibold text-fg">主题</h3>
+          <div className="grid gap-2 @min-[460px]/settings:grid-cols-3">
+            {([
+              { id: "system", label: "跟随系统", icon: Monitor },
+              { id: "light", label: "浅色", icon: Sun },
+              { id: "dark", label: "深色", icon: Moon },
+            ] as const).map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={theme === id}
+                onClick={() => selectTheme(id)}
+                className="group rounded-lg border border-border p-2 text-left text-xs font-medium hover:border-primary/60 aria-pressed:border-primary aria-pressed:bg-primary-soft"
+              >
+                <div aria-hidden="true" className="mb-2 hidden h-12 overflow-hidden rounded-md border border-border @min-[460px]/settings:flex">
+                  {(id === "system" ? ["light", "dark"] : [id]).map(scheme => (
+                    <div key={scheme} style={{ colorScheme: scheme }} className="flex flex-1 bg-bg">
+                      <div className="w-1/4 space-y-1.5 border-r border-border bg-surface p-1.5">
+                        <div className="h-1.5 rounded bg-primary" />
+                        <div className="h-1 rounded bg-fg-subtle/40" />
+                        <div className="h-1 rounded bg-fg-subtle/40" />
+                      </div>
+                      <div className="flex-1 space-y-1 p-1.5">
+                        <div className="h-1.5 w-1/2 rounded bg-fg/70" />
+                        <div className="h-2.5 rounded border border-border bg-surface" />
+                        <div className="h-2.5 rounded border border-border bg-surface" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <span className="flex items-center gap-1.5 px-1 py-0.5 group-aria-pressed:text-primary">
+                  <Icon size={15} />{label}
+                  {id === "system" && <span className="text-fg-muted">· {systemScheme === "dark" ? "深色" : "浅色"}</span>}
+                  {theme === id && <Check size={15} className="ml-auto" />}
+                </span>
+              </button>
+            ))}
           </div>
         </section>
-
-        {/* 账号信息 */}
-        <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="font-medium text-fg">当前密码库连接</span>
-            <Badge variant="success">阶段 2C · 完整读写 + FIDO2 核心</Badge>
+        <section className="rounded-xl border border-border bg-surface px-4 pt-4 pb-1 text-xs">
+          <h3 className="text-sm font-semibold text-fg">启动与托盘</h3>
+          {/* 桌面常驻与启动 */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex w-full flex-col divide-y divide-border">
+              <label className="flex flex-row-reverse items-center justify-between gap-3 py-3 cursor-pointer select-none text-[13px] text-fg">
+                <input
+                  type="checkbox" role="switch"
+                  checked={desktopBehavior.closeToTray}
+                  onChange={(e) =>
+                    void updateDesktopBehavior({ closeToTray: e.target.checked })
+                  }
+                  className="size-4 shrink-0 accent-primary"
+                />
+                关闭主窗口时最小化到系统托盘
+              </label>
+              <label className="flex flex-row-reverse items-center justify-between gap-3 py-3 cursor-pointer select-none text-[13px] text-fg">
+                <input
+                  type="checkbox" role="switch"
+                  checked={desktopBehavior.autostartEnabled}
+                  onChange={(e) =>
+                    void updateDesktopBehavior({ autostartEnabled: e.target.checked })
+                  }
+                  className="size-4 shrink-0 accent-primary"
+                />
+                开机静默启动到系统托盘
+              </label>
+            </div>
+            {desktopTip && <Badge variant="success">{desktopTip}</Badge>}
           </div>
-          <div className="space-y-1.5 rounded-lg bg-surface-muted/50 p-3">
+
+        </section>
+        <section className="rounded-xl border border-border bg-surface p-4 text-xs">
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Shield className="h-4 w-4 text-primary" />
+                <div>
+                  <div className="text-sm font-semibold text-fg">管理员运行</div>
+                  <div className="text-xs leading-5 text-fg-muted">
+                    授权后，手动启动和开机自启都使用管理员权限，可向高权限应用填充。
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <Badge variant={adminStatus.taskAuthorized && adminStatus.preferAdmin ? "success" : "default"}>
+                  {adminStatus.taskAuthorized && adminStatus.preferAdmin ? "已授权" : "未授权"}
+                </Badge>
+                <label className="relative inline-flex items-center cursor-pointer select-none">
+                  <input
+                    type="checkbox" role="switch"
+                    aria-label="默认以管理员身份运行"
+                    checked={adminStatus.preferAdmin && adminStatus.taskAuthorized}
+                    disabled={adminBusy}
+                    onChange={async (e) => {
+                      const next = e.target.checked;
+                      setAdminBusy(true);
+                      setElevateError(null);
+                      try {
+                        const updated = await api.setAdminPrivilegeMode(next, next);
+                        setAdminStatus(updated);
+                        setIsElevated(updated.isElevated);
+                        setDesktopTip(
+                          next
+                            ? updated.isElevated
+                              ? "已授权一次管理员启动：以后启动与自启均免 UAC 自动提权"
+                              : "已授权：正在以管理员身份重启接管..."
+                            : "已关闭默认管理员运行（下次启动恢复普通权限）",
+                        );
+                      } catch (err) {
+                        setElevateError(typeof err === "string" ? err : String(err));
+                      } finally {
+                        setAdminBusy(false);
+                      }
+                    }}
+                    className="h-4 w-4 accent-primary cursor-pointer"
+                  />
+                </label>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-fg-muted">
+              <span>
+                当前进程状态：
+                <strong className={isElevated ? "text-success" : "text-fg"}>
+                  {isElevated ? "管理员权限运行中" : "标准用户权限"}
+                </strong>
+              </span>
+              {!isElevated && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={adminBusy}
+                  onClick={async () => {
+                    setAdminBusy(true);
+                    setElevateError(null);
+                    try {
+                      if (!(adminStatus.taskAuthorized && adminStatus.preferAdmin)) {
+                        await api.setAdminPrivilegeMode(true, true);
+                      } else {
+                        await api.relaunchAsAdmin();
+                      }
+                    } catch (err) {
+                      setElevateError(typeof err === "string" ? err : String(err));
+                      setAdminBusy(false);
+                    }
+                  }}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  {adminStatus.taskAuthorized && adminStatus.preferAdmin ? "免 UAC 重启为管理员" : "授权一次并重启"}
+                </Button>
+              )}
+            </div>
+            {elevateError && <div className="text-[11px] text-danger">{elevateError}</div>}
+          </div>
+
+        </section>
+          </div>
+        )}
+
+        {activeTab === "account" && (
+          <div className="space-y-3">
+        <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
+          <h3 className="text-sm font-semibold text-fg">当前密码库</h3>
+          <div className="divide-y divide-border text-[13px] [&>div]:py-2.5 [&>div]:items-center [&>div>span:first-child]:shrink-0">
             <div className="flex justify-between gap-2">
               <span className="text-fg-subtle">账号邮箱</span>
-              <span className="font-medium text-fg">{snapshot.profile.email}</span>
+              <span className="min-w-0 truncate font-medium text-fg" title={snapshot.profile.email}>{snapshot.profile.email}</span>
             </div>
             <div className="flex justify-between gap-2">
               <span className="text-fg-subtle">服务端地址</span>
-              <span className="truncate font-mono text-fg">{snapshot.profile.serverUrl}</span>
+              <span className="truncate font-mono text-fg" title={snapshot.profile.serverUrl}>{snapshot.profile.serverUrl}</span>
             </div>
             <div className="flex justify-between gap-2">
               <span className="text-fg-subtle">已同步条目</span>
@@ -597,7 +751,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 </span>
               </div>
             )}
-            <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/60">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="sync-interval" className="text-fg-subtle">
                 后台自动同步频率
               </label>
@@ -625,10 +779,10 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-2 pt-1">
+          <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-3">
             <Button variant="outline" size="sm" onClick={() => void onLock()}>
               <Lock className="h-3.5 w-3.5" />
-              立即锁定（清除内存密钥）
+              立即锁定
             </Button>
             <Button variant="danger" size="sm" onClick={() => void onLogout()}>
               <LogOut className="h-3.5 w-3.5" />
@@ -640,27 +794,25 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
         )}
 
         {activeTab === "security" && (
-          <div className="space-y-4">
+          <div className="space-y-3">
             {/* 安全与解锁（精简合一：快捷 PIN + 自动锁定策略 + 剪贴板自动清空） */}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3.5 text-xs">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-fg">安全与解锁</h3>
-            {(securityTip ||
-              (pinNotice && pinNotice.kind === "ok") ||
+            <h3 className="text-sm font-semibold text-fg">解锁方式</h3>
+            {((pinNotice && pinNotice.kind === "ok") ||
               (whNotice && whNotice.kind === "ok")) && (
               <Badge variant="success">
-                {securityTip || pinNotice?.text || whNotice?.text}
+                {pinNotice?.kind === "ok" ? pinNotice.text : whNotice?.text}
               </Badge>
             )}
           </div>
 
           {/* 快捷 PIN 行 */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-fg-muted">
-              快捷 PIN：
-              <span className={pinStatus.enabled ? "font-medium text-fg" : "text-fg-subtle"}>
-                {pinStatus.enabled ? "已启用" : "未启用"}
-              </span>
+            <div className="flex items-center gap-2 text-[13px]">
+              <KeyRound size={16} className="text-fg-muted" />
+              快捷 PIN
+              <Badge variant={pinStatus.enabled ? "success" : "default"}>{pinStatus.enabled ? "已启用" : "未启用"}</Badge>
             </div>
             <div className="flex items-center gap-2">
               <Button
@@ -672,8 +824,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                   setPinNotice(null);
                 }}
               >
-                <KeyRound className="h-3.5 w-3.5" />
-                设置 / 修改快捷 PIN
+                {pinEditorOpen ? "收起" : pinStatus.enabled ? "修改 PIN" : "设置 PIN"}
               </Button>
               {pinStatus.enabled && (
                 <Button
@@ -784,23 +935,14 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
 
           {/* Windows Hello 生物识别解锁行 */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
-            <div className="min-w-0 text-fg-muted">
-              Windows Hello：
-              <span
-                className={
-                  winHello.enabled
-                    ? "font-medium text-success"
-                    : winHello.available
-                      ? "text-fg-subtle"
-                      : "text-fg-subtle"
-                }
-              >
-                {winHello.enabled
-                  ? "已启用"
-                  : winHello.available
-                    ? "未启用"
-                    : "系统未配置"}
-              </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-[13px]">
+                <Fingerprint size={16} className="text-fg-muted" />
+                Windows Hello
+                <Badge variant={winHello.enabled ? "success" : "default"}>
+                  {winHello.enabled ? "已启用" : winHello.available ? "未启用" : "系统未配置"}
+                </Badge>
+              </div>
               {!winHello.available && winHello.reason && (
                 <div className="mt-0.5 text-[11px] text-fg-subtle">{winHello.reason}</div>
               )}
@@ -817,8 +959,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                     setWhNotice(null);
                   }}
                 >
-                  <Fingerprint className="h-3.5 w-3.5" />
-                  启用 Windows Hello
+                  {whEditorOpen ? "收起" : "启用"}
                 </Button>
               ) : (
                 <Button
@@ -827,7 +968,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                   size="sm"
                   onClick={() => void handleDisableWinHello()}
                 >
-                  停用 Windows Hello
+                  停用
                 </Button>
               )}
             </div>
@@ -894,124 +1035,17 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             </form>
           )}
 
-          {/* 桌面常驻与启动 */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
-            <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-              <label className="flex items-center gap-2 cursor-pointer select-none text-fg">
-                <input
-                  type="checkbox"
-                  checked={desktopBehavior.closeToTray}
-                  onChange={(e) =>
-                    void updateDesktopBehavior({ closeToTray: e.target.checked })
-                  }
-                  className="h-3.5 w-3.5 accent-primary"
-                />
-                关闭主窗口时最小化到系统托盘
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer select-none text-fg">
-                <input
-                  type="checkbox"
-                  checked={desktopBehavior.autostartEnabled}
-                  onChange={(e) =>
-                    void updateDesktopBehavior({ autostartEnabled: e.target.checked })
-                  }
-                  className="h-3.5 w-3.5 accent-primary"
-                />
-                开机静默启动到系统托盘
-              </label>
-            </div>
-            {desktopTip && <Badge variant="success">{desktopTip}</Badge>}
+        </section>
+        <section className="space-y-3 rounded-xl border border-border bg-surface p-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-fg">自动锁定与剪贴板</h3>
+            {securityTip && <Badge variant="success">{securityTip}</Badge>}
           </div>
-
-          {/* 管理员权限运行（授权一次，免重复 UAC 确认） */}
-          <div className="rounded-lg border border-border bg-bg/60 p-3 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Shield className="h-4 w-4 text-primary" />
-                <div>
-                  <div className="font-medium text-fg">管理员运行</div>
-                  <div className="text-[11px] text-fg-muted">
-                    授权一次后，开机自启与启动应用将自动以管理员身份运行（免每次确认 UAC，支持向管理员软件填充）。
-                  </div>
-                </div>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <Badge variant={adminStatus.taskAuthorized && adminStatus.preferAdmin ? "success" : "default"}>
-                  {adminStatus.taskAuthorized && adminStatus.preferAdmin ? "已授权" : "未授权"}
-                </Badge>
-                <label className="relative inline-flex items-center cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={adminStatus.preferAdmin && adminStatus.taskAuthorized}
-                    disabled={adminBusy}
-                    onChange={async (e) => {
-                      const next = e.target.checked;
-                      setAdminBusy(true);
-                      setElevateError(null);
-                      try {
-                        const updated = await api.setAdminPrivilegeMode(next, next);
-                        setAdminStatus(updated);
-                        setIsElevated(updated.isElevated);
-                        setDesktopTip(
-                          next
-                            ? updated.isElevated
-                              ? "已授权一次管理员启动：以后启动与自启均免 UAC 自动提权"
-                              : "已授权：正在以管理员身份重启接管..."
-                            : "已关闭默认管理员运行（下次启动恢复普通权限）",
-                        );
-                      } catch (err) {
-                        setElevateError(typeof err === "string" ? err : String(err));
-                      } finally {
-                        setAdminBusy(false);
-                      }
-                    }}
-                    className="h-4 w-4 accent-primary cursor-pointer"
-                  />
-                </label>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-fg-muted">
-              <span>
-                当前进程状态：
-                <strong className={isElevated ? "text-success" : "text-fg"}>
-                  {isElevated ? "管理员权限运行中" : "标准用户权限"}
-                </strong>
-              </span>
-              {!isElevated && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={adminBusy}
-                  onClick={async () => {
-                    setAdminBusy(true);
-                    setElevateError(null);
-                    try {
-                      if (!(adminStatus.taskAuthorized && adminStatus.preferAdmin)) {
-                        await api.setAdminPrivilegeMode(true, true);
-                      } else {
-                        await api.relaunchAsAdmin();
-                      }
-                    } catch (err) {
-                      setElevateError(typeof err === "string" ? err : String(err));
-                      setAdminBusy(false);
-                    }
-                  }}
-                  className="h-6 px-2 text-[11px]"
-                >
-                  {adminStatus.taskAuthorized && adminStatus.preferAdmin ? "免 UAC 重启为管理员" : "授权一次并重启"}
-                </Button>
-              )}
-            </div>
-            {elevateError && <div className="text-[11px] text-danger">{elevateError}</div>}
-          </div>
-
           {/* 自动锁定策略 & 剪贴板密码自动清空 */}
-          <div className="grid grid-cols-1 gap-3 pt-0.5 @min-[560px]/settings:grid-cols-2">
-            <div className="space-y-1.5">
-              <label htmlFor="auto-lock-mode" className="block font-medium text-fg-muted">
-                自动锁定策略
-              </label>
-              <div className="flex items-center gap-2">
+          <div className="divide-y divide-border text-[13px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
+              <label htmlFor="auto-lock-mode">自动锁定</label>
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <select
                   id="auto-lock-mode"
                   value={securitySettings.autoLockMode}
@@ -1022,13 +1056,14 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                   }
                   className="flex h-9 min-w-0 flex-1 rounded-lg border border-border bg-surface px-2.5 text-xs text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
                 >
-                  <option value="idle">闲置自动锁定（分钟）</option>
-                  <option value="system_lock_only">仅在系统锁屏或睡眠时锁定</option>
+                  <option value="idle">闲置后锁定</option>
+                  <option value="system_lock_only">仅锁屏或睡眠时锁定</option>
                 </select>
                 {securitySettings.autoLockMode === "idle" && (
                   <div className="flex shrink-0 items-center gap-1">
                     <Input
                       id="auto-lock-mins"
+                      aria-label="闲置时长（分钟）"
                       type="text"
                       inputMode="numeric"
                       value={lockMinsInput}
@@ -1055,16 +1090,16 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                       }}
                       className="h-9 w-16 px-2 text-center font-mono text-xs"
                     />
-                    <span className="text-[11px] text-fg-muted">分</span>
+                    <span className="text-[11px] text-fg-muted">分钟</span>
                   </div>
                 )}
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label htmlFor="clipboard-clear-secs" className="block font-medium text-fg-muted">
-                剪贴板密码自动清空（秒，0 为不清空）
-              </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3">
+              <label htmlFor="clipboard-clear-secs">清空剪贴板密码</label>
+              <div className="flex items-center gap-2 text-xs text-fg-muted">
+              <span>0 表示不清空</span>
               <Input
                 id="clipboard-clear-secs"
                 type="text"
@@ -1092,8 +1127,10 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                     (e.currentTarget as HTMLInputElement).blur();
                   }
                 }}
-                className="h-9 font-mono text-xs"
+                className="h-9 w-16 px-2 text-center font-mono text-xs"
               />
+              <span>秒</span>
+              </div>
             </div>
           </div>
         </section>
@@ -1103,48 +1140,52 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
         <SignupPreferences active={activeTab === "signup"} enabled={popup.enabled} onOpenAutofill={() => setActiveTab("autofill")} />
 
         {activeTab === "autofill" && (
-          <div className="space-y-4">
+          <div className="space-y-3">
             <section className="space-y-3 rounded-xl border border-border bg-surface p-4 text-xs">
-              <label className="flex cursor-pointer items-center justify-between gap-3 font-medium">
-                <span className="flex items-center gap-1.5">
-                  <KeyRound className="size-4 text-primary" />浏览器账号建议
-                  <Badge>Chrome · Edge · Firefox（实验性）· 兼容 Chromium</Badge>
-                </span>
-                <input type="checkbox" className="size-4 accent-primary" checked={popup.enabled}
-                  onChange={(e) => changePopup({ enabled: e.target.checked })} />
+              <label className="flex cursor-pointer items-center justify-between gap-3 text-sm font-semibold">
+                <span className="flex items-center gap-2"><Globe size={16} className="text-primary" />浏览器账号建议</span>
+                <input type="checkbox" role="switch" checked={popup.enabled} onChange={e => changePopup({ enabled: e.target.checked })} />
               </label>
-              <p className="leading-relaxed text-fg-muted">
-                在 Windows 上点击登录框，显示匹配的 HTTPS 账号。默认和主域名规则允许同一主机的不同端口，同端口优先。智能推荐依据网页标题，可能来自其他域名，请核对填入网站。点选账号直接填入，不自动提交。
-                无法确认页面来源时，请使用快捷键手动选择。
-              </p>
               {popup.enabled && (
-                <div className="space-y-3 rounded-lg border border-border bg-surface-muted/40 p-3">
-                  <div className="flex flex-wrap gap-x-5 gap-y-2">
-                    {([["username", "账号框建议"], ["password", "密码框建议及密码填入"],
-                      ["followPassword", "分步登录时自动填入所选账号的密码（同一来源，90 秒内）"],
-                      ["autoTotp", "登录后自动填入同站验证器动态码（90 秒内）"],
-                      ["showLocked", "锁定时显示解锁入口"]] as const).map(([key, label]) => (
-                      <label key={key} className="flex cursor-pointer items-center gap-2">
-                        <input type="checkbox" className="size-3.5 accent-primary" checked={popup[key]}
-                          onChange={(e) => changePopup({ [key]: e.target.checked })} />
-                        {label}
+                <>
+                  <p className="text-xs text-fg-muted">智能推荐可能来自其他域名，填入前请核对网站。</p>
+                  <div className="divide-y divide-border border-t border-border">
+                    {([
+                      ["username", "在账号框显示建议", ""],
+                      ["password", "在密码框显示建议并填入密码", ""],
+                      ["followPassword", "分步登录时自动填入密码", "同一来源 · 90 秒内"],
+                      ["autoTotp", "登录后自动填入动态码", "同一网站 · 90 秒内"],
+                      ["showLocked", "锁定时显示解锁入口", ""],
+                    ] as const).map(([key, label, note]) => (
+                      <label key={key} className="flex min-h-10 cursor-pointer items-center justify-between gap-3 py-2 text-[13px]">
+                        <span className="flex flex-wrap items-baseline gap-x-2">{label}
+                          {note && <span className="text-xs text-fg-subtle">{note}</span>}
+                        </span>
+                        <input type="checkbox" role="switch" checked={popup[key]} onChange={e => changePopup({ [key]: e.target.checked })} />
                       </label>
                     ))}
                   </div>
-                  <div className="flex flex-wrap items-center gap-4">
-                    <label className="flex items-center gap-2">弹出延迟
-                      <select className="rounded border bg-surface p-1" value={popup.delayMs}
-                        onChange={(e) => changePopup({ delayMs: Number(e.target.value) })}>
-                        {[80, 150, 250, 400, 600, 800].map((ms) => <option key={ms} value={ms}>{ms} 毫秒</option>)}
+                </>
+              )}
+            </section>
+            {popup.enabled && (
+              <section className="space-y-3 rounded-xl border border-border bg-surface p-4 text-xs">
+                <h3 className="text-sm font-semibold">建议浮窗</h3>
+                <div className="grid gap-3 @min-[500px]/settings:grid-cols-2 @min-[500px]/settings:gap-6">
+                    <label className="flex items-center justify-between gap-2 text-[13px]">弹出延迟
+                      <select className="h-8 w-28 rounded-lg border bg-surface px-2 text-xs" value={popup.delayMs}
+                        onChange={e => changePopup({ delayMs: Number(e.target.value) })}>
+                        {[80, 150, 250, 400, 600, 800].map(ms => <option key={ms} value={ms}>{ms} 毫秒</option>)}
                       </select>
                     </label>
-                    <label className="flex items-center gap-2">展开可见
-                      <select className="rounded border bg-surface p-1" value={popup.maxRows}
-                        onChange={(e) => changePopup({ maxRows: Number(e.target.value) })}>
-                        {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => <option key={n} value={n}>{n} 个账号</option>)}
+                    <label className="flex items-center justify-between gap-2 text-[13px]">显示数量
+                      <select className="h-8 w-28 rounded-lg border bg-surface px-2 text-xs" value={popup.maxRows}
+                        onChange={e => changePopup({ maxRows: Number(e.target.value) })}>
+                        {[1, 2, 3, 4, 5, 6, 7, 8].map(n => <option key={n} value={n}>{n} 个账号</option>)}
                       </select>
                     </label>
-                  </div>
+                </div>
+                <div className="space-y-2 border-t border-border pt-3">
                   <div className="flex items-center gap-2">
                     <Input className="h-8 min-w-0 flex-1 text-xs" placeholder="排除网站，例如 login.example.com"
                       aria-label="排除网站" value={excludedSite} onChange={(e) => setExcludedSite(e.target.value)}
@@ -1159,29 +1200,32 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                     </div>
                   ))}
                 </div>
-              )}
-              {popupError && <p role="alert" className="text-danger">{popupError}</p>}
-            </section>
+              </section>
+            )}
+            {popupError && <p role="alert" className="text-xs text-danger">{popupError}</p>}
+          </div>
+        )}
+
+        {activeTab === "desktop" && (
+          <div className="space-y-3">
+          {popupError && <p role="alert" className="text-xs text-danger">{popupError}</p>}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
-          <label className="flex items-center justify-between font-medium">
+          <label className="flex items-center justify-between text-sm font-semibold">
             桌面应用登录建议
-            <input type="checkbox" checked={popup.desktopEnabled}
+            <input type="checkbox" role="switch" checked={popup.desktopEnabled}
               onChange={e => changePopup({ desktopEnabled: e.target.checked })} />
           </label>
-          {popup.desktopEnabled && <label className="flex items-center justify-between">
-            锁定时在桌面登录框显示解锁入口
-            <input type="checkbox" checked={popup.desktopShowLocked}
+          {popup.desktopEnabled && <label className="flex items-center justify-between gap-3 border-t border-border pt-3 text-[13px]">
+            锁定时显示解锁入口
+            <input type="checkbox" role="switch" checked={popup.desktopShowLocked}
               onChange={e => changePopup({ desktopShowLocked: e.target.checked })} />
           </label>}
           {popup.desktopEnabled && <label className="flex items-center justify-between gap-3">
-            <span>本地识别自绘登录框
-              <span className="block text-fg-muted">解锁后，对已匹配或学过的应用自动识别前台窗口。手动选择标准填充也会尝试识别。图像不保存、不上传。</span>
-            </span>
-            <input type="checkbox" checked={popup.desktopVisual}
+            <span className="text-[13px]">在本机识别自绘登录框</span>
+            <input type="checkbox" role="switch" checked={popup.desktopVisual}
               onChange={e => changePopup({ desktopVisual: e.target.checked })} />
           </label>}
-          <p className="text-fg-muted">切入登录窗口时自动推荐账号。完整填充后记住上次选择，可在快捷窗忘记推荐。排除应用会停用自动建议和视觉识别。</p>
-          <div className="flex gap-2">
+          <div className="flex gap-2 border-t border-border pt-3">
             <input className="min-w-0 flex-1 rounded-lg border bg-transparent px-3 py-2" placeholder="应用进程名，如 example.exe"
               value={excludedApp} onChange={e => setExcludedApp(e.target.value)} />
             <Button type="button" disabled={!excludedApp.trim()} onClick={() => {
@@ -1192,16 +1236,16 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             }}>排除应用</Button>
           </div>
           {popup.excludedApps.map(app => <div key={app} className="flex justify-between gap-2">
-            <span>{app}</span>
-            <button className="text-primary-hover" onClick={() => changePopup({ excludedApps: popup.excludedApps.filter(v => v !== app) })}>取消排除</button>
+            <span className="truncate" title={app}>{app}</span>
+            <button type="button" className="shrink-0 text-primary" onClick={() => changePopup({ excludedApps: popup.excludedApps.filter(v => v !== app) })}>取消排除</button>
           </div>)}
         </section>
-            {/* Windows 全局自动填充（Auto-Type）与拖拽识窗 */}
+            {/* 全局快捷键与拖拽识窗 */}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 font-medium text-fg">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-fg">
               <Keyboard className="h-4 w-4 text-primary" />
-              Windows 全局自动填充（Auto-Type）
+              全局快捷键
             </div>
             {hotkey && (
               <Badge variant={hotkey.registered ? "success" : "danger"}>
@@ -1209,23 +1253,15 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               </Badge>
             )}
           </div>
-          <p className="text-fg-muted">
-            在任意桌面软件、终端或登录输入框中按{" "}
-            <kbd className="rounded border border-border bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-fg">
-              {hotkey?.shortcut || "Ctrl + Alt + Space"}
-            </kbd>{" "}
-            呼出快捷浮窗，回车即通过安全 Unicode 模拟键入账号密码（键入时若动鼠标或键盘将立即中止）。
-          </p>
-
-          <div className="space-y-2 rounded-lg border border-border bg-surface-muted/40 p-3">
+          <div className="space-y-2 border-t border-border pt-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-medium text-fg">修改全局呼出快捷键</span>
+              <span className="font-medium text-fg">呼出快捷浮窗</span>
               <Button
                 variant={recordingHotkey ? "default" : "outline"}
                 size="sm"
                 onClick={() => setRecordingHotkey((v) => !v)}
               >
-                {recordingHotkey ? "请直接按下组合键... (Esc 取消)" : "点击录制快捷键"}
+                {recordingHotkey ? "请直接按下组合键... (Esc 取消)" : "录制快捷键"}
               </Button>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1252,16 +1288,16 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             )}
           </div>
 
-          <div className="space-y-2 rounded-lg border border-border bg-surface-muted/40 p-3">
+          <div className="border-t border-border pt-3">
             <label className="flex items-center justify-between gap-3 cursor-pointer select-none">
               <div>
                 <div className="font-medium text-fg">快捷浮窗失焦后自动关闭</div>
                 <div className="text-[11px] text-fg-muted">
-                  关闭后浮窗将保持置顶显示（与浮窗右上角图钉实时同步），直到按 Esc、点关闭或执行填充
+                  关闭此选项后，浮窗将保持置顶。
                 </div>
               </div>
               <input
-                type="checkbox"
+                type="checkbox" role="switch"
                 checked={autoTypeSettings.hideOnBlur}
                 onChange={(e) => void updateAutoTypeOption({ hideOnBlur: e.target.checked })}
                 className="h-4 w-4 shrink-0 accent-primary"
@@ -1269,9 +1305,10 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             </label>
           </div>
 
-          {/* 输入节奏与默认序列 */}
-          <div className="space-y-3 rounded-lg border border-border bg-surface-muted/40 p-3">
-            <div className="font-medium text-fg">输入节奏与默认序列</div>
+        </section>
+        <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
+          <div className="space-y-3">
+            <div className="text-sm font-semibold text-fg">输入节奏与默认序列</div>
             <div className="grid grid-cols-1 gap-3 @min-[560px]/settings:grid-cols-2">
               <div className="space-y-1">
                 <label htmlFor="tab-delay-ms" className="block text-[11px] text-fg-muted">
@@ -1363,9 +1400,10 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                   </button>
                 ))}
               </div>
-              <div className="text-[10px] text-fg-subtle">
-                支持占位符：{"{USERNAME}"} {"{PASSWORD}"} {"{TOTP}"} {"{TAB}"} {"{SHIFT+TAB}"} {"{ENTER}"} {"{DELAY 200}"} {"{FIELD:名称}"}
-              </div>
+              <details className="text-xs leading-5 text-fg-subtle">
+                <summary className="cursor-pointer">可用占位符</summary>
+                {"{USERNAME}"} {"{PASSWORD}"} {"{TOTP}"} {"{TAB}"} {"{SHIFT+TAB}"} {"{ENTER}"} {"{DELAY 200}"} {"{FIELD:名称}"}
+              </details>
             </div>
           </div>
 
@@ -1482,7 +1520,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
         )}
 
         {activeTab === "passkey" && (
-          <div className="space-y-4">
+          <div className="space-y-3">
             {/* 通行密钥（Passkey / FIDO2）与 Win11 系统插件状态 */}
             {!passkeyStatus && (
               <section className="rounded-xl border border-border bg-surface p-4 text-xs text-fg-muted">
@@ -1492,9 +1530,9 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
         {passkeyStatus && (
           <section className="rounded-xl border border-border bg-surface p-4 space-y-2.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-medium text-fg">
-                <Fingerprint className="h-4 w-4 text-success" />
-                通行密钥（Passkey / FIDO2）
+              <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-fg">
+                <Fingerprint className="h-4 w-4 text-primary" />
+                Windows 通行密钥提供程序
               </div>
               <Badge
                 variant={
@@ -1508,13 +1546,12 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 {passkeyStatus.statusLabel}
               </Badge>
             </div>
-            <div className="grid grid-cols-1 gap-1.5 rounded-lg bg-surface-muted/50 p-3 @min-[560px]/settings:grid-cols-3">
-              <div>
-                <div className="text-[11px] text-fg-subtle">已同步通行密钥</div>
-                <div className="mt-0.5 font-mono font-medium text-fg">
-                  {passkeyStatus.vaultPasskeyCount} 个
-                </div>
-              </div>
+            <div className="flex items-center justify-between border-t border-border pt-3 text-[13px]">
+              <span>已同步通行密钥</span><strong className="tabular-nums">{passkeyStatus.vaultPasskeyCount} 个</strong>
+            </div>
+            <details className="text-xs text-fg-muted">
+              <summary className="cursor-pointer">系统兼容性与安装信息</summary>
+              <div className="mt-2 grid gap-2 rounded-lg bg-surface-muted/50 p-3 @min-[480px]/settings:grid-cols-2">
               <div>
                 <div className="text-[11px] text-fg-subtle">系统 webauthn.dll</div>
                 <div className="mt-0.5 font-mono font-medium text-fg">
@@ -1523,7 +1560,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-fg-subtle">系统包身份（稀疏包）</div>
+                <div className="text-[11px] text-fg-subtle">系统包身份</div>
                 <div className="mt-0.5 font-medium text-fg">
                   {passkeyStatus.hasPackageIdentity
                     ? passkeyStatus.isPackagedMsix
@@ -1533,7 +1570,8 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 </div>
               </div>
             </div>
-            <p className="text-[11px] leading-relaxed text-fg-muted">{passkeyStatus.detail}</p>
+            <p className="mt-2 break-words leading-5">{passkeyStatus.detail}</p>
+            </details>
 
             {passkeyStatus.pluginApiSupported && !passkeyStatus.hasPackageIdentity && (
               <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -1693,11 +1731,11 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                     密码库已解锁时跳过 Windows Hello 二次确认
                   </div>
                   <div className="text-[11px] text-fg-muted">
-                    开启后，LiteWarden 处于已解锁状态时创建或使用通行密钥将不再额外弹出 Windows PIN 确认（锁定时仍会自动弹窗解锁）。
+                    开启后，创建和使用通行密钥都无需再次验证身份。
                   </div>
                 </div>
                 <input
-                  type="checkbox"
+                  type="checkbox" role="switch"
                   checked={passkeyStatus.skipUvWhenUnlocked}
                   disabled={passkeyBusy}
                   onChange={async (e) => {
@@ -1734,12 +1772,12 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
         )}
 
         {activeTab === "storage" && (
-          <div className="space-y-4">
+          <div className="space-y-3">
             {/* 数据存储位置与迁移 */}
         <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <div className="flex items-center gap-1.5 font-medium text-fg">
+              <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-fg">
                 <HardDrive className="h-4 w-4 text-primary" />
                 数据存储位置
                 {storageInfo && (
@@ -1749,7 +1787,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 )}
               </div>
               <p className="mt-0.5 text-[11px] text-fg-muted">
-                密码库和设置保存在 <code className="font-mono">vault.db</code>，自动备份按账号存放在同目录的 <code className="font-mono">backups</code> 文件夹。迁移时会复制当前账号的备份和计划，原文件保留。
+                迁移 vault.db 前建议先备份。 自动备份按账号存放在同目录的 backups 文件夹，迁移时复制当前账号的备份和计划，保留原文件。
               </p>
             </div>
             {storageInfo && (
@@ -1928,15 +1966,19 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
 
         <BackupPanel key={JSON.stringify([snapshot.profile.serverUrl, snapshot.profile.id, storageInfo?.currentDir])} refresh={exportMsg} />
 
-        {/* 密码库本地导出备份 */}
+          </div>
+        )}
+
+        {activeTab === "transfer" && (
+          <div className="space-y-3">
         <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
           <div>
-            <div className="flex items-center gap-1.5 font-medium text-fg">
+            <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-fg">
               <Download className="h-4 w-4 text-primary" />
-              密码库本地导出备份
+              导出密码库
             </div>
             <p className="mt-0.5 text-[11px] text-fg-muted">
-              导出标准 Bitwarden 兼容格式文件（支持加密 JSON、明文 JSON 与 CSV），全流程在本地内存完成，不经过云端或前端缓存。
+              文件在本机生成，推荐使用加密 JSON。
             </p>
           </div>
 
@@ -1977,8 +2019,8 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             <div className="grid grid-cols-1 gap-2 @min-[560px]/settings:grid-cols-3">
               {(
                 [
-                  ["encryptedJson", "加密 JSON（推荐）", "密码保护，丢失文件也不泄露"],
-                  ["plainJson", "明文 JSON", "完整保留卡片/身份/匹配规则"],
+                  ["encryptedJson", "加密 JSON（推荐）", "需要密码才能读取"],
+                  ["plainJson", "明文 JSON", "保留卡片、身份和匹配规则"],
                   ["plainCsv", "明文 CSV", "通用表格，仅含登录与笔记"],
                 ] as const
               ).map(([fmt, title, desc]) => {
@@ -2001,7 +2043,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                     <div className={`font-medium ${active ? "text-primary" : "text-fg"}`}>
                       {title}
                     </div>
-                    <div className="mt-0.5 text-[10px] text-fg-muted">{desc}</div>
+                    <div className="mt-1 text-xs text-fg-muted">{desc}</div>
                   </button>
                 );
               })}
@@ -2009,7 +2051,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
 
             {exportFormat !== "encryptedJson" && (
               <div className="rounded-lg border border-amber/40 bg-amber-soft px-3 py-2 text-[11px] text-amber">
-                注意：明文备份不包含任何加密保护，任何人打开文件即可看到全部密码，仅建议用于立即迁移并在导入后及时彻底删除。
+                明文文件可直接查看所有密码，迁移完成后请立即删除。
               </div>
             )}
 
@@ -2066,12 +2108,12 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="flex items-center gap-1.5 font-medium text-fg">
+              <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-fg">
                 <Upload className="h-4 w-4 text-primary" />
-                导入密码（Chrome / Edge CSV / Bitwarden JSON）
+                导入密码
               </div>
               <p className="mt-0.5 text-[11px] text-fg-muted">
-                从浏览器导出的 CSV 或 Bitwarden 明文 JSON 批量导入条目，支持预览、去重与指定分组。
+                支持浏览器 CSV 和 Bitwarden 明文 JSON。
               </p>
             </div>
             <Button
@@ -2260,21 +2302,116 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
           </div>
         )}
 
-        {activeTab === "about" && (
-          <div className="space-y-4">
-            {/* 安全提示与版本 */}
-            <section className="rounded-xl border border-border bg-surface p-4 text-xs text-fg-muted space-y-1.5">
-              <div className="flex items-center gap-1.5 font-medium text-fg">
-                <Shield className="h-4 w-4 text-primary" />
-                安全架构说明
+        {activeTab === "diagnostics" && (
+          <div className="space-y-3">
+            <AutofillDiagnostics status={diagStatus} onStatus={setDiagStatus} />
+            {/* 诊断日志与问题反馈 */}
+            <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-fg">
+                    <FileText className="h-4 w-4 text-primary" />
+                    诊断日志与问题反馈
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-fg-muted">
+                    报告不含原始日志、网址或账号。
+                  </p>
+                </div>
+                {diagStatus && (
+                  <span className="shrink-0 text-[11px] text-fg-subtle font-mono">
+                    {((diagStatus.mainLogBytes + diagStatus.passkeyLogBytes) / 1024).toFixed(1)} KB
+                  </span>
+                )}
               </div>
-              <p>• 本地 SQLite 仅保存服务端加密密文，锁定后自动通过 Zeroize 擦除内存对称密钥。</p>
-              <p>• Windows 安全复制自动排除系统剪贴板历史（Win+V）与云同步，30 秒后核对哈希自动清空。</p>
-              <p>• 自动填充遵循「抓取 → 确认 → 恢复焦点 → 复核目标 → 键入」闭环，防误填串窗。</p>
-              <div className="pt-2 text-[11px] text-fg-subtle flex flex-wrap items-center justify-between gap-2 border-t border-border/60">
-                <div className="flex items-center gap-2">
-                  <span>当前版本</span>
-                  <span className="font-mono text-fg-muted">LiteWarden v{appVersion}</span>
+
+              <label className="flex cursor-pointer items-center justify-between gap-3 border-y border-border py-3">
+                <div>
+                  <div className="font-medium text-fg">详细调试日志</div>
+                  <div className="text-[11px] text-fg-muted">
+                    会记录网站及嵌入页的域名和端口，排查后请关闭。
+                  </div>
+                </div>
+                <input
+                  type="checkbox" role="switch"
+                  checked={diagStatus?.verboseLogging ?? false}
+                  disabled={diagBusy || !diagStatus}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    setDiagBusy(true);
+                    setDiagErr(null);
+                    setDiagMsg(null);
+                    try {
+                      await api.setVerboseLogging(next);
+                      const refreshed = await api.getDiagnosticLogStatus();
+                      setDiagStatus(refreshed);
+                      setDiagMsg(next ? "已开启详细调试日志" : "已关闭详细调试日志");
+                    } catch (err) {
+                      setDiagErr(typeof err === "string" ? err : String(err));
+                    } finally {
+                      setDiagBusy(false);
+                    }
+                  }}
+                  className="h-4 w-4 accent-primary shrink-0"
+                />
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  disabled={diagBusy}
+                  onClick={async () => {
+                    setDiagBusy(true);
+                    setDiagErr(null);
+                    setDiagMsg(null);
+                    try {
+                      const res = await api.exportDiagnosticReport();
+                      if (!res.cancelled && res.path) {
+                        setDiagMsg(`已导出诊断报告至 ${res.path}`);
+                      }
+                      const refreshed = await api.getDiagnosticLogStatus();
+                      setDiagStatus(refreshed);
+                    } catch (err) {
+                      setDiagErr(typeof err === "string" ? err : String(err));
+                    } finally {
+                      setDiagBusy(false);
+                    }
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  导出诊断报告
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={diagBusy}
+                  onClick={async () => {
+                    setDiagErr(null);
+                    try {
+                      await api.openLogDirectory();
+                    } catch (err) {
+                      setDiagErr(typeof err === "string" ? err : String(err));
+                    }
+                  }}
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  打开日志目录
+                </Button>
+              </div>
+
+              {diagMsg && <div className="text-[11px] text-success break-all">{diagMsg}</div>}
+              {diagErr && <div className="text-[11px] text-danger break-all">{diagErr}</div>}
+            </section>
+
+          </div>
+        )}
+
+        {activeTab === "about" && (
+          <div className="space-y-3">
+            <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-fg">LiteWarden</h3>
+                  <p className="mt-1 text-fg-muted">当前版本 v{appVersion}</p>
                 </div>
                 <Button
                   size="sm"
@@ -2400,114 +2537,22 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               {updateErr && <div className="text-[11px] text-danger break-all">{updateErr}</div>}
             </section>
 
-            <AutofillDiagnostics status={diagStatus} onStatus={setDiagStatus} />
-            {/* 诊断日志与问题反馈 */}
-            <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-1.5 font-medium text-fg">
-                    <FileText className="h-4 w-4 text-primary" />
-                    诊断日志与问题反馈
-                  </div>
-                  <p className="mt-0.5 text-[11px] text-fg-muted">
-                    报告只含运行环境、日志分类统计和填充事件摘要，不导出原始日志、网址或账号。
-                  </p>
-                </div>
-                {diagStatus && (
-                  <span className="shrink-0 text-[11px] text-fg-subtle font-mono">
-                    {((diagStatus.mainLogBytes + diagStatus.passkeyLogBytes) / 1024).toFixed(1)} KB
-                  </span>
-                )}
-              </div>
-
-              <label className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-bg-subtle/40 px-3 py-2 cursor-pointer">
-                <div>
-                  <div className="font-medium text-fg">详细调试日志（排错模式）</div>
-                  <div className="text-[11px] text-fg-muted">
-                    开启后，浏览器账号建议日志会记录可识别的网站和嵌入页域名及端口，不含路径和表单内容。排查后建议关闭。
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={diagStatus?.verboseLogging ?? false}
-                  disabled={diagBusy || !diagStatus}
-                  onChange={async (e) => {
-                    const next = e.target.checked;
-                    setDiagBusy(true);
-                    setDiagErr(null);
-                    setDiagMsg(null);
-                    try {
-                      await api.setVerboseLogging(next);
-                      const refreshed = await api.getDiagnosticLogStatus();
-                      setDiagStatus(refreshed);
-                      setDiagMsg(next ? "已开启详细调试日志" : "已关闭详细调试日志");
-                    } catch (err) {
-                      setDiagErr(typeof err === "string" ? err : String(err));
-                    } finally {
-                      setDiagBusy(false);
-                    }
-                  }}
-                  className="h-4 w-4 accent-primary shrink-0"
-                />
-              </label>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  disabled={diagBusy}
-                  onClick={async () => {
-                    setDiagBusy(true);
-                    setDiagErr(null);
-                    setDiagMsg(null);
-                    try {
-                      const res = await api.exportDiagnosticReport();
-                      if (!res.cancelled && res.path) {
-                        setDiagMsg(`已导出诊断报告至 ${res.path}`);
-                      }
-                      const refreshed = await api.getDiagnosticLogStatus();
-                      setDiagStatus(refreshed);
-                    } catch (err) {
-                      setDiagErr(typeof err === "string" ? err : String(err));
-                    } finally {
-                      setDiagBusy(false);
-                    }
-                  }}
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  导出诊断报告
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={diagBusy}
-                  onClick={async () => {
-                    setDiagErr(null);
-                    try {
-                      await api.openLogDirectory();
-                    } catch (err) {
-                      setDiagErr(typeof err === "string" ? err : String(err));
-                    }
-                  }}
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  打开日志目录
-                </Button>
-              </div>
-
-              {diagMsg && <div className="text-[11px] text-success break-all">{diagMsg}</div>}
-              {diagErr && <div className="text-[11px] text-danger break-all">{diagErr}</div>}
-            </section>
-
+            <details className="space-y-2 rounded-xl border border-border bg-surface p-4 text-xs leading-5 text-fg-muted">
+              <summary className="cursor-pointer text-sm font-semibold text-fg">安全与隐私</summary>
+              <p>本地密码库缓存保存服务端密文，锁定时清除内存中的解锁密钥。</p>
+              <p>安全复制的密码不加入 Windows 剪贴板历史或云同步，清理时间可在「安全与解锁」中设置。</p>
+              <p>桌面自动填充会在输入前再次核对目标窗口。</p>
+            </details>
         {/* 卸载程序与清理证书 */}
         <section className="rounded-xl border border-danger/30 bg-surface p-4 text-xs space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div>
-              <div className="flex items-center gap-1.5 font-medium text-fg">
+              <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-fg">
                 <Trash2 className="h-4 w-4 text-danger" />
                 卸载 LiteWarden 与自签名证书
               </div>
               <p className="mt-0.5 text-[11px] text-fg-muted">
-                一键卸载 MSIX 程序包并清理系统个人证书与受信任根证书（需确认一次 UAC 授权）。
+                同时移除个人证书和受信任根证书，需要管理员授权。
               </p>
             </div>
             {!confirmUninstall && (
@@ -2574,6 +2619,7 @@ function AutofillDiagnostics({ status, onStatus }: {
   status: DiagnosticLogStatusDto | null;
   onStatus: (s: DiagnosticLogStatusDto) => void;
 }) {
+  const dialog = useRef<HTMLDialogElement>(null);
   const [rows, setRows] = useState<[string, string, string][]>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -2589,24 +2635,54 @@ function AutofillDiagnostics({ status, onStatus }: {
   }
   return <section className="space-y-3 rounded-xl border border-border bg-surface p-4 text-xs">
     <div className="flex items-center justify-between gap-3">
-      <h3 className="font-medium text-fg">运行与自动填充诊断</h3>
-      <button type="button" disabled={busy} onClick={refresh} className="rounded-lg bg-primary/10 px-3 py-1.5 text-primary hover:bg-primary/20">
-        {busy ? "读取中…" : rows ? "刷新" : "查看最近记录"}
+      <h3 className="text-sm font-semibold text-fg">运行状态</h3>
+      <button type="button" aria-haspopup="dialog" onClick={() => {
+        dialog.current?.showModal();
+        if (!busy) void refresh();
+      }} className="shrink-0 rounded-lg bg-primary/10 px-3 py-1.5 text-primary hover:bg-primary/20">
+        查看自动填充记录
       </button>
     </div>
-    {status && <dl className="grid grid-cols-2 gap-2 rounded-lg bg-bg-subtle/50 p-3">
+    {status && <dl className="grid grid-cols-2 gap-3 rounded-lg bg-surface-muted/50 p-3 @min-[680px]/settings:grid-cols-4 [&_dd]:mt-1 [&_dd]:font-medium">
       <div><dt className="text-fg-muted">密码库</dt><dd>{status.unlocked ? "已解锁" : "已锁定"}</dd></div>
       <div><dt className="text-fg-muted">自动同步</dt><dd>{status.syncMinutes ? `每 ${status.syncMinutes} 分钟` : "已关闭"}</dd></div>
       <div><dt className="text-fg-muted">同步状态</dt><dd>{status.syncBusy ? "同步中" : status.retrySecs != null ? `约 ${status.retrySecs} 秒后重试` : "空闲"}</dd></div>
-      <div><dt className="text-fg-muted">本次运行最近同步成功</dt><dd>{status.lastSyncMs ? new Date(status.lastSyncMs).toLocaleString() : "暂无记录"}</dd></div>
+      <div><dt className="text-fg-muted">最近同步成功</dt><dd>{status.lastSyncMs ? new Date(status.lastSyncMs).toLocaleString() : "暂无记录"}</dd></div>
     </dl>}
-    <p className="text-fg-muted">点击刷新可重新读取状态和最近 20 条填充提示。相邻重复提示已合并。</p>
-    {error ? <p role="alert">无法读取诊断记录，请稍后重试。</p> : rows && <div className="max-h-64 divide-y divide-border overflow-y-auto">
-      {!rows.length && <p>暂无相关记录，请触发一次自动填充后刷新。</p>}
-      {rows.map(([time, status, tip], i) => <div key={i} className="space-y-1 py-2">
-        <div className="flex flex-wrap justify-between gap-1"><strong>{status}</strong><time className="tabular-nums text-fg-muted">{time}</time></div>
-        <p className="text-fg-muted">{tip}</p>
-      </div>)}
-    </div>}
+
+    <dialog ref={dialog} aria-labelledby="autofill-history-title"
+      className="m-auto h-[480px] max-h-[85vh] w-[520px] max-w-[92vw] overflow-hidden rounded-2xl border border-border bg-surface text-sm text-fg shadow-xl backdrop:bg-black/45 open:flex open:flex-col">
+      <div className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-3">
+        <h3 id="autofill-history-title" className="flex-1 font-semibold">自动填充记录</h3>
+        <button type="button" disabled={busy} onClick={refresh}
+          className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-primary hover:bg-primary/10 disabled:opacity-60">
+          <RefreshCw className={busy ? "size-3.5 animate-spin" : "size-3.5"} />
+          刷新
+        </button>
+        <button type="button" aria-label="关闭自动填充记录" onClick={() => dialog.current?.close()}
+          className="rounded-lg p-1.5 text-fg-muted hover:bg-surface-muted">
+          <X className="size-4" />
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 divide-y divide-border overflow-y-auto overscroll-contain px-4" aria-busy={busy}>
+        {error ? <p role="alert" className="py-6 text-center text-danger">读取失败，请点击刷新重试。</p>
+          : !rows?.length ? <p role="status" className="grid h-full place-items-center text-center text-fg-muted">
+            {busy ? "正在读取记录…" : "暂无记录，尝试自动填充后再刷新。"}
+          </p>
+          : rows.map(([time, result, tip], i) => (
+            <details key={time + result + i} className="group/event">
+              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 py-3 hover:text-primary">
+                <ChevronDown className="size-3.5 text-fg-muted group-open/event:rotate-180" />
+                {result}
+                <time className="ml-auto text-xs tabular-nums text-fg-muted">{time}</time>
+              </summary>
+              <p className="pb-3 pl-5 text-xs leading-5 text-fg-muted">{tip}</p>
+            </details>
+          ))}
+      </div>
+      <div className="shrink-0 border-t border-border bg-surface-muted/50 px-4 py-3 text-xs text-fg-muted">
+        最多显示最近 20 条，点击记录查看说明。
+      </div>
+    </dialog>
   </section>;
 }

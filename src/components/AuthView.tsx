@@ -705,7 +705,7 @@ export function AuthView({
             </Button>
 
             <p className="text-center text-[11px] text-fg-subtle">
-              阶段 0 为只读安全模式 · 本地仅缓存加密密文，绝不落盘明文
+              本地密码库缓存以密文保存
             </p>
           </form>
         )}
