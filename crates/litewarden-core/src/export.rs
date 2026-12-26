@@ -440,6 +440,58 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_file_restore_roundtrip_into_empty_personal_vault() {
+        use crate::vault::{decrypt_sync_response, encrypt_cipher_for_create};
+        let mut source = sample_snapshot();
+        source.ciphers.truncate(1);
+        for kind in 2..=4 {
+            let mut c = source.ciphers[0].clone();
+            c.id = format!("item-{kind}");
+            c.cipher_type = kind;
+            c.name = format!("Fixture {kind}");
+            c.card = (kind == 3).then(|| crate::models::VaultCard {
+                number: Some("4242424242424242".into()), ..Default::default()
+            });
+            c.identity = (kind == 4).then(|| crate::models::VaultIdentity {
+                first_name: Some("Example".into()), ..Default::default()
+            });
+            source.ciphers.push(c);
+        }
+        let password = "fixture-backup-only";
+        let file = std::env::temp_dir().join(format!("lw-{}.json", uuid::Uuid::new_v4()));
+        let export = build_vault_export(&source, ExportFormat::EncryptedJson, Some(password), false).unwrap();
+        std::fs::write(&file, export.content).unwrap();
+        let raw = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(file).unwrap();
+        let mut empty = source.clone();
+        empty.ciphers.clear();
+        let rows = crate::restore::inspect(&raw, password, &empty).unwrap();
+        assert_eq!(rows.len(), 4);
+        let key = crate::crypto::SymmetricKey { enc_key: [1; 32], mac_key: Some([2; 32]) };
+        let mut ciphers = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.status, "新增");
+            let mut value = encrypt_cipher_for_create(&row.input, &key).unwrap();
+            value["id"] = serde_json::json!(format!("new-{i}"));
+            ciphers.push(value);
+        }
+        let sync = serde_json::from_value(serde_json::json!({
+            "profile": {"id":"target","email":"fixture@example.test"}, "ciphers":ciphers
+        })).unwrap();
+        let restored = decrypt_sync_response(&sync, &key, "https://vault.example.test", None).unwrap();
+        assert_eq!(restored.ciphers.len(), 4);
+        let by_type = |kind| restored.ciphers.iter().find(|c| c.cipher_type == kind).unwrap();
+        assert_eq!(by_type(1).password, source.ciphers[0].password);
+        assert_eq!(by_type(1).totp_secret, source.ciphers[0].totp_secret);
+        assert_eq!(by_type(1).uris, source.ciphers[0].uris);
+        assert_eq!(by_type(2).notes, source.ciphers[1].notes);
+        assert_eq!(by_type(3).card.as_ref().unwrap().number.as_deref(), Some("4242424242424242"));
+        assert_eq!(by_type(4).identity.as_ref().unwrap().first_name.as_deref(), Some("Example"));
+        assert!(crate::restore::inspect(&raw, password, &restored).unwrap()
+            .iter().all(|row| row.status != "新增"));
+    }
+
+    #[test]
     fn protected_restore_checks_all_types_and_conflicts() {
         let mut source = sample_snapshot();
         source.ciphers.truncate(1);

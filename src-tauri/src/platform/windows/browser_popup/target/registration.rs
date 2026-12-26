@@ -515,8 +515,8 @@ impl Target {
     fn scan_edits(&self, uia: &IUIAutomation) -> Option<Vec<IUIAutomationElement>> {
         let scope = form(uia, &self.field);
         let mut edits = Vec::new();
-        // 明确的 form 已限定搜索范围，仍逐项复核文档和最近的 form，排除嵌套表单。
-        let root = scope.as_ref().unwrap_or(&self.docs[0]);
+        // Chrome 从 form 节点枚举时可能漏掉账号框。从文档枚举，仍逐项核对文档和最近的 form。
+        let root = &self.docs[0];
         for input in self.visible_edits(uia, root)? {
             probe::check().ok()?;
             if self.same_documents(uia, &input)

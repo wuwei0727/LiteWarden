@@ -1737,6 +1737,24 @@ fn stale_edit_cannot_replace_remote_changes() {
     assert!(check_edit_revision("", Some("")).is_err());
 }
 
+#[test]
+fn two_clients_require_a_refresh_before_resubmitting_an_edit() {
+    let mut remote = ("v1", "initial");
+    let (a, b) = (remote, remote);
+    fn save(remote: &mut (&'static str, &'static str), base: &str, next: (&'static str, &'static str)) -> Result<(), String> {
+        check_edit_revision(base, Some(remote.0))?;
+        *remote = next;
+        Ok(())
+    }
+    save(&mut remote, a.0, ("v2", "A")).unwrap();
+    assert!(save(&mut remote, b.0, ("v3", "B")).is_err());
+    assert_eq!(remote, ("v2", "A"));
+    let refreshed = remote;
+    save(&mut remote, refreshed.0, ("v3", "A+B")).unwrap();
+    assert_eq!(remote, ("v3", "A+B"));
+    assert!(save(&mut remote, refreshed.0, ("v4", "late retry")).is_err());
+}
+
 pub async fn perform_update_cipher(
     state: &AppState,
     cipher_id: String,

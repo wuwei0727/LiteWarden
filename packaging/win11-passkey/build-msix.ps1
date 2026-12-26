@@ -167,12 +167,7 @@ if ($Install) {
   try {
     Add-AppxPackage -Path $MsixOut -ForceApplicationShutdown -ErrorAction Stop
   } catch {
-    $ExistingPkg = Get-AppxPackage -Name "com.litewarden.app" -ErrorAction SilentlyContinue
-    if ($ExistingPkg) {
-      Write-Host "In-place upgrade failed, removing previous package and reinstalling..." -ForegroundColor Yellow
-      Remove-AppxPackage -Package $ExistingPkg.PackageFullName
-    }
-    Add-AppxPackage -Path $MsixOut
+    throw "In-place upgrade failed. Keeping the installed package. $_"
   }
 }
 
