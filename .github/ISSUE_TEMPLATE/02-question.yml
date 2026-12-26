@@ -1,0 +1,28 @@
+name: 使用咨询
+description: 询问如何配置、使用或理解已有功能
+title: "[咨询] "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        可先查看[使用指南](https://github.com/wuwei0727/LiteWarden/blob/main/docs/features.md)和[操作演示](https://github.com/wuwei0727/LiteWarden/blob/main/docs/demos.md)。
+        这是公开讨论，请勿提供真实账号、服务器地址、验证码、二维码或密码库文件。
+  - type: textarea
+    id: question
+    attributes:
+      label: 你想完成什么？在哪一步遇到了困难？
+      placeholder: 例如我有两个账号，怎样让同一个桌面程序优先推荐其中一个？
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 使用环境（如涉及具体版本）
+      description: 在「设置与安全 → 关于与卸载」查看应用版本，运行 winver 查看系统版本。
+      placeholder: 例如 LiteWarden 0.1.6，Windows 11 24H2，Chrome 134
+  - type: textarea
+    id: tried
+    attributes:
+      label: 已尝试的方法（可选）
+      description: 可以说明查看过哪些设置。若附图，请先遮挡个人信息和登录凭据。

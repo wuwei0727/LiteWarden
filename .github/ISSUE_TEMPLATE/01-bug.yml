@@ -1,0 +1,111 @@
+name: 报告故障
+description: 安装、登录、同步、自动填充等功能出现异常
+title: "[故障] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先[搜索已有问题](https://github.com/wuwei0727/LiteWarden/issues?q=is%3Aissue)，每份报告描述一个故障。标题示例「Edge 登录页切换账号后不再显示建议」。
+        **所有内容公开可见。** 请用虚构数据复现，不要公开漏洞利用细节或上传密码库、原始日志、验证码、密钥、二维码。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 哪个功能出了问题？
+      options:
+        - 安装、升级或卸载
+        - 登录、解锁或 Windows Hello
+        - 密码库与同步
+        - 浏览器自动填充
+        - 桌面应用填充或快捷窗口
+        - 动态验证码（TOTP）
+        - 通行密钥（Passkey）
+        - 界面、性能或稳定性
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: LiteWarden 版本
+      description: 在「设置与安全 → 关于与卸载」查看。安装失败时填写下载版本。自行编译请填提交号。
+      placeholder: 例如 0.1.6 或 0.1.6.140
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: 安装方式
+      options:
+        - 单文件安装器（LiteWarden_Setup.exe）
+        - 直接安装 MSIX
+        - 应用内更新
+        - 从源码构建或开发模式
+        - 其他或不确定
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本与系统内部版本号
+      description: 按 Win + R，输入 winver。只需填写版本数字，不要上传含用户名的窗口截图。
+      placeholder: 例如 Windows 11 24H2，OS 内部版本 26100.2605
+    validations:
+      required: true
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: 系统架构
+      description: 在 Windows「设置 → 系统 → 系统信息 → 系统类型」查看。
+      options: ["x64", "ARM64", "其他或不确定"]
+    validations:
+      required: true
+  - type: dropdown
+    id: server
+    attributes:
+      label: 账号服务（如涉及登录或同步）
+      description: 自建服务请勿公开真实域名或 IP。
+      options: ["Bitwarden 美区", "Bitwarden 欧区", "自建 Bitwarden", "Vaultwarden", "其他或不确定"]
+  - type: input
+    id: target
+    attributes:
+      label: 浏览器或目标软件及版本（如涉及填充）
+      description: 可补充表单类型，如弹窗、跨域嵌入、分步登录。请勿贴带参数的登录链接。
+      placeholder: 例如 Edge 134，横排登录框，先点密码框
+  - type: textarea
+    id: steps
+    attributes:
+      label: 如何复现？
+      description: 从哪个页面开始？依次做了什么？如果是升级后出现，请说明之前的版本。
+      placeholder: |
+        1. 解锁密码库，打开测试登录页
+        2. 点击账号框，然后切换到密码框
+        3. 按下方向键
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+      placeholder: 希望看到什么？
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 请说明出现频率，若有报错请附脱敏后的错误文字或错误码。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 脱敏截图或补充信息（可选）
+      description: 只截取必要区域，遮挡账号、邮箱、网址、文件路径和设备名称。
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前检查
+      options:
+        - label: 我已核对正文和附件，确认不含个人信息或登录凭据。
+          required: true

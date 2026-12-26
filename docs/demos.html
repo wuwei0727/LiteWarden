@@ -13,15 +13,19 @@ section{margin:42px 0}small{color:#97bfff;letter-spacing:.1em}
 <main>
 <small>WINDOWS · 开发版</small>
 <h1>LiteWarden 操作演示</h1>
-<p>真实前端组件 · 虚构账号 · 本地模拟登录页、原生填入与服务端写入。视频含文字提示，无音轨。</p>
-<nav><a href="#login">登录建议</a><a href="#search">搜索与快捷键</a><a href="#move">批量移动</a><a href="#cleanup">重复项清理</a></nav>
+<p>真实前端组件 · 虚构账号 · 模拟登录页、热键、回填与云端写入。通行密钥使用临时密钥签名和本地验签，未展示系统认证。视频含文字提示，无音轨。</p>
+<nav><a href="#login">登录建议</a><a href="#quick">快捷填充</a><a href="#passkey">通行密钥</a><a href="#search">搜索与快捷键</a><a href="#move">批量移动</a><a href="#cleanup">重复项清理</a></nav>
 <section id="login"><h2>01　核对网站，点选账号</h2>
 <video controls preload="none" playsinline poster="assets/popup.png" src="assets/autofill.mp4" aria-label="从登录框旁的建议填入账号和密码"></video></section>
-<section id="search"><h2>02　用拼音首字母搜索，再自定义快捷键</h2>
+<section id="quick"><h2>02　Ctrl + Alt + Space 呼出快捷窗口，搜索并填入账号密码</h2>
+<video controls preload="none" playsinline poster="assets/quick-fill.png" src="assets/quick-fill.mp4" aria-label="快捷窗口搜索和标准填充"></video></section>
+<section id="passkey"><h2>03　通行密钥自检与无密码登录</h2>
+<video controls preload="none" playsinline poster="assets/passkey.png" src="assets/passkey.mp4" aria-label="通行密钥签名和本地测试站点登录"></video></section>
+<section id="search"><h2>04　用拼音首字母搜索，再自定义快捷键</h2>
 <video controls preload="none" playsinline poster="assets/search.png" src="assets/search.mp4" aria-label="拼音搜索和修改复制账号的快捷键"></video></section>
-<section id="move"><h2>03　将两条记录移入工作分组</h2>
+<section id="move"><h2>05　将两条记录移入工作分组</h2>
 <video controls preload="none" playsinline poster="assets/move.png" src="assets/move.mp4" aria-label="批量移动并检查目标分组"></video></section>
-<section id="cleanup"><h2>04　核对重复项，保留一份</h2>
+<section id="cleanup"><h2>06　核对重复项，保留一份</h2>
 <video controls preload="none" playsinline poster="assets/duplicates.png" src="assets/cleanup.mp4" aria-label="选中副本并移入回收站"></video></section>
 </main>
 </html>

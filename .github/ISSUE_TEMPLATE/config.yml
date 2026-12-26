@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 查看使用指南
+    url: https://github.com/wuwei0727/LiteWarden/blob/main/docs/features.md
+    about: 了解自动填充、快捷键与密码库管理。
+  - name: 下载最新版本
+    url: https://github.com/wuwei0727/LiteWarden/releases/latest
+    about: 核对发布版本和安装文件。
