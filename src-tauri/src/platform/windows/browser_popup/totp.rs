@@ -275,6 +275,24 @@ fn probe_elapsed(login: Instant, resumed: Option<Instant>, now: Instant) -> Dura
     })
 }
 
+fn password_probe_due(cursor: &mut usize, elapsed: Duration) -> bool {
+    // 只在用户名已填后的短时间内补查，未获得密码框焦点时绝不移动焦点。
+    const TIMES: [u64; 5] = [300, 850, 1600, 3000, 5200];
+    if elapsed > Duration::from_secs(6) { return false; }
+    let ready = TIMES.partition_point(|ms| Duration::from_millis(*ms) <= elapsed);
+    if ready <= *cursor { return false; }
+    *cursor = ready;
+    true
+}
+
+#[test]
+fn delayed_password_page_retries_are_bounded_and_do_not_replay() {
+    let mut cursor = 0;
+    for (ms, due) in [(0,false),(450,true),(500,false),(1700,true),(1750,false),(3100,true),(6200,false)] {
+        assert_eq!(password_probe_due(&mut cursor, Duration::from_millis(ms)), due);
+    }
+}
+
 fn probe_due(cursor: &mut usize, elapsed: Duration) -> bool {
     let ready = PROBES_MS.partition_point(|ms| Duration::from_millis(*ms) <= elapsed);
     if ready <= *cursor {
@@ -559,6 +577,9 @@ impl Follow {
 
     // 页面异步加载可能没有新的 UIA 焦点事件。只复查焦点，不移动焦点或重放写入。
     pub fn take_probe(&mut self) -> bool {
+        if self.next == Field::Password && self.gap.is_none() {
+            return password_probe_due(&mut self.probe, self.at.elapsed());
+        }
         if self.next != Field::Totp || self.gap.is_some() {
             return false;
         }

@@ -1511,7 +1511,10 @@ fn listen(
                 search::remember_quick(&state, &step);
                 follow = totp::Follow::after_quick(step, &state, &uia);
                 quick_pending = follow.is_some();
-                due = follow.as_ref().map(|_| Instant::now() + Duration::from_millis(650));
+                due = follow.as_ref().map(|step| {
+                    let delay = if step.password_pending() { 180 } else { 350 };
+                    Instant::now() + Duration::from_millis(delay)
+                });
                 if quick_pending {
                     crate::diag_log::debug("quick-access", "已关联下一步登录，等待密码或动态码");
                 }
@@ -2184,7 +2187,9 @@ fn listen(
                             .map(|m| &m.target)).cloned();
                     // 等待期间继续接收关闭、设置和新焦点事件，不阻塞监听线程。
                     let Some(result) = reader.poll(hwnd, pid) else {
-                        due = Some(Instant::now() + Duration::from_millis(16));
+                        // 快速 UIA 查询提前收取，慢调用保持 16ms 轮询，避免长时间忙等。
+                        let interval = if started.elapsed() < Duration::from_millis(16) { 5 } else { 16 };
+                        due = Some(Instant::now() + Duration::from_millis(interval));
                         retry = pending_retry;
                         quick_pending = probe_next;
                         continue;
@@ -2202,6 +2207,11 @@ fn listen(
                             continue;
                         }
                     };
+                    if probe_next && follow.as_ref().is_some_and(|f| f.password_pending())
+                        && classification.usual != Ok(Field::Password)
+                    {
+                        continue;
+                    }
                     if probe_next && follow.as_ref().is_some_and(|f| f.expects(Field::Totp))
                         && classification.usual != Ok(Field::Totp)
                     {

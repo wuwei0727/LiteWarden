@@ -1,4 +1,14 @@
-param([switch]$Foreground)
+param(
+    [switch]$Foreground,
+    [ValidateSet('Chrome','Edge','Firefox')][string]$Browser = 'Chrome'
+)
+$exe = switch ($Browser) {
+    'Chrome' { "$env:ProgramFiles/Google/Chrome/Application/chrome.exe" }
+    'Edge' { "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe" }
+    'Firefox' { "$env:ProgramFiles/Mozilla Firefox/firefox.exe" }
+}
+$processName = [IO.Path]::GetFileNameWithoutExtension($exe)
+if (!(Test-Path -LiteralPath $exe)) { throw "Browser unavailable $Browser" }
 # The default run checks fixtures only. -Foreground additionally runs Windows UIA.
 $ErrorActionPreference = 'Stop'
 $session = 'lw-' + [guid]::NewGuid().ToString('N')
@@ -17,13 +27,23 @@ try {
         if ($LASTEXITCODE) { throw 'Test build failed' }
         $test = $messages | ForEach-Object { ConvertFrom-Json $_ } | Where-Object { $_.target.name -eq 'litewarden_lib' -and $_.executable } | Select-Object -Last 1 -ExpandProperty executable
         if (!$test) { throw 'Missing test executable' }
-        $null = Start-Process -FilePath "$env:ProgramFiles/Google/Chrome/Application/chrome.exe" -ArgumentList "--user-data-dir=`"$profile`" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-background-networking --force-renderer-accessibility about:blank"
+    }
+    if ($Browser -eq 'Firefox') {
+        $flags = @('--engine','firefox','--executable-path',$exe)
+        if ($Foreground) { $flags += '--headed' }
+        $null = Invoke-FixtureBrowser @flags open about:blank
+    } elseif ($Foreground) {
+        $null = Start-Process -FilePath $exe -ArgumentList "--user-data-dir=`"$profile`" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-sync --disable-background-networking --force-renderer-accessibility about:blank"
         $portFile = Join-Path $profile DevToolsActivePort
         for ($i=0; $i -lt 80 -and !(Test-Path $portFile); $i++) { Start-Sleep -Milliseconds 100 }
-        $null = Invoke-FixtureBrowser connect (Get-Content $portFile -First 1)
+        $null = Invoke-FixtureBrowser --pin-tab connect (Get-Content $portFile -First 1)
     } else {
-        $null = Invoke-FixtureBrowser open about:blank
+        $null = Invoke-FixtureBrowser --executable-path $exe open about:blank
     }
+    $agent = Invoke-FixtureBrowser eval 'navigator.userAgent'
+    $marker = switch ($Browser) { 'Chrome' {'Chrome/'} 'Edge' {'Edg/'} 'Firefox' {'Firefox/'} }
+    if ($agent -notlike "*$marker*") { throw "Unexpected browser $agent" }
+    Write-Output "$Browser $agent"
     foreach ($site in 'lw-second.test','lw-regression.test') {
         $null = Invoke-FixtureBrowser network route "https://$site/**" --body '{}'
         foreach ($kind in 'login','frame','single','six') {
@@ -44,7 +64,7 @@ try {
  }
  await new Promise(r => setTimeout(r, 80));
  if (kind === 'login' || kind === 'frame') {
-   doc.body.innerHTML = '<style>input{display:block;width:280px;height:36px;margin:10px}</style><form><input id=email aria-label=Username autocomplete=username><input type=password aria-label=Password id=pwd autocomplete=current-password></form><div>' + '<input>'.repeat(40) + '</div>';
+   doc.body.innerHTML = '<style>input{display:block;width:280px;height:36px;margin:10px}</style><form><div><input id=email aria-label=Username autocomplete=username></div><div><input type=password aria-label=Password id=pwd autocomplete=current-password></div></form><div>' + '<input>'.repeat(40) + '</div>';
    const update = () => document.title = 'LiteWardenPair:' + doc.querySelector('#email').value.length + ':' + doc.querySelector('#pwd').value.length + ':' + doc.activeElement.id + ':$session';
    doc.oninput = update;
    doc.querySelector('#pwd').focus(); update();
@@ -66,7 +86,7 @@ try {
             if ([int]$count -ne $expected) { throw "Bad fixture $kind" }
             if (!$Foreground) { Write-Output "Fixture only $site $kind"; continue }
             Start-Sleep -Milliseconds 350
-            $windows = @(Get-Process chrome | Where-Object MainWindowTitle -Like "*$session*")
+            $windows = @(Get-Process -Name $processName | Where-Object MainWindowTitle -Like "*$session*")
             if ($windows.Count -ne 1) { throw 'Cannot identify isolated window' }
             $env:LW_TEST_HWND = $windows[0].MainWindowHandle.ToString()
             $root = [Windows.Automation.AutomationElement]::FromHandle($windows[0].MainWindowHandle)
@@ -88,7 +108,7 @@ try {
     $env:LW_TEST_URL = $previousUrl
     & slipwing browser --session $session close
     if ($Foreground) {
-        Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like "*$profile*" } | ForEach-Object {
+        Get-CimInstance Win32_Process -Filter "Name='$processName.exe'" | Where-Object { $_.CommandLine -like "*$profile*" } | ForEach-Object {
             $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
             if ($p -and $p.MainWindowHandle) { $null = $p.CloseMainWindow() }
         }

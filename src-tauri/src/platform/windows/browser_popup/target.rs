@@ -37,6 +37,28 @@ fn email_hint(hint: &str) -> bool {
         .any(|word| hint.contains(word))
 }
 
+// UIA 将标签、说明、自动化 ID 和 ARIA 角色拼在一起。先排除非登录用途，
+// 避免邮箱、手机号等字样先被身份信息分支接管。
+fn unrelated_input(hint: &str) -> bool {
+    let lower = hint.to_ascii_lowercase();
+    lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word|
+        matches!(word, "search" | "searchbox" | "filter" | "newsletter" | "subscribe" | "coupon" | "recipient"))
+        || ["搜索", "查询", "筛选", "订阅", "收件人", "优惠码", "searchinput", "searchfield",
+            "searchbox", "searchquery", "search by", "filter by", "mailing list"]
+            .iter().any(|word| lower.contains(word))
+}
+
+#[test]
+fn search_and_subscription_fields_are_not_login_accounts() {
+    for hint in ["Search by email", "手机号筛选", "收件人邮箱", "newsletter email",
+        "account searchbox", "userNameFilter filter", "coupon code", "订阅邮箱"] {
+        assert!(unrelated_input(hint));
+    }
+    for hint in ["Login email", "用户名或手机号", "researcher account", "new password", "OTP"] {
+        assert!(!unrelated_input(hint));
+    }
+}
+
 fn classify(password: bool, hint: &str) -> Option<Field> {
     let hint = hint.to_lowercase();
     let contains = |list: &[&str]| list.iter().any(|s| hint.contains(s));
@@ -404,6 +426,7 @@ fn probe_with_kind(e: &IUIAutomationElement, result: Result<Field, &'static str>
         }
         if protected_field(e) || registration::revealed_candidate(e) { return result; }
         let label = input_hint(e);
+        if unrelated_input(&label) { return result; }
         let Ok(rect) = e.CurrentBoundingRectangle() else { return result };
         if otp::wide_candidate(rect, &label)
             || (custom && matches!(otp::hint(&label), otp::Hint::Authenticator | otp::Hint::Manual)) {
@@ -432,6 +455,9 @@ fn field_with_hint(element: &IUIAutomationElement, known: Option<String>) -> Res
         }
         WritableInput::for_element(element).ok_or("输入框只读或不支持写入")?;
         let hint = known.unwrap_or_else(|| input_hint(element));
+        if !protected_field(element) && unrelated_input(&hint) {
+            return Err("搜索、筛选或非登录用途输入框");
+        }
         if !protected_field(element) && let Some(k) = identity_from_hint(element, &hint) {
             return Ok(match k {
                 Kind::Email | Kind::Phone => Field::Username,
@@ -736,6 +762,14 @@ pub(super) fn address_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> O
 }
 
 // Electron 也使用同一窗口类，必须再确认网页文档外的原生地址栏。
+pub(super) fn browser_surface(hwnd: HWND) -> bool {
+    let mut class = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) };
+    if n <= 0 { return false; }
+    let name = String::from_utf16_lossy(&class[..n as usize]);
+    name.starts_with("Chrome_WidgetWin_") || name == "MozillaWindowClass"
+}
+
 pub(in crate::platform::windows) fn chromium_window(hwnd: HWND) -> bool {
     let mut class = [0u16; 128];
     let n = unsafe { GetClassNameW(hwnd, &mut class) };
@@ -770,6 +804,25 @@ pub(in crate::platform::windows) fn chromium_site(
     }
 }
 
+fn address_control(class: &str, name: &str, id: &str) -> bool {
+    class == "OmniboxViewViews"
+        || id == "urlbar-input"
+        || name.contains("address and search")
+        || name.contains("search or enter address")
+        || name.contains("搜索或输入地址")
+        || name.contains("地址和搜索")
+        || name.contains("地址栏")
+}
+
+#[test]
+fn native_location_controls_exclude_a_plain_search_box() {
+    assert!(address_control("OmniboxViewViews", "", ""));
+    assert!(address_control("", "地址和搜索栏", ""));
+    assert!(address_control("", "", "urlbar-input"));
+    assert!(address_control("", "search or enter address", ""));
+    assert!(!address_control("", "search", "searchbar"));
+}
+
 fn native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAutomationElement> {
     unsafe {
         let toolbar = uia
@@ -784,6 +837,11 @@ fn native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAut
                 &VARIANT::from(UIA_EditControlTypeId.0),
             )
             .ok()?;
+        // Firefox exposes the location input as a ComboBox, unlike Chromium.
+        let combo = uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId, &VARIANT::from(UIA_ComboBoxControlTypeId.0),
+        ).ok()?;
+        let edit = uia.CreateOrCondition(&edit, &combo).ok()?;
         let bars = root.FindAll(TreeScope_Descendants, &toolbar).ok()?;
         let walker = uia.RawViewWalker().ok()?;
         for i in 0..bars.Length().ok()?.min(12) {
@@ -796,16 +854,27 @@ fn native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAut
                     break;
                 }
                 if same(uia, &node, root) {
-                    if let Ok(input) = bar.FindFirst(TreeScope_Descendants, &edit) {
-                        let class = input.CurrentClassName().ok()?.to_string();
-                        let name = input.CurrentName().ok()?.to_string().to_lowercase();
-                        if (class == "OmniboxViewViews"
-                            || name.contains("address and search")
-                            || name.contains("地址和搜索")
-                            || name.contains("地址栏"))
-                            && !input.CurrentIsOffscreen().ok()?.as_bool()
-                        {
-                            return Some(input);
+                    // Firefox 可在同一工具栏同时显示独立搜索框和地址栏。
+                    let Ok(inputs) = bar.FindAll(TreeScope_Descendants, &edit) else { break };
+                    for j in 0..inputs.Length().ok()?.min(6) {
+                        probe::check().ok()?;
+                        let input = inputs.GetElement(j).ok()?;
+                        let class = input.CurrentClassName().unwrap_or_default().to_string();
+                        let name = input.CurrentName().unwrap_or_default().to_string().to_lowercase();
+                        let id = input.CurrentAutomationId().unwrap_or_default().to_string();
+                        if input.CurrentControlType().ok()? == UIA_ComboBoxControlTypeId
+                            && id != "urlbar-input" { continue; }
+                        if !address_control(&class, &name, &id)
+                            || !input.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()) {
+                            continue;
+                        }
+                        // A toolbar can contain an embedded document. Never accept its controls.
+                        let mut parent = input.clone();
+                        for _ in 0..16 {
+                            probe::check().ok()?;
+                            parent = walker.GetParentElement(&parent).ok()?;
+                            if parent.CurrentControlType().ok()? == UIA_DocumentControlTypeId { break; }
+                            if same(uia, &parent, &bar) { return Some(input); }
                         }
                     }
                     break;
@@ -904,7 +973,7 @@ impl Target {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let (exe, _) = query_process_image(pid)?;
-            if !matches!(exe.to_ascii_lowercase().as_str(), "chrome.exe" | "msedge.exe") {
+            if !matches!(exe.to_ascii_lowercase().as_str(), "chrome.exe" | "msedge.exe" | "firefox.exe") {
                 if pid == std::process::id() || !chromium_window(hwnd) {
                     return None;
                 }

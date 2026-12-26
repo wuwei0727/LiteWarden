@@ -1,3 +1,4 @@
+import { titleScore, usePronunciation } from "@/lib/vaultSearch";
 import { invoke } from "@tauri-apps/api/core";
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { subscribe } from "@/lib/events";
@@ -306,9 +307,11 @@ export function VaultWorkspace({
     };
   }, [snapshot.ciphers]);
 
+  const pronounce = usePronunciation(query);
   const filteredCiphers = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return snapshot.ciphers.filter((c) => {
+    const scores = new Map<string, number>();
+    const rows = snapshot.ciphers.filter((c) => {
       if (filter.kind === "trash") {
         if (!c.deleted) return false;
       } else {
@@ -323,8 +326,8 @@ export function VaultWorkspace({
       }
 
       if (!q) return true;
-      return (
-        c.name.toLowerCase().includes(q) ||
+      const score = titleScore(q, c, pronounce);
+      const fieldsMatch = (
         (c.username?.toLowerCase().includes(q) ?? false) ||
         (c.notes?.toLowerCase().includes(q) ?? false) ||
         c.uris.some((u) => u.toLowerCase().includes(q)) ||
@@ -344,8 +347,12 @@ export function VaultWorkspace({
             (p.userName?.toLowerCase().includes(q) ?? false),
         )
       );
+      scores.set(c.id, Math.max(score, fieldsMatch ? 550 : 0));
+      return fieldsMatch || score > 0;
     });
-  }, [snapshot.ciphers, filter, query]);
+    if (q) rows.sort((a, b) => (scores.get(b.id) ?? 0) - (scores.get(a.id) ?? 0));
+    return rows;
+  }, [snapshot.ciphers, filter, query, pronounce]);
 
   const selectedCipher = useMemo(
     () =>
@@ -874,7 +881,7 @@ export function VaultWorkspace({
                     type="search"
                     enterKeyHint="search"
                     aria-label="搜索条目"
-                    placeholder="搜索条目"
+                    placeholder="搜索条目、拼音或首字母"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     className="h-9 bg-surface-muted/60 pl-8 pr-7 text-[13px] @min-[280px]/list:pr-14"

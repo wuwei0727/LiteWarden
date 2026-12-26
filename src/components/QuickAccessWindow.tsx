@@ -9,6 +9,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
+import { rankRecent, titleScore, usePronunciation } from "@/lib/vaultSearch";
 import { fuzzyMatchScore } from "@/lib/loginSearch";
 import { subscribe } from "@/lib/events";
 import { invoke } from "@tauri-apps/api/core";
@@ -287,6 +288,12 @@ export function QuickAccessWindow() {
     email: QuickAccessContextDto["email"];
     serverUrl: QuickAccessContextDto["serverUrl"];
   } | null>(null);
+  const recent = useRef<string[]>([]);
+  const owner = useRef("");
+  const rememberUse = useCallback((id: string, account: string) => {
+    if (!account || account !== owner.current) return;
+    recent.current = [id, ...recent.current.filter(key => key !== id)].slice(0, 8);
+  }, []);
   const contextRequest = useRef(0);
   const opening = useRef(false);
   const [editingCipher, setEditingCipher] = useState<VaultCipher | null>(null);
@@ -357,6 +364,10 @@ export function QuickAccessWindow() {
     try {
       const next = await api.getQuickAccessContext();
       if (request !== contextRequest.current) return;
+      const account = next.status === "unlocked" ? JSON.stringify([next.serverUrl, next.email]) : "";
+      if (owner.current !== account) recent.current = [];
+      owner.current = account;
+      next.ranked = rankRecent(next.ranked, recent.current);
       setCtx(next);
       setDraft((prev) =>
         next.status === "unlocked" && prev?.email === next.email && prev?.serverUrl === next.serverUrl
@@ -417,6 +428,8 @@ export function QuickAccessWindow() {
         void getCurrentWebviewWindow().isVisible().then(visible => { if (visible) void loadContext("target"); });
       }),
       subscribe("vault-locked", () => {
+        recent.current = [];
+        owner.current = "";
         ++contextRequest.current;
         opening.current = false;
         setReviewId(null);
@@ -483,6 +496,7 @@ export function QuickAccessWindow() {
     }, 2000);
   }, []);
 
+  const pronounce = usePronunciation(query);
   const orderedItems = useMemo(() => {
     if (!ctx || ctx.status !== "unlocked") return [];
     const cipherMap = new Map<string, VaultCipher>();
@@ -518,11 +532,13 @@ export function QuickAccessWindow() {
           searchScore: 0,
         });
       }
-      // 追加未参与匹配排序的条目，收藏优先。
+      // 当前窗口匹配优先，其他条目按本次解锁期间的使用顺序和收藏排序。
+      const recency = new Map(recent.current.map((id, index) => [id, index]));
       const extraCiphers = Array.from(cipherMap.values())
         .filter((c) => !seen.has(c.id))
         .sort(
           (a, b) =>
+            (recency.get(a.id) ?? 8) - (recency.get(b.id) ?? 8) ||
             Number(b.favorite) - Number(a.favorite) ||
             a.cipherType - b.cipherType ||
             a.name.localeCompare(b.name),
@@ -544,7 +560,7 @@ export function QuickAccessWindow() {
     for (const cipher of cipherMap.values()) {
       const rankedMeta = rankScoreById.get(cipher.id);
       const primaryHost = extractPrimaryHost(cipher.uris);
-      const nameScore = fuzzyMatchScore(q, cipher.name) * 1.3;
+      const nameScore = titleScore(q, cipher, pronounce) * 1.3;
       const userScore = fuzzyMatchScore(q, cipher.username ?? "") * 1.05;
       const hostScore = fuzzyMatchScore(q, primaryHost ?? "") * 1.15;
       const uriScore = cipher.uris.reduce(
@@ -625,7 +641,7 @@ export function QuickAccessWindow() {
     }
 
     return list;
-  }, [ctx, query, typeFilter]);
+  }, [ctx, query, typeFilter, pronounce]);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -656,7 +672,9 @@ export function QuickAccessWindow() {
         return false;
       }
       try {
+        const account = owner.current;
         await api.copySecret(value, sensitive);
+        if (activeCipher) rememberUse(activeCipher.id, account);
         if (hideAfter) {
           await api.hideQuickAccess(true);
         } else {
@@ -668,7 +686,7 @@ export function QuickAccessWindow() {
         return false;
       }
     },
-    [showTempNotice],
+    [showTempNotice, activeCipher, rememberUse],
   );
 
   const runFill = useCallback(
@@ -687,13 +705,15 @@ export function QuickAccessWindow() {
       setBusy(true);
       setError(null);
       try {
-        await api.executeQuickFill(
+        const account = owner.current;
+        const result = await api.executeQuickFill(
           ctx.targetGeneration,
           activeItem.cipher.id,
           mode,
           copyTotpAfter,
           ctx.clearBeforeType,
         );
+        if (result.completed) rememberUse(activeItem.cipher.id, account);
       } catch (err) {
         setError(typeof err === "string" ? err : String(err));
       } finally {
@@ -702,6 +722,7 @@ export function QuickAccessWindow() {
     },
     [
       activeItem,
+      rememberUse,
       busy,
       copyTotpAfter,
       ctx?.clearBeforeType,
@@ -790,6 +811,7 @@ export function QuickAccessWindow() {
   useEffect(() => {
     let cancelled = false;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (draft) return; // 新增时由编辑器处理 Esc，其他按键交给表单。
       if (e.key === "Escape") {
         e.preventDefault();
@@ -801,7 +823,8 @@ export function QuickAccessWindow() {
         return;
       }
 
-      if (ctx?.status !== "unlocked" || editingCipher) return;
+      if (ctx?.status !== "unlocked" || editingCipher || idle) return;
+      if (e.repeat && e.ctrlKey && ["p", "t", "u", "b", "c"].includes(e.key.toLowerCase())) return;
 
       if (
         e.key === "Enter" &&
@@ -812,7 +835,14 @@ export function QuickAccessWindow() {
 
       const keyLower = e.key.toLowerCase();
 
-      if (e.key === "ArrowDown") {
+      if (e.ctrlKey && keyLower === "k") {
+        e.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      } else if (e.key === "PageDown" || e.key === "PageUp") {
+        e.preventDefault();
+        setSelectedIndex(i => Math.max(0, Math.min(orderedItems.length - 1, i + (e.key === "PageDown" ? 6 : -6))));
+      } else if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedIndex((prev) =>
           orderedItems.length === 0 ? 0 : (prev + 1) % orderedItems.length,
@@ -826,10 +856,10 @@ export function QuickAccessWindow() {
         );
       } else if (e.key === "Enter" && e.ctrlKey) {
         e.preventDefault();
-        void runFill("submit");
+        if (!e.repeat) void runFill("submit");
       } else if (e.key === "Enter") {
         e.preventDefault();
-        void runFill("smart");
+        if (!e.repeat) void runFill("smart");
       } else if (e.ctrlKey && e.altKey && keyLower === "c") {
         e.preventDefault();
         if (idle || e.repeat) return;
@@ -1193,7 +1223,7 @@ export function QuickAccessWindow() {
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     placeholder={
-                      isSmall ? "搜索条目或缩写..." : "搜索条目、账号或缩写（如 gh、qqm）..."
+                      isSmall ? "搜索条目或缩写..." : "搜索条目、账号、拼音或首字母 (Ctrl+K)"
                     }
                     className="min-w-0 flex-1 bg-transparent text-sm text-fg placeholder:text-fg-subtle/80 focus:outline-none focus-visible:outline-none"
                   />
@@ -1672,8 +1702,9 @@ export function QuickAccessWindow() {
 
             {winWidth >= 800 && (
               <div className="flex shrink-0 gap-2.5 text-[11px] text-fg-subtle">
+                <span>Ctrl+K 搜索</span>
                 <span>↑↓ 选择</span>
-                <span>Ctrl+C 复制</span>
+                <span title="Ctrl+C 用户名 · Ctrl+Shift+C 密码 · Ctrl+Alt+C 动态码">Ctrl+C 用户名</span>
                 <span>Esc 关闭</span>
               </div>
             )}

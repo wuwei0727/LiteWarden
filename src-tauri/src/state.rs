@@ -103,7 +103,7 @@ impl Default for BrowserPopupSettings {
             show_locked: false,
             follow_password: true,
             auto_totp: true,
-            delay_ms: 150,
+            delay_ms: 80,
             max_rows: 5,
             excluded_hosts: Vec::new(),
             desktop_enabled: true,

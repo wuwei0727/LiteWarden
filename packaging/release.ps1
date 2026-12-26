@@ -65,9 +65,11 @@ try {
     Invoke-Checked "cargo test" { cargo test --workspace }
     Invoke-Checked "tsc" { pnpm exec tsc --noEmit }
     Invoke-Checked "cargo check" { cargo check --workspace }
+    Invoke-Checked "拼音搜索和最近使用排序" { node "$RepoRoot/tests/vault-search.cjs" }
     Invoke-Checked "MSIX 更新恢复" { & "$RepoRoot/packaging/test-update-recovery.ps1" }
     if (Get-Command slipwing -ErrorAction SilentlyContinue) {
       Invoke-Checked "独立浏览器表单" { & "$RepoRoot/tests/browser-forms.ps1" }
+      Invoke-Checked "快捷窗口键盘操作" { node "$RepoRoot/tests/quick-access.cjs" }
       Invoke-Checked "保存浮窗确认" { node "$RepoRoot/tests/login-save.cjs" }
     } else {
       Write-Warning "未安装 Slipwing，已跳过浏览器回归。"
