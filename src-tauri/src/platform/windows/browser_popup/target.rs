@@ -563,12 +563,43 @@ fn documents(
 
 fn document_pair(docs: &[IUIAutomationElement]) -> Option<(Url, Url)> {
     let page = document_url(docs.last()?)?;
-    let input = if docs.len() == 1 {
-        page.clone()
-    } else {
-        document_url(docs.first()?)?
-    };
-    Some((page, input))
+    let input = if docs.len() == 1 { page.clone() } else { document_url(docs.first()?)? };
+    trusted_frame_chain(&page, &input, docs.iter().skip(1).take(docs.len().saturating_sub(2)).map(document_url))
+        .then_some((page, input))
+}
+
+fn trusted_frame_chain(page: &Url, input: &Url, mut parents: impl Iterator<Item = Option<Url>>) -> bool {
+    page.scheme() == "https" && page.origin() == input.origin()
+        && parents.all(|parent| parent.is_some_and(|url| url.origin() == page.origin()))
+}
+
+fn adjacent_login_fields(a: RECT, p: RECT) -> bool {
+    let h = (a.bottom - a.top).min(p.bottom - p.top);
+    if h <= 0 || a.right <= a.left || p.right <= p.left { return false; }
+    let vertical = p.top >= a.bottom && p.top - a.bottom <= 4 * (a.bottom - a.top)
+        && p.left < a.right && p.right > a.left;
+    let horizontal = p.left >= a.right && p.left - a.right <= 2 * h
+        && a.bottom.min(p.bottom) - a.top.max(p.top) >= (h + 1) / 2;
+    vertical || horizontal
+}
+
+#[test]
+fn login_geometry_requires_order_and_alignment() {
+    let field = |x, y| RECT { left:x, top:y, right:x+180, bottom:y+36 };
+    for (x,y,ok) in [(0,48,true),(190,4,true),(180,0,true),(190,25,false),
+        (300,0,false),(-190,0,false),(20,0,false),(0,300,false)] {
+        assert_eq!(adjacent_login_fields(field(0,0), field(x,y)), ok);
+    }
+}
+
+#[test]
+fn all_frame_origins_must_be_known_and_equal() {
+    let page = Url::parse("https://site.test/login").unwrap();
+    let other = Url::parse("https://site.test:8443/login").unwrap();
+    assert!(trusted_frame_chain(&page, &page, [Some(page.clone())].into_iter()));
+    assert!(!trusted_frame_chain(&page, &other, std::iter::empty()));
+    assert!(!trusted_frame_chain(&page, &page, [Some(other)].into_iter()));
+    assert!(!trusted_frame_chain(&page, &page, [None].into_iter()));
 }
 
 // 同一接收页的同端口条目优先，再考虑其他端口和外层网页。
@@ -1018,18 +1049,8 @@ impl Target {
                 .ElementFromHandle(hwnd)
                 .map_err(|_| "无法读取浏览器窗口")?;
             let docs = documents(uia, &root, &field).ok_or("登录框未关联到前台浏览器文档")?;
-            let page = docs
-                .last()
-                .and_then(document_url)
-                .ok_or("无法确认外层页面 HTTPS 来源")?;
-            let input_page = if docs.len() == 1 {
-                page.clone()
-            } else {
-                docs.first().and_then(document_url).ok_or_else(|| {
-                    trace.record_site(&page, None);
-                    "无法确认嵌入页 HTTPS 来源"
-                })?
-            };
+            let (page, input_page) = document_pair(&docs)
+                .ok_or("拒绝跨域或来源不明的嵌入登录页")?;
             trace.record_site(&page, Some(&input_page));
             trace.stage("地址栏")?;
             // 只复用原生地址栏句柄；来源、地址值和表单仍按本次焦点重新校验。
@@ -1337,11 +1358,7 @@ impl Target {
         let upper = unsafe { edits[account].CurrentBoundingRectangle() }
             .map_err(|_| "账号框位置不可读")?;
         let lower = unsafe { input.CurrentBoundingRectangle() }.map_err(|_| "密码框位置不可读")?;
-        if lower.top < upper.bottom
-            || lower.top - upper.bottom > 4 * (upper.bottom - upper.top)
-            || lower.left >= upper.right
-            || lower.right <= upper.left
-        {
+        if !adjacent_login_fields(upper, lower) {
             return Err("账号和密码框位置不相邻");
         }
         Ok(if reverse {
@@ -1724,7 +1741,12 @@ impl Target {
             }
             uia.GetFocusedElement().map_err(|_| "无法确认输入焦点")
         })?;
-        self.validate_page()
+        self.validate_page()?;
+        if !self.same_documents(uia, &self.field) { return Err("输入框文档已切换"); }
+        self.accepts_focus(uia, written_account, || unsafe {
+            if GetForegroundWindow() != self.hwnd { return Err("前台窗口已变化"); }
+            uia.GetFocusedElement().map_err(|_| "无法确认输入焦点")
+        })
     }
 
     fn validate_page(&self) -> Result<(), &'static str> {
@@ -2093,6 +2115,28 @@ mod tests {
             account.page.set_path("/other");
             account.remember_login_pair(&uia, &old);
             assert!(account.find_pair(&uia).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "只读检查独立测试窗口中的跨域 iframe"]
+    fn isolated_cross_origin_frame() {
+        use windows::Win32::System::Com::*;
+        let raw: isize = std::env::var("LW_TEST_HWND").unwrap().parse().unwrap();
+        let hwnd = HWND(raw as _);
+        assert!(get_window_title(hwnd).starts_with("LW-Frame-Guard-"));
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let uia = crate::platform::windows::browser_url::automation().unwrap();
+            let root = uia.ElementFromHandle(hwnd).unwrap();
+            let cond = uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("LWGuardField")).unwrap();
+            let field = root.FindFirst(TreeScope_Descendants, &cond).expect("missing child field");
+            let docs = documents(&uia, &root, &field).expect("missing document chain");
+            assert!(docs.len() >= 2, "iframe missing from document chain");
+            let page = document_url(docs.last().unwrap()).unwrap();
+            let child = document_url(docs.first().unwrap()).unwrap();
+            assert_ne!(page.origin(), child.origin());
+            assert!(document_pair(&docs).is_none());
         }
     }
 

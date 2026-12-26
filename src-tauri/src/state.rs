@@ -1860,11 +1860,40 @@ pub async fn perform_toggle_cipher_favorite(
     cipher_id: String,
     favorite: bool,
 ) -> Result<VaultSnapshot, String> {
+    change_metadata(state, cipher_id, MetadataAction::Favorite(favorite), None).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
+pub enum MetadataAction {
+    Favorite(bool),
+    Folder(Option<String>),
+    Trash,
+}
+
+#[test]
+fn metadata_commands_match_vault_actions() {
+    use serde_json::{from_value, json};
+    let parse = |v| from_value::<MetadataAction>(v).unwrap();
+    assert!(matches!(parse(json!({"kind":"folder","value":null})), MetadataAction::Folder(None)));
+    assert!(matches!(parse(json!({"kind":"folder","value":"f"})), MetadataAction::Folder(Some(f)) if f == "f"));
+    assert!(matches!(parse(json!({"kind":"favorite","value":false})), MetadataAction::Favorite(false)));
+    assert!(matches!(parse(json!({"kind":"trash"})), MetadataAction::Trash));
+    assert!(from_value::<MetadataAction>(json!({"kind":"delete"})).is_err());
+}
+
+pub async fn change_metadata(
+    state: &AppState, cipher_id: String, action: MetadataAction, revision: Option<String>,
+) -> Result<VaultSnapshot, String> {
     let mut ctx = prepare_authed_write(state).await?;
     let mut raw_sync = load_cached_raw_sync(state)?;
-
+    let index = raw_sync.ciphers.iter().position(|c| c.id == cipher_id)
+        .ok_or("找不到条目，请刷新列表")?;
+    if let Some(base) = &revision {
+        check_edit_revision(base, raw_sync.ciphers[index].revision_date.as_deref())?;
+    }
     let mut latest_existing = fetch_latest_raw_cipher(&mut ctx, &cipher_id).await
-        .map_err(|_| "无法核对云端版本，收藏状态未修改，请同步后重试")?;
+        .map_err(|_| "无法核对云端版本，未修改条目，请同步后重试")?;
     if latest_existing.deleted_date.is_some() {
         return Err("条目已删除，请同步后再试".into());
     }
@@ -1872,7 +1901,26 @@ pub async fn perform_toggle_cipher_favorite(
         return Err("组织共享条目当前处于只读保护模式，暂不支持修改".into());
     }
 
-    latest_existing.favorite = favorite;
+    if let Some(base) = &revision {
+        check_edit_revision(base, latest_existing.revision_date.as_deref())?;
+    }
+    validate_pending_write(state, &ctx).await?;
+    match action {
+        MetadataAction::Favorite(value) => latest_existing.favorite = value,
+        MetadataAction::Folder(folder) => {
+            if let Some(id) = &folder
+                && !raw_sync.folders.iter().any(|f| &f.id == id) {
+                return Err("分组不存在，请重新选择".into());
+            }
+            latest_existing.folder_id = folder;
+        }
+        MetadataAction::Trash => {
+            ctx.client.soft_delete_cipher(&ctx.access_token, &cipher_id).await
+                .map_err(|e| e.to_string())?;
+            raw_sync.ciphers[index].deleted_date = Some(chrono::Utc::now().to_rfc3339());
+            return commit_raw_sync_mutation(state, ctx, raw_sync).await;
+        }
+    }
     let req_body = build_cipher_update_request(&latest_existing);
 
     let updated = match ctx
@@ -1883,6 +1931,7 @@ pub async fn perform_toggle_cipher_favorite(
         Ok(c) => c,
         Err(CoreError::ApiError { status: 401, .. }) => {
             refresh_write_token(&mut ctx).await?;
+            validate_pending_write(state, &ctx).await?;
             ctx.client
                 .update_cipher(&ctx.access_token, &cipher_id, &req_body)
                 .await

@@ -1,3 +1,4 @@
+import { useVaultActions } from "./VaultActions";
 import { titleScore, usePronunciation } from "@/lib/vaultSearch";
 import { invoke } from "@tauri-apps/api/core";
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
@@ -533,6 +534,8 @@ export function VaultWorkspace({
     }
   };
 
+  const actions = useVaultActions({ rows: filteredCiphers, snapshot, copy: handleCopy, toast: showToast, updated: onSnapshotUpdated });
+
   const isFilterActive = (target: VaultFilter) => {
     if (section !== "vault" || filter.kind !== target.kind) return false;
     if (filter.kind === "folder" && target.kind === "folder") {
@@ -946,6 +949,7 @@ export function VaultWorkspace({
                   {query.trim() ? "找到 " : "共 "}{filteredCiphers.length} 条
                 </span>
               </div>
+              {actions.toolbar}
               <div className="lw-scroll flex-1 space-y-1 overflow-y-auto p-2">
                 {filteredCiphers.length === 0 ? (
                   <div className="flex h-48 flex-col items-center justify-center text-center text-xs text-fg-subtle">
@@ -966,6 +970,7 @@ export function VaultWorkspace({
                     return (
                       <div
                         key={item.id}
+                        onContextMenu={e => actions.context(e, item)}
                         role="button"
                         tabIndex={0}
                         onClick={() => {
@@ -974,6 +979,7 @@ export function VaultWorkspace({
                           setMobileDetailOpen(true);
                         }}
                         onKeyDown={(e) => {
+                          actions.shortcut(e, item);
                           if (e.target !== e.currentTarget) return;
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();

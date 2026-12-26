@@ -1415,6 +1415,18 @@ async fn update_cipher(
 }
 
 #[tauri::command]
+async fn change_vault_metadata(
+    window: tauri::WebviewWindow, app: tauri::AppHandle, state: State<'_, AppState>,
+    cipher_id: String, action: state::MetadataAction, revision: String,
+) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    if window.label() != "main" { return Err("仅允许在主窗口管理条目".into()); }
+    state.touch_activity();
+    let snapshot = state::change_metadata(&state, cipher_id, action, Some(revision)).await?;
+    let _ = app.emit("vault-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
 async fn toggle_cipher_favorite(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -3652,6 +3664,7 @@ pub fn run() {
             state::vault_tools::password_history,
             update_cipher,
             toggle_cipher_favorite,
+            change_vault_metadata,
             soft_delete_cipher,
             restore_cipher,
             permanent_delete_cipher,

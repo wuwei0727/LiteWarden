@@ -38,6 +38,7 @@ static SOURCE_HWND: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE_ID: AtomicU32 = AtomicU32::new(0);
 static SELECTED: AtomicBool = AtomicBool::new(false);
+static ENTER_HELD: AtomicBool = AtomicBool::new(false);
 static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 
 // 只记录发起窗口，解锁后重新识别网页，绝不复用之前的输入框或自动填入。
@@ -200,7 +201,11 @@ pub fn popup_action(
 
 // 复用全局热键线程。普通输入只关闭建议，不记录按键，也不拦截浏览器快捷键。
 pub(super) fn handle_key(key: u32, message: u32) -> bool {
-    if message == WM_KEYUP || message == WM_SYSKEYUP {
+    let released = message == WM_KEYUP || message == WM_SYSKEYUP;
+    if key == VK_RETURN.0 as u32 && consume_held_enter(&ENTER_HELD, released) {
+        return true;
+    }
+    if released {
         return key != 0
             && SWALLOWED
                 .compare_exchange(key, 0, Ordering::Relaxed, Ordering::Relaxed)
@@ -244,8 +249,31 @@ pub(super) fn handle_key(key: u32, message: u32) -> bool {
     if navigating {
         SELECTED.store(true, Ordering::Relaxed);
     }
-    SWALLOWED.store(key, Ordering::Relaxed);
+    if key == VK_RETURN.0 as u32 {
+        ENTER_HELD.store(true, Ordering::Relaxed);
+    } else {
+        SWALLOWED.store(key, Ordering::Relaxed);
+    }
     true
+}
+
+// 回车选中后浮窗可能已关闭。独立记录其松开事件，避免方向键覆盖状态。
+fn consume_held_enter(held: &AtomicBool, released: bool) -> bool {
+    if released {
+        held.swap(false, Ordering::Relaxed)
+    } else {
+        held.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn enter_repeat_ends_on_release() {
+    let held = AtomicBool::new(true);
+    assert!(consume_held_enter(&held, false));
+    assert!(consume_held_enter(&held, false));
+    assert!(consume_held_enter(&held, true));
+    assert!(!consume_held_enter(&held, false));
+    assert!(!consume_held_enter(&held, true));
 }
 
 fn dismiss_for_key(key: u16) -> bool {

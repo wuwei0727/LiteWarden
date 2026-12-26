@@ -316,9 +316,9 @@ fn form(uia: &IUIAutomation, field: &IUIAutomationElement) -> Option<IUIAutomati
             if node.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
                 break;
             }
-            if node
-                .CurrentAriaRole()
-                .is_ok_and(|v| v.to_string().eq_ignore_ascii_case("form"))
+            if node.CurrentControlType().ok()? == UIA_WindowControlTypeId
+                || node.CurrentAriaRole().is_ok_and(|v|
+                    matches!(v.to_string().to_ascii_lowercase().as_str(), "form" | "dialog" | "alertdialog"))
             {
                 return Some(node);
             }

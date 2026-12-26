@@ -812,17 +812,9 @@ fn browser(
     };
     let edit = choose(uia, fields, kind).ok_or("请先点选要填充的登录框，再呼出快捷填充")?;
     let docs = documents(uia, &root, &edit).ok_or("无法确认表单来源")?;
-    let page = docs
-        .last()
-        .and_then(document_url)
-        .ok_or("未确认 HTTPS 登录页")?;
-    if !address_matches(&page, expected)
-        || docs
-            .first()
-            .and_then(document_url)
-            .is_none_or(|d| d.origin() != page.origin())
-    {
-        return Err("网页已变化或登录框跨域，请使用输入框旁的建议");
+    let (page, _) = document_pair(&docs).ok_or("拒绝跨域或来源不明的嵌入登录页")?;
+    if !address_matches(&page, expected) {
+        return Err("网页已变化，请重新选择");
     }
     check(stop)?;
     unsafe { edit.SetFocus() }.map_err(|_| "无法定位登录框")?;
