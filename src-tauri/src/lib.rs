@@ -458,6 +458,8 @@ async fn change_data_directory(
     std::fs::write(&probe_file, b"ok").map_err(|e| format!("目标目录不可写: {e}"))?;
     let _ = std::fs::remove_file(&probe_file);
 
+    // Serialize the directory switch with scheduled backups and policy writes.
+    let _backup_job = backups::JOB.lock().await;
     let current_db = state.current_db_path();
     let current_dir = current_db
         .parent()
@@ -489,6 +491,8 @@ async fn change_data_directory(
             *pin_guard = None;
         }
     } else {
+        backups::migrate(&state, &target_path).await
+            .map_err(|e| format!("迁移自动备份失败，仍使用原数据目录：{e}"))?;
         // 迁移当前库到新目录
         if let Ok(store) = state.open_store() {
             let _ = store.checkpoint_wal();
@@ -2196,7 +2200,7 @@ async fn export_vault_backup(
 
     // 离线验证主密码正确性（防止他人趁未锁屏导出数据）
     verify_export_password(meta, master_password.clone()).await?;
-    let backup_dir = backups::directory(&snapshot.profile);
+    let backup_profile = snapshot.profile.clone();
     let effective_backup_pwd = backup_password
         .as_deref()
         .map(str::trim)
@@ -2249,7 +2253,7 @@ async fn export_vault_backup(
         .map_err(|e| format!("写入备份文件失败: {e}"))?;
 
     if format == ExportFormat::EncryptedJson {
-        backups::mark_manual(&backup_dir);
+        backups::mark_manual(&state, &backup_profile).await;
     }
     Ok(ExportBackupResultDto {
         cancelled: false,

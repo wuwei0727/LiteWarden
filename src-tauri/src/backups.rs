@@ -14,18 +14,92 @@ use std::{
 };
 use tauri::{Emitter, Manager, State};
 
-static JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-pub fn directory(p: &AccountSummary) -> PathBuf {
-    crate::default_app_data_dir()
-        .join("backups")
+fn account_dir(root: &Path, p: &AccountSummary) -> PathBuf {
+    root.join("backups")
         .join(hash(format!("{}\n{}", p.server_url, p.id).as_bytes()))
 }
+
+fn directory(state: &AppState, p: &AccountSummary) -> PathBuf {
+    let db = state.current_db_path();
+    account_dir(db.parent().unwrap_or(Path::new(".")), p)
+}
+
+// Only copy this account's managed files. Keep the originals so a failed
+// migration never removes the user's last backup.
+fn copy_history(source: &Path, target: &Path) -> Result<(), String> {
+    if !source.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    for file in files(source)? {
+        let dest = target.join(&file.name);
+        if !dest.try_exists().map_err(|e| e.to_string())? {
+            let data = read_backup(&source.join(file.name))?;
+            atomic(&dest, data.as_bytes())?;
+        }
+    }
+    for name in ["last-manual", "schedule"] {
+        let path = source.join(name);
+        if path.try_exists().map_err(|e| e.to_string())? {
+            if !path.symlink_metadata().map_err(|e| e.to_string())?.is_file() {
+                return Err(format!("备份设置文件异常：{name}"));
+            }
+            let data = fs::read(&path).map_err(|e| e.to_string())?;
+            atomic(&target.join(name), &data)?;
+        }
+    }
+    Ok(())
+}
+
+// Existing custom installations used AppData. Import once, publishing the
+// directory only after all copies succeed, so pruning cannot resurrect files.
+fn initialize(dir: &Path, legacy: &Path) -> Result<(), String> {
+    if dir == legacy || dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let staging = dir.with_file_name(uuid::Uuid::new_v4().to_string());
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let result = copy_history(legacy, &staging)
+        .and_then(|_| fs::rename(&staging, dir).map_err(|e| e.to_string()));
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+async fn prepare_dir(dir: PathBuf, target: Option<PathBuf>) -> Result<PathBuf, String> {
+    let legacy = crate::default_app_data_dir()
+        .join("backups")
+        .join(dir.file_name().ok_or("备份目录无效")?);
+    tokio::task::spawn_blocking(move || {
+        initialize(&dir, &legacy)?;
+        if let Some(dest) = target {
+            if dest.try_exists().map_err(|e| e.to_string())? {
+                copy_history(&dir, &dest)?;
+            } else {
+                initialize(&dest, &dir)?;
+            }
+        }
+        Ok(dir)
+    })
+    .await
+    .map_err(|_| "准备备份目录的任务中断".to_string())?
+}
+
+pub(crate) async fn migrate(state: &AppState, target: &Path) -> Result<(), String> {
+    let profile = state.session.lock().await.as_ref().map(|s| s.snapshot.profile.clone());
+    if let Some(p) = profile {
+        prepare_dir(directory(state, &p), Some(account_dir(target, &p))).await?;
+    }
+    Ok(())
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Policy {
     days: u8,
@@ -136,7 +210,9 @@ fn prune(dir: &Path, keep: usize) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn mark_manual(dir: &Path) {
+pub async fn mark_manual(state: &AppState, profile: &AccountSummary) {
+    let _job = JOB.lock().await;
+    let Ok(dir) = prepare_dir(directory(state, profile), None).await else { return };
     let _ = atomic(&dir.join("last-manual"), now().to_string().as_bytes());
 }
 fn due(days: u8, last: i64, current: i64, mode: &str) -> bool {
@@ -162,11 +238,12 @@ async fn run(state: &AppState, mode: String) -> Result<Value, String> {
         let guard = state.session.lock().await;
         let s = guard.as_ref().ok_or("请先解锁")?;
         (
-            directory(&s.snapshot.profile),
+            directory(state, &s.snapshot.profile),
             s.user_key.clone(),
             s.session_id,
         )
     };
+    let dir = prepare_dir(dir, None).await?;
     let policy = read(&dir, &key)?;
     let mut history = files(&dir)?;
     let last = history.first().map_or(0, |f| f.time);
@@ -246,7 +323,7 @@ pub async fn backup_policy(
         (
             s.meta.clone(),
             s.user_key.clone(),
-            directory(&s.snapshot.profile),
+            directory(&state, &s.snapshot.profile),
             s.session_id,
         )
     };
@@ -273,6 +350,7 @@ pub async fn backup_policy(
     {
         return Err("请重新解锁".into());
     }
+    let dir = prepare_dir(dir, None).await?;
     atomic(&dir.join("schedule"), encrypted.as_bytes())
 }
 
@@ -385,6 +463,79 @@ pub async fn backup_restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backup_directory_follows_database_and_isolates_accounts() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut profile = AccountSummary {
+            id: "demo".into(), email: "demo@example.test".into(), name: None,
+            server_url: "https://vault.example.test".into(), organization_count: 0,
+        };
+        fs::create_dir_all(root.join("自定义路径")).unwrap();
+        let state = AppState::new(root.join("vault.db"));
+        let first = directory(&state, &profile);
+        assert_eq!(first.parent().unwrap(), root.join("backups"));
+        state.set_db_path(root.join("自定义路径/vault.db"));
+        let second = directory(&state, &profile);
+        assert_eq!(second.parent().unwrap(), root.join("自定义路径/backups"));
+        assert_eq!(first.file_name(), second.file_name());
+        profile.id = "other".into();
+        assert_ne!(second, directory(&state, &profile));
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imports_managed_files_once_and_keeps_originals() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let source = root.join("legacy/backups/account");
+        let dest = root.join("custom/backups/account");
+        let name = format!("auto-10-{}.json", hash(b"test"));
+        atomic(&source.join(&name), b"test").unwrap();
+        atomic(&source.join("schedule"), b"schedule-data").unwrap();
+        atomic(&source.join("last-manual"), b"42").unwrap();
+        atomic(&source.join("manual.json"), b"unmanaged").unwrap();
+        initialize(&dest, &source).unwrap();
+        assert_eq!(read_backup(&dest.join(&name)).unwrap(), "test");
+        assert!(source.join(&name).is_file());
+        assert_eq!(fs::read(dest.join("schedule")).unwrap(), b"schedule-data");
+        assert_eq!(fs::read(dest.join("last-manual")).unwrap(), b"42");
+        assert!(!dest.join("manual.json").exists());
+        fs::remove_file(dest.join(&name)).unwrap();
+        initialize(&dest, &source).unwrap();
+        assert!(files(&dest).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migration_back_keeps_existing_history_and_copies_current_policy() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let source = root.join("custom");
+        let dest = root.join("default");
+        atomic(&source.join("schedule"), b"current").unwrap();
+        atomic(&dest.join("schedule"), b"old").unwrap();
+        atomic(&source.join(format!("auto-2-{}.json", hash(b"new"))), b"new").unwrap();
+        atomic(&dest.join(format!("auto-1-{}.json", hash(b"old"))), b"old").unwrap();
+        copy_history(&source, &dest).unwrap();
+        assert_eq!(files(&dest).unwrap().len(), 2);
+        assert_eq!(fs::read(dest.join("schedule")).unwrap(), b"current");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_migration_can_retry_without_publishing_partial_history() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let source = root.join("old");
+        let target = root.join("new");
+        let path = source.join(format!("auto-1-{}.json", hash(b"test")));
+        atomic(&path, b"damaged").unwrap();
+        assert!(initialize(&target, &source).is_err());
+        assert!(!target.exists());
+        atomic(&path, b"test").unwrap();
+        initialize(&target, &source).unwrap();
+        assert_eq!(files(&target).unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn interrupted_backup_never_replaces_valid_history() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

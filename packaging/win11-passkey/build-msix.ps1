@@ -11,8 +11,11 @@ $ReleaseExe = Join-Path $RepoRoot "target\release\litewarden.exe"
 if ($Build -or -not (Test-Path $ReleaseExe)) {
   Write-Host "Building release executable (pnpm tauri build --no-bundle)..." -ForegroundColor Cyan
   Push-Location $RepoRoot
+  $previousTarget = $env:CARGO_TARGET_DIR
   $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
   try {
+    # The package must use this checkout's executable even with a shared Cargo cache.
+    $env:CARGO_TARGET_DIR = Join-Path $RepoRoot "target"
     # Keep build-machine paths out of Rust panic locations embedded in release packages.
     $flags = if ($previousFlags) { @($previousFlags) } else { @($env:RUSTFLAGS -split ' ' | Where-Object { $_ }) }
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
@@ -23,6 +26,7 @@ if ($Build -or -not (Test-Path $ReleaseExe)) {
     pnpm tauri build --no-bundle
     if ($LASTEXITCODE -ne 0) { throw "pnpm tauri build failed" }
   } finally {
+    $env:CARGO_TARGET_DIR = $previousTarget
     $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
     Pop-Location
   }

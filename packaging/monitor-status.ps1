@@ -5,11 +5,17 @@ param(
     [ValidateRange(1,600)][int]$IntervalSeconds = 60
 )
 $ErrorActionPreference = 'Stop'
-$stateFile = Join-Path $Directory 'current.json'
+$liveFile = Join-Path $Directory 'live.json'
+$continuous = Test-Path -LiteralPath $liveFile
+$stateFile = if ($continuous) { $liveFile } else { Join-Path $Directory 'current.json' }
 $state = if (Test-Path -LiteralPath $stateFile) { Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json }
 $running = if ($state) {
     $process = Get-Process -Id $state.pid -ErrorAction SilentlyContinue
     $process -and $process.StartTime.ToFileTimeUtc().ToString() -eq $state.started
+}
+if ($Start -and !$running -and $continuous) {
+    Start-ScheduledTask -TaskName ('LiteWarden-Monitor-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    return
 }
 if ($Start -and !$running) {
     New-Item -ItemType Directory -Path $Directory -Force | Out-Null
@@ -40,9 +46,14 @@ $age = ([datetimeoffset]::UtcNow - [datetimeoffset]$last.utc).TotalSeconds
     gaps = $gaps
     missingProcessSamples = $rows.Count - $active.Count
     rootIds = @($active.rootIds | Select-Object -Unique)
-    elapsedSeconds = $last.elapsed
+    elapsedSeconds = if ($continuous) {
+        [math]::Round(([datetimeoffset]$last.utc - [datetimeoffset]$rows[0].utc).TotalSeconds,2)
+    } else { $last.elapsed }
     latestUtc = $last.utc
     latestPrivateMiB = $last.privateMiB
     averageCpuPercent = ($active | Where-Object cpuPercent | Measure-Object cpuPercent -Average).Average
     file = $state.file
+    continuous = $continuous
+    activeBuilds = @($state.versions.psobject.Properties.Name | Where-Object { $_ -and $_ -ne 'All' }) -join ', '
+    versions = $state.versions
 }

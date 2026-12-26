@@ -1749,7 +1749,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 )}
               </div>
               <p className="mt-0.5 text-[11px] text-fg-muted">
-                所有密码库缓存、快捷填充规则、安全与热键配置均保存在同一 <code className="font-mono">vault.db</code> 单文件中；可迁移至 D 盘或网盘同步目录，重装系统不丢失。
+                密码库和设置保存在 <code className="font-mono">vault.db</code>，自动备份按账号存放在同目录的 <code className="font-mono">backups</code> 文件夹。迁移时会复制当前账号的备份和计划，原文件保留。
               </p>
             </div>
             {storageInfo && (
@@ -1926,7 +1926,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
           {storageErr && <div className="text-[11px] text-danger">{storageErr}</div>}
         </section>
 
-        <BackupPanel key={JSON.stringify([snapshot.profile.serverUrl,snapshot.profile.id])} refresh={exportMsg} />
+        <BackupPanel key={JSON.stringify([snapshot.profile.serverUrl, snapshot.profile.id, storageInfo?.currentDir])} refresh={exportMsg} />
 
         {/* 密码库本地导出备份 */}
         <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">

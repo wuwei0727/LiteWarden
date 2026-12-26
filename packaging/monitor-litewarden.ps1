@@ -1,68 +1,66 @@
+[CmdletBinding(DefaultParameterSetName='Once')]
 param(
-    [Parameter(Mandatory)][string]$OutputFile,
-    [ValidateRange(1,86400)][int]$DurationSeconds = 86400,
+    [Parameter(Mandatory,ParameterSetName='Once')][string]$OutputFile,
+    [Parameter(ParameterSetName='Once')][ValidateRange(1,86400)][int]$DurationSeconds = 86400,
+    [Parameter(Mandatory,ParameterSetName='Continuous')][string]$Directory,
     [ValidateRange(1,600)][int]$IntervalSeconds = 60
 )
 $ErrorActionPreference = 'Stop'
-if (Test-Path -LiteralPath $OutputFile) { throw 'Choose a new output file' }
-$clock = [Diagnostics.Stopwatch]::StartNew()
-$previous = @{}
-$last = 0
-do {
-    $now = $clock.Elapsed.TotalSeconds
-    $all = @(Get-CimInstance Win32_Process -Filter "Name='litewarden.exe' OR Name='msedgewebview2.exe'" -Property Name,ProcessId,ParentProcessId,CreationDate,PrivatePageCount,KernelModeTime,UserModeTime,SessionId)
-    $roots = @($all | Where-Object { $_.Name -eq 'litewarden.exe' -and $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId })
-    $tree = @{}
-    foreach ($p in $roots) { $tree[$p.ProcessId] = $p }
-    do {
-        $count = $tree.Count
-        foreach ($p in $all) {
-            if ($tree.ContainsKey($p.ParentProcessId) -and $p.CreationDate -ge $tree[$p.ParentProcessId].CreationDate) {
-                $tree[$p.ProcessId] = $p
-            }
-        }
-    } while ($count -lt $tree.Count)
-    $current = @{}
-    $delta = 0.0
-    $bytes = 0.0
-    foreach ($p in $tree.Values) {
-        $key = "$($p.ProcessId)-$($p.CreationDate.Ticks)"
-        $bytes += $p.PrivatePageCount
-        $current[$key] = ($p.KernelModeTime + $p.UserModeTime) / 1e7
-        if ($previous.ContainsKey($key)) { $delta += $current[$key] - $previous[$key] }
-    }
-    [pscustomobject]@{
-        utc = [DateTime]::UtcNow.ToString('o')
-        elapsed = [math]::Round($now,2)
-        rootIds = $roots.ProcessId -join ','
-        processes = $tree.Count
-        privateMiB = [math]::Round($bytes / 1MB,2)
-        cpuPercent = if ($previous.Count -and $tree.Count) { [math]::Round(100 * $delta / ($now - $last) / [Environment]::ProcessorCount,3) }
-    } | Export-Csv -LiteralPath $OutputFile -Append -NoTypeInformation
-    $previous = $current
-    $last = $now
-    if ($now -ge $DurationSeconds) { break }
-    $wait = [math]::Min($DurationSeconds,$now + $IntervalSeconds) - $clock.Elapsed.TotalSeconds
-    if ($wait -gt 0) { Start-Sleep -Milliseconds ([math]::Ceiling(1000 * $wait)) }
-} while ($true)
-$rows = @(Import-Csv -LiteralPath $OutputFile)
-$gaps = 0
-for ($i = 1; $i -lt $rows.Count; $i++) {
-    if (([datetimeoffset]$rows[$i].utc - [datetimeoffset]$rows[$i-1].utc).TotalSeconds -gt 2 * $IntervalSeconds) { $gaps++ }
+. "$PSScriptRoot/monitor-common.ps1"
+$continuous = $PSCmdlet.ParameterSetName -eq 'Continuous'
+if ($continuous) {
+    New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+    $lock = [IO.File]::Open((Join-Path $Directory 'worker.lock'),'OpenOrCreate','ReadWrite','None')
+} elseif (Test-Path -LiteralPath $OutputFile) {
+    throw 'Choose a new output file'
 }
-$active = @($rows | Where-Object rootIds)
-$memory = $active | Measure-Object privateMiB -Minimum -Maximum -Average
-$cpu = $active | Where-Object { $_.cpuPercent -ne '' } | Measure-Object cpuPercent -Maximum -Average
-[pscustomobject]@{
-    startUtc = $rows[0].utc
-    endUtc = $rows[-1].utc
-    samples = $rows.Count
-    missingProcessSamples = $rows.Count - $active.Count
-    gapsOverTwoIntervals = $gaps
-    rootHistory = @($active.rootIds | Select-Object -Unique)
-    minPrivateMiB = $memory.Minimum
-    peakPrivateMiB = $memory.Maximum
-    averagePrivateMiB = $memory.Average
-    averageCpuPercent = $cpu.Average
-    peakCpuPercent = $cpu.Maximum
-} | ConvertTo-Json | Set-Content -LiteralPath "$OutputFile.summary.json" -Encoding utf8
+try {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $previous = @{}
+    $last = 0
+    $day = ''
+    do {
+        $now = $clock.Elapsed.TotalSeconds
+        $all = @(Get-CimInstance Win32_Process -Filter "Name='litewarden.exe' OR Name='msedgewebview2.exe'" -Property Name,ProcessId,ParentProcessId,CreationDate,PrivatePageCount,KernelModeTime,UserModeTime,SessionId,ExecutablePath -OperationTimeoutSec 20)
+        $measurement = Measure-LiteWardenProcesses $all $session $previous ($now - $last)
+        $stamp = [datetimeoffset]::Now
+        $today = $stamp.ToString('yyyy-MM-dd')
+        if ($continuous -and $day -ne $today) {
+            Close-LiteWardenArchives $Directory $today $IntervalSeconds
+            $day = $today
+        }
+        foreach ($kind in $measurement.samples.Keys) {
+            if (!$continuous -and $kind -ne 'All') { continue }
+            $file = if ($continuous) { Join-Path $Directory "daily-$day-$kind.csv" } else { $OutputFile }
+            $row = [ordered]@{ utc=$stamp.UtcDateTime.ToString('o'); elapsed=[math]::Round($now,2) }
+            $row += $measurement.samples[$kind]
+            [pscustomobject]$row | Export-Csv -LiteralPath $file -Append -NoTypeInformation
+        }
+        if ($continuous) {
+            $state = @{
+                pid=$PID; started=(Get-Process -Id $PID).StartTime.ToFileTimeUtc().ToString()
+                interval=$IntervalSeconds; duration=0; file=(Join-Path $Directory "daily-$day-All.csv")
+                versions=$measurement.samples
+            }
+            $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$Directory/live.tmp"
+            [IO.File]::Move("$Directory/live.tmp","$Directory/live.json",$true)
+        }
+        $previous = $measurement.previous
+        $last = $now
+        if (!$continuous -and $now -ge $DurationSeconds) { break }
+        $next = if ($continuous) { $now + $IntervalSeconds } else { [math]::Min($DurationSeconds,$now+$IntervalSeconds) }
+        $wait = $next - $clock.Elapsed.TotalSeconds
+        if ($wait -gt 0) { Start-Sleep -Milliseconds ([math]::Ceiling(1000 * $wait)) }
+    } while ($true)
+    Complete-LiteWardenDay $OutputFile $IntervalSeconds
+} catch {
+    if ($continuous) {
+        $line = $_.InvocationInfo.ScriptLineNumber
+        $code = $_.Exception.GetType().Name
+        "$(Get-Date -Format o) $code line $line" | Add-Content -LiteralPath "$Directory/monitor-errors.log"
+    }
+    throw
+} finally {
+    if ($continuous) { $lock.Dispose() }
+}
