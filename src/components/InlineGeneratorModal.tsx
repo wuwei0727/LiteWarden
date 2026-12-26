@@ -13,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Input, SecretInput } from "@/components/ui/input";
 import {
   loadSavedPrefs,
   renderHighlightedValue,
@@ -64,6 +64,7 @@ export function InlineGeneratorModal({
   const [ddgUserInput, setDdgUserInput] = useState("");
   const [ddgOtpInput, setDdgOtpInput] = useState("");
   const [ddgOtpSent, setDdgOtpSent] = useState(false);
+  const [ddgReadError, setDdgReadError] = useState(false);
   const [ddgNotice, setDdgNotice] = useState<string | null>(null);
   const [ddgBusy, setDdgBusy] = useState(false);
 
@@ -137,12 +138,14 @@ export function InlineGeneratorModal({
       .duckduckgoGetConfig()
       .then((cfg) => {
         if (cancelled) return;
+        setDdgReadError(false);
         setDdgConfig(cfg);
         if (cfg.username) setDdgUserInput(cfg.username);
         void runGenerate(nextMode, latest.password, latest.passphrase, latest.pin, cfg.configured);
       })
       .catch(() => {
         if (cancelled) return;
+        setDdgReadError(true);
         void runGenerate(nextMode, latest.password, latest.passphrase, latest.pin, false);
       });
 
@@ -200,6 +203,7 @@ export function InlineGeneratorModal({
     setError(null);
     try {
       const cfg = await api.duckduckgoSaveToken(ddgTokenInput, ddgUserInput || undefined);
+      setDdgReadError(false);
       setDdgConfig(cfg);
       setDdgTokenInput("");
       const alias = await api.duckduckgoGenerateAlias();
@@ -235,6 +239,7 @@ export function InlineGeneratorModal({
     setError(null);
     try {
       const cfg = await api.duckduckgoVerifyOtp(ddgUserInput, ddgOtpInput);
+      setDdgReadError(false);
       setDdgConfig(cfg);
       setDdgOtpInput("");
       setDdgOtpSent(false);
@@ -521,6 +526,9 @@ export function InlineGeneratorModal({
 
           {mode === "duckduckgo" && (
             <div className="space-y-2 rounded-xl border border-border bg-bg/40 p-3">
+              {ddgReadError && (
+                <p role="alert" className="text-danger">无法读取本机令牌，请检查 Windows 账户或重新绑定 DuckDuckGo。</p>
+              )}
               {ddgConfig.configured ? (
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-emerald-600 dark:text-emerald-400">
@@ -617,8 +625,8 @@ export function InlineGeneratorModal({
                         placeholder="可选：DuckDuckGo 用户名"
                         className="h-8 text-xs"
                       />
-                      <Input
-                        type="password"
+                      <SecretInput
+                        label="DuckDuckGo Token"
                         value={ddgTokenInput}
                         onChange={(e) => setDdgTokenInput(e.target.value)}
                         placeholder="粘贴纯 DuckDuckGo Bearer Token"

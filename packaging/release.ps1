@@ -83,7 +83,8 @@ try {
   $Assets = @(
     (Join-Path $OutDir "LiteWarden_Setup.exe"),
     (Join-Path $OutDir "LiteWarden_${Version}_x64.msix"),
-    (Join-Path $OutDir "LiteWardenSelfSigned.cer")
+    (Join-Path $OutDir "LiteWardenSelfSigned.cer"),
+    (Join-Path $OutDir "SHA256SUMS.txt")
   )
   foreach ($a in $Assets) { if (-not (Test-Path $a)) { throw "缺少发布附件: $a" } }
 

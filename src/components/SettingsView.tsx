@@ -1,3 +1,4 @@
+import { NetworkPanel } from "./NetworkPanel";
 import { BackupPanel } from "./BackupPanel";
 import { SignupPreferences } from "./SignupPreferences";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -7,9 +8,8 @@ import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
   ArrowLeftRight,
-  ChevronDown,
   RefreshCw,
-  X,
+  ArrowLeft,
   CircleUserRound,
   CircleHelp,
   Globe,
@@ -37,7 +37,7 @@ import {
   Upload,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Input, SecretInput } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import {
   api,
@@ -220,6 +220,11 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [pendingConflictTarget, setPendingConflictTarget] =
     useState<TargetDataDirInspectDto | null>(null);
   const [diagStatus, setDiagStatus] = useState<DiagnosticLogStatusDto | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
+  const historyTrigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!showHistory) historyTrigger.current?.focus({ preventScroll: true });
+  }, [showHistory]);
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagMsg, setDiagMsg] = useState<string | null>(null);
   const [diagErr, setDiagErr] = useState<string | null>(null);
@@ -518,7 +523,9 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const currentNav = settingsNav.find((n) => n.id === activeTab) ?? settingsNav[0];
 
   return (
-    <div className="flex h-full min-w-0 flex-col overflow-hidden @min-[760px]/tools:flex-row">
+    <>
+    {showHistory && <AutofillHistory onBack={() => setShowHistory(false)} onStatus={setDiagStatus} />}
+    <div className={showHistory ? "hidden" : "flex h-full min-w-0 flex-col overflow-hidden @min-[760px]/tools:flex-row"}>
       <aside className="lw-scroll hidden w-44 shrink-0 overflow-y-auto border-r border-border bg-surface/50 p-3 @min-[760px]/tools:block">
         <nav aria-label="设置分类" className="space-y-3">
           {settingsGroups.map(group => (
@@ -889,8 +896,8 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                     {showNewPin ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                   </button>
                 </div>
-                <Input
-                  type={showNewPin ? "text" : "password"}
+                <SecretInput
+                  label="确认 PIN"
                   autoComplete="off"
                   required
                   placeholder="再次确认新 PIN"
@@ -2058,8 +2065,8 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             <div className="grid grid-cols-1 gap-2.5 @min-[560px]/settings:grid-cols-2">
               <div className="space-y-1">
                 <label className="text-[11px] text-fg-muted">验证当前主密码 *</label>
-                <Input
-                  type="password"
+                <SecretInput
+                  label="导出主密码"
                   value={exportMasterPwd}
                   onChange={(e) => setExportMasterPwd(e.target.value)}
                   placeholder="输入主密码以确认导出"
@@ -2072,8 +2079,8 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                   <label className="text-[11px] text-fg-muted">
                     独立备份保护密码（可选）
                   </label>
-                  <Input
-                    type="password"
+                  <SecretInput
+                    label="独立备份保护密码"
                     value={exportBackupPwd}
                     onChange={(e) => setExportBackupPwd(e.target.value)}
                     placeholder="留空则默认使用当前主密码加密"
@@ -2304,7 +2311,12 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
 
         {activeTab === "diagnostics" && (
           <div className="space-y-3">
-            <AutofillDiagnostics status={diagStatus} onStatus={setDiagStatus} />
+            <AutofillDiagnostics status={diagStatus}>
+              <button type="button" ref={historyTrigger} onClick={() => setShowHistory(true)}
+                className="shrink-0 rounded-lg bg-primary/10 px-3 py-1.5 text-primary hover:bg-primary/20">
+                查看自动填充记录
+              </button>
+            </AutofillDiagnostics>
             {/* 诊断日志与问题反馈 */}
             <section className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
               <div className="flex items-start justify-between gap-3">
@@ -2457,8 +2469,13 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                       )}
                     </div>
                     {updateInfo.hasUpdate && (
+                      <p className="break-all text-xs">
+                        {updateInfo.assetSha256 ? "安装前将校验 SHA-256 · " + updateInfo.assetSha256 : "缺少有效的 SHA-256，已停用自动安装。"}
+                      </p>
+                    )}
+                    {updateInfo.hasUpdate && (
                       <div className="flex items-center gap-1.5">
-                        {updateInfo.assetUrl && updateInfo.assetName && (
+                        {updateInfo.assetUrl && updateInfo.assetName && updateInfo.assetSha256 && (
                           <Button
                             size="sm"
                             disabled={installingUpdate}
@@ -2537,12 +2554,35 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
               {updateErr && <div className="text-[11px] text-danger break-all">{updateErr}</div>}
             </section>
 
-            <details className="space-y-2 rounded-xl border border-border bg-surface p-4 text-xs leading-5 text-fg-muted">
-              <summary className="cursor-pointer text-sm font-semibold text-fg">安全与隐私</summary>
-              <p>本地密码库缓存保存服务端密文，锁定时清除内存中的解锁密钥。</p>
-              <p>安全复制的密码不加入 Windows 剪贴板历史或云同步，清理时间可在「安全与解锁」中设置。</p>
-              <p>桌面自动填充会在输入前再次核对目标窗口。</p>
-            </details>
+            <section aria-labelledby="privacy-title" className="rounded-xl border border-border bg-surface text-xs leading-5 text-fg-muted">
+              <div className="space-y-2 p-4">
+                <h3 id="privacy-title" className="flex items-center gap-2 text-sm font-semibold text-fg">
+                  <Shield className="h-4 w-4 text-primary" />安全与隐私
+                </h3>
+                <p>主密码在本机处理，登录时不发送主密码明文。条目中的密码在本机加密后直接同步到你选择的服务器，不经 LiteWarden 开发者中转。</p>
+                <div className="flex flex-wrap items-center gap-x-3 rounded-lg bg-surface-muted px-3 py-2">
+                  当前密码库服务器
+                  <span className="break-all font-mono text-fg">{snapshot.profile.serverUrl}</span>
+                </div>
+              </div>
+              <NetworkPanel />
+              <dl className="divide-y divide-border border-t border-border px-4">
+                {[
+                  ["登录与同步", "登录会发送设备标识。邮箱登录发送邮箱和密码验证值，API Key 登录发送 Client ID 和 Client Secret。后台同步频率可在「账号与同步」调整。"],
+                  ["泄露检查", "不会自动运行。手动检查时，仅将密码 SHA-1 哈希的前 5 位发给 Have I Been Pwned，完整比对在本机完成。"],
+                  ["邮箱别名", "使用 DuckDuckGo 邮箱别名时，会按操作向该服务发送别名账号、验证码或令牌。"],
+                  ["版本更新", "点击检查更新或下载时会连接 GitHub，无需发送密码库内容。"],
+                  ["本机保护", "本地缓存保留加密条目，锁定时清除解锁密钥。安全复制会排除 Windows 剪贴板历史和云同步，清理时间可在「安全与解锁」设置。"],
+                  ["自动填充", "桌面填充前会复核目标窗口。填入后，目标网页或应用可以读取密码，填充前请核对网址和窗口。"],
+                  ["诊断与反馈", "导出诊断报告会在本机生成文件，不会自动提交给开发者。分享前请检查文件和截图。"],
+                ].map(([title, description]) => (
+                  <div key={title} className="flex flex-wrap gap-x-3 gap-y-1 py-2.5">
+                    <dt className="w-24 font-medium text-fg">{title}</dt>
+                    <dd className="min-w-[min(100%,14rem)] flex-1">{description}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
         {/* 卸载程序与清理证书 */}
         <section className="rounded-xl border border-danger/30 bg-surface p-4 text-xs space-y-2.5">
           <div className="flex items-center justify-between gap-2">
@@ -2612,36 +2652,18 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
         </div>
       </div>
     </div>
+  </>
   );
 }
 
-function AutofillDiagnostics({ status, onStatus }: {
+function AutofillDiagnostics({ status, children }: {
   status: DiagnosticLogStatusDto | null;
-  onStatus: (s: DiagnosticLogStatusDto) => void;
+  children: React.ReactNode;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [rows, setRows] = useState<[string, string, string][]>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
-  async function refresh() {
-    setBusy(true);
-    setError(false);
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      onStatus(await api.getDiagnosticLogStatus());
-      setRows(await invoke<[string, string, string][]>("autofill_diagnostics"));
-    } catch { setError(true); }
-    finally { setBusy(false); }
-  }
   return <section className="space-y-3 rounded-xl border border-border bg-surface p-4 text-xs">
     <div className="flex items-center justify-between gap-3">
       <h3 className="text-sm font-semibold text-fg">运行状态</h3>
-      <button type="button" aria-haspopup="dialog" onClick={() => {
-        dialog.current?.showModal();
-        if (!busy) void refresh();
-      }} className="shrink-0 rounded-lg bg-primary/10 px-3 py-1.5 text-primary hover:bg-primary/20">
-        查看自动填充记录
-      </button>
+      {children}
     </div>
     {status && <dl className="grid grid-cols-2 gap-3 rounded-lg bg-surface-muted/50 p-3 @min-[680px]/settings:grid-cols-4 [&_dd]:mt-1 [&_dd]:font-medium">
       <div><dt className="text-fg-muted">密码库</dt><dd>{status.unlocked ? "已解锁" : "已锁定"}</dd></div>
@@ -2649,40 +2671,80 @@ function AutofillDiagnostics({ status, onStatus }: {
       <div><dt className="text-fg-muted">同步状态</dt><dd>{status.syncBusy ? "同步中" : status.retrySecs != null ? `约 ${status.retrySecs} 秒后重试` : "空闲"}</dd></div>
       <div><dt className="text-fg-muted">最近同步成功</dt><dd>{status.lastSyncMs ? new Date(status.lastSyncMs).toLocaleString() : "暂无记录"}</dd></div>
     </dl>}
-
-    <dialog ref={dialog} aria-labelledby="autofill-history-title"
-      className="m-auto h-[480px] max-h-[85vh] w-[520px] max-w-[92vw] overflow-hidden rounded-2xl border border-border bg-surface text-sm text-fg shadow-xl backdrop:bg-black/45 open:flex open:flex-col">
-      <div className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-3">
-        <h3 id="autofill-history-title" className="flex-1 font-semibold">自动填充记录</h3>
-        <button type="button" disabled={busy} onClick={refresh}
-          className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-primary hover:bg-primary/10 disabled:opacity-60">
-          <RefreshCw className={busy ? "size-3.5 animate-spin" : "size-3.5"} />
-          刷新
-        </button>
-        <button type="button" aria-label="关闭自动填充记录" onClick={() => dialog.current?.close()}
-          className="rounded-lg p-1.5 text-fg-muted hover:bg-surface-muted">
-          <X className="size-4" />
-        </button>
-      </div>
-      <div className="min-h-0 flex-1 divide-y divide-border overflow-y-auto overscroll-contain px-4" aria-busy={busy}>
-        {error ? <p role="alert" className="py-6 text-center text-danger">读取失败，请点击刷新重试。</p>
-          : !rows?.length ? <p role="status" className="grid h-full place-items-center text-center text-fg-muted">
-            {busy ? "正在读取记录…" : "暂无记录，尝试自动填充后再刷新。"}
-          </p>
-          : rows.map(([time, result, tip], i) => (
-            <details key={time + result + i} className="group/event">
-              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 py-3 hover:text-primary">
-                <ChevronDown className="size-3.5 text-fg-muted group-open/event:rotate-180" />
-                {result}
-                <time className="ml-auto text-xs tabular-nums text-fg-muted">{time}</time>
-              </summary>
-              <p className="pb-3 pl-5 text-xs leading-5 text-fg-muted">{tip}</p>
-            </details>
-          ))}
-      </div>
-      <div className="shrink-0 border-t border-border bg-surface-muted/50 px-4 py-3 text-xs text-fg-muted">
-        最多显示最近 20 条，点击记录查看说明。
-      </div>
-    </dialog>
   </section>;
+}
+
+function AutofillHistory({ onBack, onStatus }: {
+  onBack: () => void;
+  onStatus: (status: DiagnosticLogStatusDto) => void;
+}) {
+  const [rows, setRows] = useState<[string, string, string][]>();
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState(false);
+  const [revision, setRevision] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    setBusy(true);
+    setError(false);
+    void api.getDiagnosticLogStatus().then(status => {
+      if (active) onStatus(status);
+    }).catch(() => {});
+    void import("@tauri-apps/api/core")
+      .then(({ invoke }) => invoke<[string, string, string][]>("autofill_diagnostics"))
+      .then(data => { if (active) setRows(data); })
+      .catch(reason => {
+        if (!active) return;
+        if (reason === "暂无日志") setRows([]);
+        else setError(true);
+      })
+      .finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, [revision, onStatus]);
+
+  return (
+    <section aria-labelledby="autofill-history-title"
+      className="lw-scroll h-full overflow-y-auto bg-bg p-4 text-fg md:p-6"
+      onKeyDown={event => {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+          event.stopPropagation();
+          onBack();
+        }
+      }}>
+      <div className="mx-auto max-w-5xl space-y-5">
+        <header className="flex items-center gap-3">
+          <button type="button" autoFocus aria-label="返回诊断与反馈" onClick={onBack}
+            className="rounded-lg border border-border px-3 py-2 hover:bg-primary-soft">
+            <ArrowLeft size={18} />
+          </button>
+          <div className="min-w-0 flex-1">
+            <h2 id="autofill-history-title" className="text-lg font-semibold">自动填充记录</h2>
+            <p className="mt-1 text-xs text-fg-muted">最近 20 条 · 相邻重复提示已合并</p>
+          </div>
+          <button type="button" disabled={busy} onClick={() => setRevision(n => n + 1)}
+            className="flex shrink-0 items-center gap-1.5 rounded-lg border border-border px-3 py-2 text-xs font-medium hover:bg-primary-soft disabled:opacity-60">
+            <RefreshCw className={busy ? "size-4 animate-spin" : "size-4"} />
+            刷新
+          </button>
+        </header>
+        <div className="@container/history overflow-hidden rounded-xl border border-border bg-surface text-sm" aria-busy={busy}>
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-muted px-4 py-3 text-xs text-fg-muted">
+            <span role="status">{busy ? "正在读取记录…" : rows ? rows.length + " 条记录" : "读取失败"}</span>
+          </div>
+          {error && <p role="alert" className="px-4 py-3 text-danger">读取失败，请点击刷新重试。</p>}
+          {!busy && !error && !rows?.length && (
+            <p className="px-4 py-8 text-center text-fg-muted">暂无记录，尝试自动填充后再刷新。</p>
+          )}
+          {rows?.map(([time, result, tip], i) => (
+            <div key={time + result + i}
+              className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1 border-t border-border px-4 py-3 @min-[600px]/history:grid-cols-[10rem_1fr_auto]">
+              <span className="font-medium">{result}</span>
+              <span className="col-span-2 row-start-2 text-xs leading-5 text-fg-muted @min-[600px]/history:col-span-1 @min-[600px]/history:row-start-auto">{tip}</span>
+              <time className="text-xs tabular-nums text-fg-muted">{time}</time>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
 }

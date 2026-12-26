@@ -253,6 +253,7 @@ const PASSPHRASE_WORDS: &[&str] = &[
 
 fn ddg_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()
@@ -310,12 +311,13 @@ fn alias_network_error(err: reqwest::Error) -> String {
 
 /// 调用 DuckDuckGo Email Protection API 生成一条随机私有 @duck.com 转发别名
 pub async fn duckduckgo_generate_alias(token: &str) -> Result<String, String> {
-    let clean_token = normalize_ddg_token(token)?;
+    let clean_token = zeroize::Zeroizing::new(normalize_ddg_token(token)?);
 
     let client = ddg_http_client()?;
+    crate::network::permit("https://quack.duckduckgo.com", crate::network::Purpose::Aliases)?;
     let resp = client
         .post("https://quack.duckduckgo.com/api/email/addresses")
-        .bearer_auth(&clean_token)
+        .bearer_auth(clean_token.as_str())
         .send()
         .await
         .map_err(alias_network_error)?;
@@ -348,6 +350,7 @@ pub async fn duckduckgo_generate_alias(token: &str) -> Result<String, String> {
 pub async fn duckduckgo_request_otp(username: &str) -> Result<String, String> {
     let clean_user = normalize_ddg_username(username)?;
     let client = ddg_http_client()?;
+    crate::network::permit("https://quack.duckduckgo.com", crate::network::Purpose::Aliases)?;
     let resp = client
         .get("https://quack.duckduckgo.com/api/auth/loginlink")
         .query(&[("user", clean_user.as_str())])
@@ -381,6 +384,7 @@ pub async fn duckduckgo_verify_otp(username: &str, otp: &str) -> Result<(String,
     }
 
     let client = ddg_http_client()?;
+    crate::network::permit("https://quack.duckduckgo.com", crate::network::Purpose::Aliases)?;
     let resp = client
         .get("https://quack.duckduckgo.com/api/auth/login")
         .query(&[("otp", normalized_otp.as_str()), ("user", clean_user.as_str())])
@@ -414,6 +418,7 @@ pub async fn duckduckgo_verify_otp(username: &str, otp: &str) -> Result<(String,
     // 优先通过 dashboard 接口提取长效 access_token，若未返回则回退为登录 Token
     let mut final_token = login_token.clone();
     let mut final_user = clean_user.clone();
+    crate::network::permit("https://quack.duckduckgo.com", crate::network::Purpose::Aliases)?;
     if let Ok(dash_resp) = client
         .get("https://quack.duckduckgo.com/api/email/dashboard")
         .bearer_auth(&login_token)

@@ -1,0 +1,41 @@
+name: Windows installer verification
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec tsc --noEmit
+      - run: cargo check --workspace --locked
+      - run: cargo test -p litewarden-core --locked
+      - run: node --experimental-strip-types --test src-tauri/tests/security-center.mjs
+      - run: ./packaging/test-update-recovery.ps1
+      - name: Build with a temporary runner certificate without installing
+        run: ./packaging/win11-passkey/build-msix.ps1 -Build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiteWarden-ci-test-only-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            packaging/win11-passkey/out/LiteWarden_Setup.exe
+            packaging/win11-passkey/out/*.msix
+            packaging/win11-passkey/out/LiteWardenSelfSigned.cer
+            packaging/win11-passkey/out/SHA256SUMS.txt

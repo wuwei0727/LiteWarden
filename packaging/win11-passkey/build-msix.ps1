@@ -96,7 +96,7 @@ Export-Certificate -Cert $Cert -FilePath $CerPath -Force | Out-Null
 
 $LocalRootExists = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
   Where-Object { $_.Thumbprint -eq $Cert.Thumbprint }
-if (-not $LocalRootExists) {
+if ($Install -and -not $LocalRootExists) {
   Write-Host "Requesting UAC elevation to trust certificate in LocalMachine\Root..." -ForegroundColor Yellow
   $proc = Start-Process -FilePath "certutil.exe" -ArgumentList "-addstore", "Root", "`"$CerPath`"" -Verb RunAs -Wait -PassThru
   if ($proc.ExitCode -ne 0) {
@@ -173,7 +173,25 @@ if (Test-Path $Csc) {
   }
   & $Csc @cscArgs | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "csc.exe failed to build LiteWarden-Setup.exe" }
+} else {
+  throw "Cannot build Setup without csc.exe"
 }
+
+# Hash the final, signed payloads and the finished installer.
+$Checksums = Join-Path $BuildDir "SHA256SUMS.txt"
+$Artifacts = @($SetupOut, $MsixOut, $CerPath)
+$Lines = foreach ($Artifact in $Artifacts) {
+  $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Artifact).Hash.ToLowerInvariant()
+  "$Hash  $([IO.Path]::GetFileName($Artifact))"
+}
+Set-Content -LiteralPath $Checksums -Value $Lines -Encoding ascii
+foreach ($Artifact in $Artifacts) {
+  $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Artifact).Hash.ToLowerInvariant()
+  if ((Get-Content -LiteralPath $Checksums) -notcontains "$Hash  $([IO.Path]::GetFileName($Artifact))") {
+    throw "SHA-256 verification failed for $Artifact"
+  }
+}
+Write-Host "Verified SHA-256: $Checksums"
 
 if ($Install) {
   Write-Host "Installing / upgrading $MsixOut ..." -ForegroundColor Cyan

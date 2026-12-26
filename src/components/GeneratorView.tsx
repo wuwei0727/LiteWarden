@@ -15,7 +15,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Input, SecretInput } from "@/components/ui/input";
 import {
   api,
   type DdgConfigDto,
@@ -164,6 +164,7 @@ export function GeneratorView({
   const [ddgOtpSent, setDdgOtpSent] = useState(false);
   const [ddgTokenInput, setDdgTokenInput] = useState("");
   const [ddgBusy, setDdgBusy] = useState(false);
+  const [ddgReadError, setDdgReadError] = useState(false);
   const [ddgNotice, setDdgNotice] = useState<string | null>(null);
   const [pwdLengthDraft, setPwdLengthDraft] = useState(() => String(initialPrefs.password.length));
   const [pwdLengthErr, setPwdLengthErr] = useState<string | null>(null);
@@ -183,10 +184,11 @@ export function GeneratorView({
     void api
       .duckduckgoGetConfig()
       .then((cfg) => {
+        setDdgReadError(false);
         setDdgConfig(cfg);
         if (cfg.username) setDdgUserInput(cfg.username);
       })
-      .catch(() => {});
+      .catch(() => setDdgReadError(true));
   }, []);
 
   const pushHistory = (nextMode: GeneratorMode, val: string) => {
@@ -638,13 +640,19 @@ export function GeneratorView({
                       生成一次性私有 <span className="font-mono">@duck.com</span> 转发地址，发往该地址的邮件会自动去除追踪器并转发到你的真实邮箱。
                     </p>
                   </div>
-                  {ddgConfig.configured && (
+                  {(ddgConfig.configured || ddgReadError) && (
                     <Button
                       size="sm"
                       variant="ghost"
                       className="shrink-0 text-fg-muted hover:text-danger"
                       onClick={async () => {
-                        await api.duckduckgoClearConfig();
+                        try {
+                          await api.duckduckgoClearConfig();
+                        } catch {
+                          setErrorMsg("未能清除 DuckDuckGo 配置，请重试。");
+                          return;
+                        }
+                        setDdgReadError(false);
                         setDdgConfig({ configured: false, username: "" });
                         setDdgTokenInput("");
                         setDdgNotice("已解除 DuckDuckGo 账号绑定");
@@ -657,13 +665,16 @@ export function GeneratorView({
                   )}
                 </div>
 
+                {ddgReadError && (
+                  <p role="alert" className="text-danger">无法读取本机令牌，请检查 Windows 账户或重新绑定 DuckDuckGo。</p>
+                )}
                 {ddgConfig.configured ? (
                   <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2.5 text-[11px] text-fg flex items-center justify-between">
                     <span>
                       已绑定 DuckDuckGo 服务
                       {ddgConfig.username ? `（${ddgConfig.username}@duck.com）` : ""}
                     </span>
-                    <span className="font-medium text-emerald-500">可随时生成</span>
+                    <span className="font-medium text-emerald-500">令牌已由 Windows 加密</span>
                   </div>
                 ) : (
                   <div className="space-y-3 rounded-lg border border-border bg-surface-muted/30 p-3">
@@ -760,6 +771,7 @@ export function GeneratorView({
                               const request = ++generation.current;
                               try {
                                 const cfg = await api.duckduckgoVerifyOtp(ddgUserInput, ddgOtpInput);
+                                setDdgReadError(false);
                                 setDdgConfig(cfg);
                                 setDdgOtpInput("");
                                 setDdgOtpSent(false);
@@ -797,8 +809,8 @@ export function GeneratorView({
                             className="h-8 text-xs"
                           />
                           <div className="flex gap-2">
-                            <Input
-                              type="password"
+                            <SecretInput
+                              label="DuckDuckGo Token" wrapperClassName="flex-1"
                               value={ddgTokenInput}
                               onChange={(e) => setDdgTokenInput(e.target.value)}
                               placeholder="粘贴 DuckDuckGo Bearer Token"
@@ -817,6 +829,7 @@ export function GeneratorView({
                                     ddgTokenInput,
                                     ddgUserInput || undefined,
                                   );
+                                  setDdgReadError(false);
                                   setDdgConfig(cfg);
                                   setDdgTokenInput("");
                                   if (request !== generation.current) return;

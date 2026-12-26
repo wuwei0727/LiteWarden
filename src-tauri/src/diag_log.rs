@@ -155,17 +155,11 @@ pub fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "unknown".to_string());
-        let payload = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
-            *s
-        } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
-            s.as_str()
-        } else {
-            "non-string panic payload"
-        };
+        // Panic messages can contain request bodies or other user data.
         write_line(
             "PANIC",
             "panic_hook",
-            &format!("thread={thread_name} location={location} payload={payload}"),
+            &format!("thread={thread_name} location={location}"),
         );
         prev_hook(panic_info);
     }));

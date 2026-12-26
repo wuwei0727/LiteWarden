@@ -1,3 +1,4 @@
+use crate::network::{permit, Purpose, VaultRequest};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -126,6 +127,13 @@ impl BitwardenClient {
         let http = builder
             .user_agent("LiteWarden/0.1.0")
             .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::custom(|a| {
+                if a.previous().len() >= 10 || a.previous().first().is_some_and(|u| u.origin() != a.url().origin()) {
+                    return a.error("拒绝密码库跨来源或过多重定向");
+                }
+                let _ = permit(a.url().as_str(), Purpose::Vault);
+                a.follow()
+            }))
             .danger_accept_invalid_certs(accept_invalid_certs)
             .timeout(std::time::Duration::from_secs(20))
             .build()?;
@@ -154,7 +162,7 @@ impl BitwardenClient {
         const BACKOFFS_MS: [u64; 2] = [400, 1200];
         let mut attempt = 0usize;
         loop {
-            match build_req().send().await {
+            match build_req().send_vault().await {
                 Ok(resp) => {
                     let status = resp.status();
                     Self::update_clock_offset_from_headers(resp.headers());
@@ -249,7 +257,7 @@ impl BitwardenClient {
             .post(&url)
             .header("Auth-Email", auth_email_header)
             .form(&form)
-            .send()
+            .send_vault()
             .await?;
 
         let status = resp.status();
@@ -413,7 +421,7 @@ impl BitwardenClient {
             .post(&url)
             .bearer_auth(access_token)
             .json(payload)
-            .send()
+            .send_vault()
             .await?;
 
         let status = resp.status();
@@ -459,7 +467,7 @@ impl BitwardenClient {
         let resp = self.http.put(url)
             .bearer_auth(access_token)
             .json(&serde_json::json!({"favorite": favorite, "folderId": folder_id}))
-            .send()
+            .send_vault()
             .await?;
         Self::update_clock_offset_from_headers(resp.headers());
         if !resp.status().is_success() {
@@ -500,7 +508,7 @@ impl BitwardenClient {
             .put(&url)
             .bearer_auth(access_token)
             .json(payload)
-            .send()
+            .send_vault()
             .await?;
 
         let status = resp.status();
@@ -522,7 +530,7 @@ impl BitwardenClient {
             .http
             .put(&url)
             .bearer_auth(access_token)
-            .send()
+            .send_vault()
             .await?;
 
         let status = resp.status();
@@ -547,7 +555,7 @@ impl BitwardenClient {
             .http
             .put(&url)
             .bearer_auth(access_token)
-            .send()
+            .send_vault()
             .await?;
 
         let status = resp.status();
@@ -573,7 +581,7 @@ impl BitwardenClient {
             .http
             .delete(&url)
             .bearer_auth(access_token)
-            .send()
+            .send_vault()
             .await?;
 
         let status = resp.status();
@@ -599,7 +607,7 @@ impl BitwardenClient {
             .post(&url)
             .bearer_auth(access_token)
             .json(&serde_json::json!({ "name": encrypted_name }))
-            .send()
+            .send_vault()
             .await?;
 
         let status = resp.status();
@@ -627,7 +635,7 @@ impl BitwardenClient {
             .put(&url)
             .bearer_auth(access_token)
             .json(&serde_json::json!({ "name": encrypted_name }))
-            .send()
+            .send_vault()
             .await?;
 
         let status = resp.status();
@@ -649,7 +657,7 @@ impl BitwardenClient {
             .http
             .delete(&url)
             .bearer_auth(access_token)
-            .send()
+            .send_vault()
             .await?;
 
         let status = resp.status();
@@ -775,10 +783,12 @@ pub async fn fetch_latest_github_release(
     current_version: &str,
 ) -> Result<LatestReleaseInfo, CoreError> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(8))
         .build()?;
 
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    permit(&url, Purpose::Updates).map_err(CoreError::Validation)?;
     let resp = client
         .get(&url)
         .header(
@@ -865,12 +875,21 @@ where
         return Err("下载地址不在允许的 GitHub 域名白名单内".into());
     }
 
+    let expected = normalize_sha256_digest(expected_sha256).ok_or("缺少有效的 SHA-256，已停止更新")?;
+    permit(url, Purpose::Download)?;
     if let Some(parent) = dest_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建临时下载目录失败: {e}"))?;
     }
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            if a.previous().len() >= 10 || !is_allowed_release_download_url(a.url().as_str())
+                || permit(a.url().as_str(), Purpose::Download).is_err() {
+                return a.error("拒绝安装包重定向");
+            }
+            a.follow()
+        }))
         .timeout(std::time::Duration::from_secs(180))
         .build()
         .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
@@ -911,7 +930,7 @@ where
         .map_err(|e| format!("刷新安装包文件缓冲失败: {e}"))?;
     drop(file);
 
-    if let Some(expected) = normalize_sha256_digest(expected_sha256) {
+    {
         let actual = data_encoding::HEXLOWER.encode(&hasher.finalize());
         if actual != expected {
             let _ = std::fs::remove_file(dest_path);
@@ -965,6 +984,14 @@ mod tests {
         assert!(!is_newer_version("0.1.2", "v0.1.2"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
         assert!(is_newer_version("0.1.1", "0.1.1.1"));
+    }
+
+    #[tokio::test]
+    async fn update_requires_digest_before_network() {
+        for bad in [None, Some("sha256:123"), Some("invalid")] {
+            let err = super::download_release_asset("https://github.com/a/b", std::path::Path::new("unused"), bad, "test", |_,_|{}).await.unwrap_err();
+            assert!(err.contains("SHA-256"));
+        }
     }
 
     #[test]

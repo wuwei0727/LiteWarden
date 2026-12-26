@@ -29,7 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Input, SecretInput } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { DesktopRuleModal } from "@/components/DesktopRuleModal";
 import { loadSavedPrefs } from "@/components/GeneratorView";
@@ -1580,8 +1580,11 @@ export function CipherEditor({
                     }
                     className="@min-[580px]/editor:col-span-4"
                   />
-                  <Input
-                    type={field.fieldType === 1 ? "password" : "text"}
+                  <SecretInput
+                    key={fields.length}
+                    label={field.name || "字段值"}
+                    masked={field.fieldType === 1}
+                    wrapperClassName="@min-[580px]/editor:col-span-5"
                     placeholder="字段值"
                     value={field.value}
                     onChange={(e) =>
@@ -1591,7 +1594,7 @@ export function CipherEditor({
                         ),
                       )
                     }
-                    className="font-mono @min-[580px]/editor:col-span-5"
+                    className="font-mono"
                   />
                   <div className="flex items-center gap-1 @min-[580px]/editor:col-span-3">
                     <select

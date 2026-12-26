@@ -99,6 +99,7 @@ export async function checkExposure(
   items: VaultCipher[],
   signal: AbortSignal,
   progress: (n: number, total: number) => void,
+  query: (prefix: string) => Promise<string>,
 ) {
   const buckets = new Map<string, Map<string, string[]>>();
   for (const c of items) {
@@ -116,16 +117,9 @@ export async function checkExposure(
   for (const [prefix, group] of buckets) {
     signal.throwIfAborted();
     progress(done, buckets.size);
-    const res = await fetch("https://api.pwnedpasswords.com/range/" + prefix, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(12000)]),
-      headers: { "Add-Padding": "true" },
-      credentials: "omit",
-      referrerPolicy: "no-referrer",
-      redirect: "error",
-      cache: "no-store",
-    });
-    if (!res.ok) throw Error("range");
-    const lines = (await res.text()).trim().split(/\r?\n/);
+    const response = await query(prefix);
+    signal.throwIfAborted();
+    const lines = response.trim().split(/\r?\n/);
     for (const line of lines) {
       const match = /^([a-f0-9]{35}):(\d+)$/i.exec(line);
       if (!match) throw Error("format");

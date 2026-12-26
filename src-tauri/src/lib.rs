@@ -1,5 +1,6 @@
 mod backups;
 mod clipboard;
+mod ddg_credentials;
 mod diag_log;
 mod platform;
 #[cfg(windows)]
@@ -771,6 +772,31 @@ fn log_frontend_event(level: String, tag: String, message: String) {
     }
 }
 
+use litewarden_core::network;
+
+#[tauri::command]
+async fn network_settings(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    change: Option<network::Permissions>,
+    clear: bool,
+) -> Result<network::Network, String> {
+    if window.label() != "main" || state.session.lock().await.is_none() {
+        return Err("请在主窗口解锁后操作".into());
+    }
+    network::configure(change, clear, |value| {
+        state.open_store()?.set_setting(network::KEY, value).map_err(|e| e.to_string())
+    })
+}
+
+#[tauri::command]
+async fn exposure_range(window: tauri::WebviewWindow, state: State<'_, AppState>, prefix: String) -> Result<String, String> {
+    if window.label() != "main" || state.session.lock().await.is_none() {
+        return Err("请先解锁".into());
+    }
+    network::exposure(&prefix).await
+}
+
 #[tauri::command]
 async fn check_app_update() -> Result<litewarden_core::api::LatestReleaseInfo, String> {
     litewarden_core::api::fetch_latest_github_release(
@@ -812,7 +838,17 @@ async fn download_and_install_update(
         return Err("不支持的安装包格式".into());
     }
 
-    let temp_dir = std::env::temp_dir().join("litewarden-update");
+    // Never trust a digest, path or file name supplied by the webview alone.
+    let release = check_app_update().await?;
+    let digest = release.asset_sha256.ok_or("发布页缺少 SHA-256，无法自动安装")?;
+    if !release.has_update || release.asset_url.as_deref() != Some(url.as_str())
+        || release.asset_name.as_deref() != Some(trimmed_name)
+        || expected_sha256.as_deref() != Some(digest.as_str())
+        || !trimmed_name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return Err("发布信息已变化，请重新检查更新".into());
+    }
+    let temp_dir = std::env::temp_dir().join("litewarden-update").join(uuid::Uuid::new_v4().to_string());
     let dest_path = temp_dir.join(trimmed_name);
 
     let _ = app.emit(
@@ -909,6 +945,7 @@ for ($i = 0; $i -lt 40; $i++) {
 $ok = $false
 try {
   W 'installing __NAME__'
+  if ((Get-FileHash -LiteralPath $pkgPath -Algorithm SHA256 -ErrorAction Stop).Hash -ne '__DIGEST__') { throw 'SHA-256 mismatch' }
   __INSTALL__
   $ok = $true
   W 'install succeeded'
@@ -932,6 +969,7 @@ if ($ok) { Remove-Item -LiteralPath $pkgPath -Force -ErrorAction SilentlyContinu
         .replace("__PATH__", &escaped_path)
         .replace("__PID__", &current_pid.to_string())
         .replace("__NAME__", &escaped_name)
+        .replace("__DIGEST__", &digest)
         .replace("__INSTALL__", install_step);
 
         let utf16_bytes: Vec<u8> = ps_script
@@ -1546,6 +1584,7 @@ async fn logout_vault(app: tauri::AppHandle, state: State<'_, AppState>) -> Resu
     let _ = state.clear_pin();
     let _ = state.clear_winhello();
     let store = state.open_store()?;
+    let _ = network::configure(None, true, |_| Ok(()));
     store.clear_account().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -2289,16 +2328,13 @@ struct DdgConfigDto {
 #[tauri::command]
 fn duckduckgo_get_config(state: State<'_, AppState>) -> Result<DdgConfigDto, String> {
     let store = state.open_store()?;
-    let token = store
-        .get_setting("ddg_email_token")
-        .map_err(|e| format!("读取 DuckDuckGo 配置失败: {e}"))?
-        .unwrap_or_default();
+    let configured = ddg_credentials::load(&store)?.is_some();
     let username = store
         .get_setting("ddg_email_username")
         .map_err(|e| format!("读取 DuckDuckGo 用户名失败: {e}"))?
         .unwrap_or_default();
     Ok(DdgConfigDto {
-        configured: !token.trim().is_empty(),
+        configured,
         username,
     })
 }
@@ -2309,7 +2345,8 @@ fn duckduckgo_save_token(
     username: Option<String>,
     token: String,
 ) -> Result<DdgConfigDto, String> {
-    let clean_token = normalize_ddg_token(&token).map_err(|e| {
+    let token = zeroize::Zeroizing::new(token);
+    let clean_token = normalize_ddg_token(&token).map(zeroize::Zeroizing::new).map_err(|e| {
         if e.contains("请先配置") {
             "Token 不能为空".to_string()
         } else {
@@ -2323,14 +2360,7 @@ fn duckduckgo_save_token(
         .trim()
         .to_string();
     let store = state.open_store()?;
-    store
-        .set_setting("ddg_email_token", &clean_token)
-        .map_err(|e| format!("保存 DuckDuckGo Token 失败: {e}"))?;
-    if !clean_user.is_empty() {
-        store
-            .set_setting("ddg_email_username", &clean_user)
-            .map_err(|e| format!("保存 DuckDuckGo 用户名失败: {e}"))?;
-    }
+    ddg_credentials::save(&store, &clean_user, &clean_token)?;
     Ok(DdgConfigDto {
         configured: true,
         username: clean_user,
@@ -2340,9 +2370,7 @@ fn duckduckgo_save_token(
 #[tauri::command]
 fn duckduckgo_clear_config(state: State<'_, AppState>) -> Result<(), String> {
     let store = state.open_store()?;
-    let _ = store.set_setting("ddg_email_token", "");
-    let _ = store.set_setting("ddg_email_username", "");
-    Ok(())
+    ddg_credentials::clear(&store)
 }
 
 #[tauri::command]
@@ -2357,13 +2385,9 @@ async fn duckduckgo_verify_otp_cmd(
     otp: String,
 ) -> Result<DdgConfigDto, String> {
     let (clean_user, clean_token) = duckduckgo_verify_otp(&username, &otp).await?;
+    let clean_token = zeroize::Zeroizing::new(clean_token);
     let store = state.open_store()?;
-    store
-        .set_setting("ddg_email_token", &clean_token)
-        .map_err(|e| format!("保存 DuckDuckGo Token 失败: {e}"))?;
-    store
-        .set_setting("ddg_email_username", &clean_user)
-        .map_err(|e| format!("保存 DuckDuckGo 用户名失败: {e}"))?;
+    ddg_credentials::save(&store, &clean_user, &clean_token)?;
     Ok(DdgConfigDto {
         configured: true,
         username: clean_user,
@@ -2374,10 +2398,7 @@ async fn duckduckgo_verify_otp_cmd(
 async fn duckduckgo_generate_alias_cmd(state: State<'_, AppState>) -> Result<String, String> {
     let token = {
         let store = state.open_store()?;
-        store
-            .get_setting("ddg_email_token")
-            .map_err(|e| format!("读取 DuckDuckGo Token 失败: {e}"))?
-            .unwrap_or_default()
+        ddg_credentials::load(&store)?.ok_or("请先绑定 DuckDuckGo 账号")?
     };
     duckduckgo_generate_alias(&token).await
 }
@@ -3212,12 +3233,18 @@ pub fn run() {
     let early_data_dir = resolve_active_data_dir();
     let _ = std::fs::create_dir_all(&early_data_dir);
     let early_db_path = early_data_dir.join("vault.db");
-    let early_verbose = litewarden_core::store::VaultStore::open(&early_db_path)
-        .ok()
+    let initial_store = litewarden_core::store::VaultStore::open(&early_db_path);
+    network::init(initial_store.as_ref().map_err(|e| e.to_string())
+        .and_then(|s| s.get_setting(network::KEY).map_err(|e| e.to_string())));
+    let migration_failed = initial_store.as_ref().is_ok_and(|store| ddg_credentials::migrate(store).is_err());
+    let early_verbose = initial_store.ok()
         .and_then(|s| s.get_setting("desktop_verbose_logging").ok().flatten())
         .map(|v| v == "true")
         .unwrap_or(false);
     diag_log::init(&early_data_dir, early_verbose);
+    if migration_failed {
+        diag_log::warn("ddg", "令牌加密迁移未完成，将在下次读取时重试");
+    }
     #[cfg(windows)]
     {
         let elevated = platform::windows::window_probe::is_current_process_elevated();
@@ -3748,6 +3775,8 @@ pub fn run() {
             open_log_directory,
             export_diagnostic_report,
             log_frontend_event,
+            network_settings,
+            exposure_range,
             check_app_update,
             download_and_install_update,
             pick_and_preview_import_file,

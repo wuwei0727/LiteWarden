@@ -582,7 +582,7 @@ export function AuthView({
                       autoComplete="current-password"
                       enterKeyHint="done"
                       required
-                      placeholder="仅在本地用于解密密码库，不发送明文"
+                      placeholder="输入主密码"
                       value={masterPassword}
                       onChange={(e) => setMasterPassword(e.target.value)}
                       className="pr-9"
@@ -598,9 +598,22 @@ export function AuthView({
                   </div>
                 </div>
 
+                <p className="text-xs leading-5 text-fg-muted">
+                  主密码在本机处理，不发送明文。
+                  {authMethod === "api_key"
+                    ? "登录会将 Client ID 和 Client Secret 发给所选服务器，请先核对地址。"
+                    : "登录会将邮箱和本机计算的密码验证值发给所选服务器。"}
+                </p>
+                {isSelfHosted && (/^http:/i.test(serverUrl.trim()) || acceptInvalidCerts) && (
+                  <p role="alert" className="text-xs leading-5 text-danger">
+                    {/^http:/i.test(serverUrl.trim())
+                      ? "HTTP 连接未加密，登录凭据可能被截获。建议改用 HTTPS。"
+                      : "已跳过证书校验，无法可靠确认服务器身份。建议使用受信任的证书。"}
+                  </p>
+                )}
                 {isSelfHosted && (
                   <label
-                    title="仅当自建内网 Vaultwarden 使用自签名 HTTPS 证书时勾选；正规证书无需开启"
+                    title="此选项会接受无效证书，无法限定为某一张自签名证书"
                     className="flex items-center gap-2 text-xs text-fg-muted cursor-pointer select-none"
                   >
                     <input
@@ -609,7 +622,7 @@ export function AuthView({
                       onChange={(e) => setAcceptInvalidCerts(e.target.checked)}
                       className="h-3.5 w-3.5 rounded accent-primary"
                     />
-                    允许内网自签名 HTTPS 证书（正规证书勿勾）
+                    跳过 HTTPS 证书校验（含自签名证书，有风险）
                   </label>
                 )}
               </>

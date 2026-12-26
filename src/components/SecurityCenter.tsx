@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useState, useMemo, useEffect, useRef } from "react";
 import {
   ArrowLeft,
@@ -113,7 +114,7 @@ export default function SecurityCenter({ snapshot, onView, onDuplicates }: Props
   }, [detail?.c.id]);
   const [consent, setConsent] = useState(false);
   const [progress, setProgress] = useState("");
-  const [error, setError] = useState(false);
+  const [error, setError] = useState("");
   const [result, setResult] = useState<{ items: VaultSnapshot["ciphers"]; hits: Set<string> }>();
   const hits = result?.items === snapshot.ciphers ? result.hits : undefined;
   const scan = useRef<AbortController | null>(null);
@@ -121,7 +122,7 @@ export default function SecurityCenter({ snapshot, onView, onDuplicates }: Props
     setProgress("");
     setConsent(false);
     setResult(undefined);
-    setError(false);
+    setError("");
     return () => {
       scan.current?.abort();
       scan.current = null;
@@ -138,16 +139,16 @@ export default function SecurityCenter({ snapshot, onView, onDuplicates }: Props
     const task = new AbortController();
     scan.current = task;
     setConsent(false);
-    setError(false);
+    setError("");
     setResult(undefined);
     setProgress("准备查询…");
     try {
       const found = await checkExposure(snapshot.ciphers, task.signal, (i, n) => {
         if (!task.signal.aborted) setProgress("查询中 " + (i + 1) + " / " + n);
-      });
+      }, prefix => invoke<string>("exposure_range", { prefix }));
       if (!task.signal.aborted) setResult({ items: snapshot.ciphers, hits: found });
-    } catch {
-      if (!task.signal.aborted) setError(true);
+    } catch (err) {
+      if (!task.signal.aborted) setError(String(err).includes("联网权限") ? "已禁止泄露检查，请在「关于与更新 → 联网权限」中开启。" : "本次查询未完成，请检查网络后重试。");
     } finally {
       if (scan.current === task) {
         scan.current = null;
@@ -424,12 +425,12 @@ export default function SecurityCenter({ snapshot, onView, onDuplicates }: Props
             {online && (
               <div className="space-y-3 rounded-xl border border-border bg-surface p-4 text-sm">
                 <p>
-                  联网检查默认关闭。仅向 Have I Been Pwned 发送密码 SHA-1 哈希的前 5
+                  只有手动确认后才会联网检查。仅向 Have I Been Pwned 发送密码 SHA-1 哈希的前 5
                   位，在本机比对其余部分。服务方可见你的 IP，不发送账号、网址或完整密码。
                 </p>
                 {error && (
                   <p role="alert" className="text-danger">
-                    本次查询未完成，请检查网络后重试。
+                    {error}
                   </p>
                 )}
                 {progress ? (

@@ -1,3 +1,4 @@
+import { SecretInput } from "@/components/ui/input";
 import { invoke } from "@tauri-apps/api/core";
 import { useState, useEffect } from "react";
 import { ShieldCheck, Archive } from "lucide-react";
@@ -104,17 +105,17 @@ export function BackupPanel({ refresh }: { refresh: string | null }) {
               请妥善保管备份密码，旧文件仍需使用原密码。
             </p>
             <div className="grid gap-2 @min-[480px]/settings:grid-cols-2">
-              <input
-                className={field}
-                type="password"
+              <SecretInput
+                className="h-auto bg-bg py-2 text-xs"
+                label="独立备份密码"
                 autoComplete="new-password"
                 placeholder="独立备份密码，至少 12 位"
                 value={pwd}
                 onChange={(e) => setPwd(e.target.value)}
               />
-              <input
-                className={field}
-                type="password"
+              <SecretInput
+                className="h-auto bg-bg py-2 text-xs"
+                label="确认备份密码"
                 autoComplete="new-password"
                 placeholder="再次输入备份密码"
                 value={repeat}
@@ -129,9 +130,10 @@ export function BackupPanel({ refresh }: { refresh: string | null }) {
           </>
         )}
         <div className="flex flex-wrap gap-2">
-          <input
-            className={field + " flex-1"}
-            type="password"
+          <SecretInput
+            wrapperClassName="flex-1"
+            className="h-auto bg-bg py-2 text-xs"
+            label="确认计划的主密码"
             placeholder="输入主密码确认计划"
             value={master}
             onChange={(e) => setMaster(e.target.value)}
@@ -215,9 +217,10 @@ export function BackupPanel({ refresh }: { refresh: string | null }) {
           <>
             <p className="break-all text-fg-muted">{path}</p>
             <div className="flex flex-wrap gap-2">
-              <input
-                type="password"
-                className={field + " flex-1"}
+              <SecretInput
+                label="恢复备份密码"
+                wrapperClassName="flex-1"
+                className="h-auto bg-bg py-2 text-xs"
                 value={secret}
                 placeholder="备份密码，未单独设置时用导出时的主密码"
                 onChange={(e) => {

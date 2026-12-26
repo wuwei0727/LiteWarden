@@ -16,6 +16,7 @@
   <a href="https://github.com/wuwei0727/LiteWarden/releases">更新历史</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="#登录演示">观看演示</a> ·
+  <a href="#安全与隐私">安全与隐私</a> ·
   <a href="docs/features.md">使用指南</a> ·
   <a href="https://github.com/wuwei0727/LiteWarden/issues/new/choose">反馈问题</a>
 </p>
@@ -63,6 +64,22 @@
 
 没有看到建议？先检查密码库是否已解锁、条目网址是否匹配。按 **Ctrl + Alt + Space** 可以呼出快捷窗口。跨域嵌入页可能被拦截，请直接打开可信登录页。
 
+## 安全与隐私
+
+**开发者能看到我的密码吗？** 按当前源码，LiteWarden 直接连接你选择的 Bitwarden 或 Vaultwarden 服务器，登录和同步不经过开发者的服务器。主密码在本机处理，登录时不发送主密码明文。条目中的密码在本机加密后再同步。
+
+- **登录前核对地址。** 邮箱登录会发送邮箱和密码验证值。API Key 登录会发送 Client ID 和 Client Secret。请信任并核对接收凭据的服务器，使用 HTTPS 并保持证书校验开启。
+- **哪些功能还会联网？** 密码泄露检查需要手动确认。手动检查、使用 DuckDuckGo 邮箱别名或检查更新时，会分别连接对应服务。导出诊断报告只在本机生成文件。
+- **填充前核对网站。** 密码填入后，目标网页或应用就能读取它。明文导出文件也包含可直接读取的密码。
+
+在 **设置与安全 → 关于与更新 → 安全与隐私** 查看当前服务器，分别控制泄露检查、邮箱别名和更新请求，也可以查看或清空最近 100 条本机联网记录。[查看数据流向、源码入口与自查步骤](PRIVACY.md)
+
+### 如何核对安装包？
+
+从同一个 [Release](https://github.com/wuwei0727/LiteWarden/releases) 下载安装包和 `SHA256SUMS.txt`，在下载目录打开 PowerShell，运行 `Get-FileHash .\LiteWarden_Setup.exe -Algorithm SHA256`。将结果与清单中同名文件的 64 位十六进制摘要逐位核对，大小写不限。若不一致，请勿运行。旧版可能没有清单。
+
+应用内更新会核对 GitHub 发布附件的 SHA-256，缺失或不一致时停止自动安装。校验可以发现文件差异，无法独立证明发布者身份。安装器使用自签名证书，请先核实下载来源。
+
 ## 帮助与反馈
 
 先[搜索已有问题](https://github.com/wuwei0727/LiteWarden/issues?q=is%3Aissue)，相同问题可以直接补充复现环境。
@@ -73,7 +90,7 @@
 | 想了解如何配置或使用某项功能 | [使用咨询](https://github.com/wuwei0727/LiteWarden/issues/new?template=02-question.yml) |
 | 希望支持新的使用场景或改进操作 | [功能建议](https://github.com/wuwei0727/LiteWarden/issues/new?template=03-feature.yml) |
 
-在 **设置与安全 → 关于与卸载** 查看应用版本。按 **Win + R**，输入 `winver`，可查看 Windows 版本和 OS 内部版本号。
+在 **设置与安全 → 关于与更新** 查看应用版本。按 **Win + R**，输入 `winver`，可查看 Windows 版本和 OS 内部版本号。
 
 > [!WARNING]
 > Issue 对所有人公开。请用虚构账号复现，遮挡截图中的邮箱、网址和个人信息。不要上传密码库、完整日志、验证码、二维码或令牌，也不要公开可利用的漏洞细节。

@@ -5,6 +5,7 @@ pub mod export;
 pub mod import;
 pub mod matcher;
 pub mod models;
+pub mod network;
 pub mod passkey;
 pub mod password_gen;
 pub mod pin;

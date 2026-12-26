@@ -211,6 +211,14 @@ impl VaultStore {
         Ok(())
     }
 
+    /// Replace related settings atomically and scrub deleted SQLite cells.
+    pub fn update_private_settings(&self, update: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        self.conn.pragma_update(None, "secure_delete", true).map_err(|e| e.to_string())?;
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        update()?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub fn delete_setting(&self, key: &str) -> CoreResult<()> {
         self.conn
             .execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;

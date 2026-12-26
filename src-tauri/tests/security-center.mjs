@@ -44,22 +44,20 @@ test("local checks exclude trash and non-login items without mutations", () => {
 test("HIBP query groups prefixes and ignores padding", async (t) => {
   const hash = "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8";
   let count = 0;
-  const request = t.mock.method(globalThis, "fetch", async (url, opts) => {
-    assert.equal(url, "https://api.pwnedpasswords.com/range/" + hash.slice(0, 5));
-    assert.equal(opts.headers["Add-Padding"], "true");
-    assert.equal(opts.credentials, "omit");
-    return new Response(hash.slice(5) + ":" + (++count === 1 ? "0" : "2"));
+  const request = t.mock.fn(async (prefix) => {
+    assert.equal(prefix, hash.slice(0, 5));
+    return hash.slice(5) + ":" + (++count === 1 ? "0" : "2");
   });
-  const run = () => checkExposure(items, new AbortController().signal, () => {});
+  const run = () => checkExposure(items, new AbortController().signal, () => {}, request);
   assert.equal((await run()).size, 0);
   assert.deepEqual([...(await run())], ["1", "2"]);
   assert.equal(request.mock.callCount(), 2);
 });
 test("failed and cancelled checks never report a clean result", async (t) => {
-  const request = t.mock.method(globalThis, "fetch", async () => new Response("invalid"));
-  await assert.rejects(checkExposure(items, AbortSignal.abort(), () => {}));
+  const request = t.mock.fn(async () => "invalid");
+  await assert.rejects(checkExposure(items, AbortSignal.abort(), () => {}, request));
   assert.equal(request.mock.callCount(), 0);
-  await assert.rejects(checkExposure(items, new AbortController().signal, () => {}));
+  await assert.rejects(checkExposure(items, new AbortController().signal, () => {}, request));
 });
 test("directory boundaries, excluded URIs and saved factors", () => {
   const site = { ...entry, uris: ["https://login.github.com/auth"] };
