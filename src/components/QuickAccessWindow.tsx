@@ -641,6 +641,8 @@ export function QuickAccessWindow() {
     ++contextRequest.current;
     setCtx(null);
     setUnlockSecret("");
+    setQuery("");
+    setError(null);
     itemRefs.current = [];
   }, [idle, draft, editingCipher, busy, reviewId, ctx]);
 

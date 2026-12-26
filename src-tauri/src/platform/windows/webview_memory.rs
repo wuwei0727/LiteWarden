@@ -100,13 +100,29 @@ pub fn wake(window: &WebviewWindow) {
     apply(window, ticket, false);
 }
 
+fn idle_delay(label: &str) -> std::time::Duration {
+    std::time::Duration::from_secs(match label {
+        "quick-access" | "login-save" => 4,
+        "autofill-popup" => 6,
+        _ => 12,
+    })
+}
+
+#[test]
+fn release_hidden_transient_windows_before_main() {
+    for label in ["quick-access", "login-save", "autofill-popup"] {
+        assert!(idle_delay(label) < idle_delay("main"));
+    }
+}
+
 pub fn defer(window: &WebviewWindow) {
+    let delay = idle_delay(window.label());
     let cancel = idle_task(window.label()).replace();
     let counter = revision(window.label());
     let ticket = counter.fetch_add(1, Ordering::AcqRel) + 1;
     let w = window.clone();
     tauri::async_runtime::spawn(async move {
-        if tokio::time::timeout(std::time::Duration::from_secs(12), cancel).await.is_ok() { return; }
+        if tokio::time::timeout(delay, cancel).await.is_ok() { return; }
         if current(counter, ticket) {
             apply(&w, ticket, true);
         }

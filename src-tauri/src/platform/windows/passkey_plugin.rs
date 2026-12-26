@@ -330,10 +330,30 @@ pub(super) fn log_plugin_event(msg: &str) {
 
 /// 若密码库当前处于锁定状态，自动拉起 LiteWarden 主窗口供用户解锁；
 /// 返回 `Ok(true)` 表示本次刚刚通过主窗口完成解锁（可跳过二次 Windows Hello PIN），`Ok(false)` 表示原本已解锁
+fn check_unlock_wait(tx: Option<GUID>, expired: bool) -> Result<(), HRESULT> {
+    if tx.is_some_and(cancelled) { return Err(HRESULT_CANCELLED); }
+    if expired { return Err(HRESULT_TIMEOUT); }
+    Ok(())
+}
+
+#[test]
+fn passkey_wait_distinguishes_timeout_and_cancellation() {
+    let tx = GUID::from_u128(12345);
+    let lock = ACTIVE_CANCEL_TX.get_or_init(|| Mutex::new(None));
+    let old = lock.lock().unwrap().replace(tx);
+    let result = check_unlock_wait(Some(tx), true);
+    *lock.lock().unwrap() = old;
+    assert_eq!(result, Err(HRESULT_CANCELLED));
+    assert_eq!(check_unlock_wait(None, true), Err(HRESULT_TIMEOUT));
+    assert!(check_unlock_wait(None, false).is_ok());
+}
+
 fn ensure_vault_unlocked_for_plugin(
+    tx: Option<GUID>,
     app: &tauri::AppHandle,
     timeout: std::time::Duration,
 ) -> Result<bool, HRESULT> {
+    check_unlock_wait(tx, false)?;
     let state = app.state::<AppState>();
     if tauri::async_runtime::block_on(is_vault_unlocked(state.inner())) {
         return Ok(false);
@@ -352,6 +372,7 @@ fn ensure_vault_unlocked_for_plugin(
     let started = std::time::Instant::now();
     while started.elapsed() < timeout {
         std::thread::sleep(std::time::Duration::from_millis(200));
+        check_unlock_wait(tx, started.elapsed() >= timeout)?;
         if tauri::async_runtime::block_on(is_vault_unlocked(state.inner())) {
             log_plugin_event("Vault unlocked by user; resuming plugin operation");
             let app_hide = app.clone();
@@ -1428,7 +1449,7 @@ unsafe extern "system" fn com_get_assertion(
         if cancelled(req.transactionId) { return HRESULT_CANCELLED; }
 
         // 若密码库未解锁，先自动拉起主窗口等待用户解锁，再继续签名
-        let (just_unlocked, skip_uv) = match resolve_unlock_and_skip_uv(std::time::Duration::from_secs(90)) {
+        let (just_unlocked, skip_uv) = match resolve_unlock_and_skip_uv(req.transactionId, std::time::Duration::from_secs(90)) {
             Ok(v) => v,
             Err(unlock_hr) => {
                 log_plugin_event(&format!("GetAssertion 解锁失败 hr=0x{:08X}", unlock_hr.0 as u32));
@@ -1586,13 +1607,14 @@ unsafe extern "system" fn com_make_credential(
         };
         free_dec_fn(decoded);
 
+        if cancelled(req.transactionId) { return HRESULT_CANCELLED; }
         let (just_unlocked, skip_uv) =
-            match resolve_unlock_and_skip_uv(std::time::Duration::from_secs(90)) {
+            match resolve_unlock_and_skip_uv(req.transactionId, std::time::Duration::from_secs(90)) {
                 Ok(v) => v,
                 Err(unlock_hr) => return unlock_hr,
             };
 
-        // 若用户刚刚通过主窗口输入密码/PIN 完成解锁，或开启了「已解锁跳过二次确认」，则不再重复弹出 Windows Hello PIN
+        if cancelled(req.transactionId) { return HRESULT_CANCELLED; }
         if !just_unlocked && !skip_uv {
             let hint = format!("在 LiteWarden 中为 {rp_id} 创建通行密钥");
             if let Err(uv_hr) =
@@ -1606,6 +1628,7 @@ unsafe extern "system" fn com_make_credential(
             }
         }
 
+        if cancelled(req.transactionId) { return HRESULT_CANCELLED; }
         let (mut auth_data, mut att_obj, mut cred_id) = match resolve_create_passkey(
             rp_id.clone(),
             rp_name,
@@ -1830,7 +1853,7 @@ fn unlock_result(reply: Result<BridgeResponse, String>) -> Result<(bool, bool), 
     }
 }
 
-fn resolve_unlock_and_skip_uv(timeout: std::time::Duration) -> Result<(bool, bool), HRESULT> {
+fn resolve_unlock_and_skip_uv(tx: GUID, timeout: std::time::Duration) -> Result<(bool, bool), HRESULT> {
     if PROXY_MODE.load(Ordering::SeqCst) {
         return unlock_result(call_bridge(&BridgeRequest::EnsureUnlocked {
             timeout_secs: timeout.as_secs(),
@@ -1840,7 +1863,7 @@ fn resolve_unlock_and_skip_uv(timeout: std::time::Duration) -> Result<(bool, boo
     let Some(app) = APP_HANDLE.get() else {
         return Err(HRESULT_NOT_READY);
     };
-    let just_unlocked = ensure_vault_unlocked_for_plugin(app, timeout)?;
+    let just_unlocked = ensure_vault_unlocked_for_plugin(Some(tx), app, timeout)?;
     Ok((just_unlocked, get_skip_uv_when_unlocked()))
 }
 
@@ -1998,7 +2021,7 @@ pub fn start_passkey_bridge_server(app: tauri::AppHandle) {
             }
         }
         BridgeRequest::EnsureUnlocked { timeout_secs } => {
-            match ensure_vault_unlocked_for_plugin(&app, std::time::Duration::from_secs(timeout_secs)) {
+            match ensure_vault_unlocked_for_plugin(None, &app, std::time::Duration::from_secs(timeout_secs)) {
                 Ok(just_unlocked) => BridgeResponse::Unlocked {
                     ok: true,
                     just_unlocked,

@@ -94,8 +94,8 @@ function ReviewPanel({ id, done, resume, pause }: {
         setMatches(rows);
         const saved = resumeChoice.current;
         resumeChoice.current = undefined;
-        setChoice(saved === "new" || rows.some(m => m.id === saved && m.revision)
-          ? saved! : rows.length === 1 && rows[0].revision ? rows[0].id : rows.length ? "" : "new");
+        // 暂停期间条目版本可能变化。只恢复“另存”，更新必须重新确认。
+        setChoice(saved === "new" || !rows.length ? "new" : "");
       }).catch(e => { if (live) setError(String(e)); });
     }, 140);
     return () => { live = false; clearTimeout(timer); };
@@ -243,7 +243,7 @@ function ReviewPanel({ id, done, resume, pause }: {
         </div>
       </fieldset>}
       {!!matches?.length && <select aria-label="保存方式" disabled={busy} className={control} value={choice} onChange={e => setChoice(e.target.value)}>
-        <option value="" disabled>发现相同账号，请选择条目</option>
+        <option value="" disabled>请核对登录或改密是否成功，再选择更新或另存</option>
         {matches.map(m => <option key={m.id} value={m.id} disabled={!m.revision}>更新 · {m.name} · {review.folders.find(f => f.id === m.folderId)?.name || "未分组"}</option>)}
         <option value="new">另存为新条目</option>
       </select>}

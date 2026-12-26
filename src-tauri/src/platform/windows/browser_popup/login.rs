@@ -409,6 +409,7 @@ impl Login {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Progress {
     Form,
+    Rejected,
     AwaitChallenge(Instant),
     Verification,
     Ready,
@@ -436,9 +437,11 @@ impl Progress {
                 }
                 return false;
             }
-            Present | Replacement | Invalid => Self::Form,
+            Invalid => Self::Rejected,
+            Present | Replacement => Self::Form,
             Verification => Self::Verification,
             Gone => match *self {
+                Self::Rejected => return false,
                 Self::Form | Self::Verification => Self::AwaitChallenge(now),
                 Self::AwaitChallenge(at) if now.duration_since(at) < Duration::from_millis(1800) => {
                     return false;
@@ -587,7 +590,14 @@ mod tests {
     #[test]
     fn rejected_login_and_return_to_form_reset_ready_state() {
         let now = Instant::now();
-        for status in [Invalid, Present, Replacement] {
+        let mut failed = Progress::Ready;
+        for status in [Invalid, Pending, Gone, Gone] {
+            assert!(!failed.observe(status, now + Duration::from_secs(5)));
+        }
+        assert!(!failed.observe(Present, now + Duration::from_secs(6)));
+        assert!(!failed.observe(Gone, now + Duration::from_secs(7)));
+        assert!(failed.observe(Gone, now + Duration::from_secs(9)));
+        for status in [Present, Replacement] {
             let mut p = Progress::Ready;
             assert!(!p.observe(status, now));
             assert!(!p.observe(Gone, now));

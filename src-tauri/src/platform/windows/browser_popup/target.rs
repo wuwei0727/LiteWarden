@@ -662,6 +662,13 @@ fn document_edits(
 }
 
 fn controls(uia: &IUIAutomation, doc: &IUIAutomationElement, kind: UIA_CONTROLTYPE_ID) -> Option<Vec<IUIAutomationElement>> {
+    bounded_controls(uia, doc, kind, 32, None)
+}
+
+fn bounded_controls(
+    uia: &IUIAutomation, doc: &IUIAutomationElement, kind: UIA_CONTROLTYPE_ID,
+    limit: i32, form: Option<&IUIAutomationElement>,
+) -> Option<Vec<IUIAutomationElement>> {
     unsafe {
         let edit = uia
             .CreatePropertyCondition(
@@ -671,8 +678,10 @@ fn controls(uia: &IUIAutomation, doc: &IUIAutomationElement, kind: UIA_CONTROLTY
             .ok()?;
         let edits = doc.FindAll(TreeScope_Descendants, &edit).ok()?;
         let count = edits.Length().ok()?;
-        if count > 32 {
-            return None;
+        if count > limit {
+            // 仅在超出文档预算时缩小到明确的表单，读取错误不回退。
+            probe::check().ok()?;
+            return controls(uia, form?, kind);
         }
         (0..count).map(|i| edits.GetElement(i).ok()).collect()
     }
@@ -1170,10 +1179,10 @@ impl Target {
     }
 
     // 有些浏览器对 IsPassword 条件查询返回空结果，改为逐个核对可见编辑框。
-    fn visible_edits(&self, uia: &IUIAutomation, scope: &IUIAutomationElement) -> Option<Vec<IUIAutomationElement>> {
+    fn visible_edits(&self, uia: &IUIAutomation, form: Option<&IUIAutomationElement>) -> Option<Vec<IUIAutomationElement>> {
         unsafe {
             let mut visible = Vec::new();
-            for input in document_edits(uia, scope)? {
+            for input in bounded_controls(uia, &self.docs[0], UIA_EditControlTypeId, 96, form)? {
                 probe::check().ok()?;
                 if input.CurrentIsOffscreen().ok()?.as_bool()
                     || !input.CurrentIsEnabled().ok()?.as_bool()

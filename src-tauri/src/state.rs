@@ -1506,6 +1506,19 @@ async fn prepare_write_for_draft(state: &AppState, draft: Option<&str>) -> Resul
     })
 }
 
+async fn validate_pending_write(state: &AppState, ctx: &AuthedWriteCtx) -> Result<(), String> {
+    let guard = state.session.lock().await;
+    let session = guard.as_ref().filter(|s| s.session_id == ctx.session_id)
+        .ok_or("解锁会话已变化，未发送保存请求")?;
+    if ctx.registration.as_ref().is_some_and(|id| !session.registrations.iter().any(|d| &d.id == id)) {
+        return Err("草稿已失效，未发送保存请求".into());
+    }
+    if session.meta.synced_at != ctx.meta.synced_at {
+        return Err("本地密码库已变化，请重新核对后保存".into());
+    }
+    Ok(())
+}
+
 async fn refresh_write_token(ctx: &mut AuthedWriteCtx) -> Result<(), String> {
     let refreshed = acquire_fresh_token(
         &ctx.client,
@@ -1538,7 +1551,7 @@ async fn commit_raw_sync_mutation(
 ) -> Result<VaultSnapshot, String> {
     let synced_at = chrono::Utc::now().to_rfc3339();
     let mut new_meta = ctx.meta;
-    new_meta.synced_at = Some(synced_at.clone());
+    let base_sync = new_meta.synced_at.replace(synced_at.clone());
 
     let raw_sync_json = serde_json::to_string(&raw_sync).map_err(|e| e.to_string())?;
     let snapshot =
@@ -1549,6 +1562,9 @@ async fn commit_raw_sync_mutation(
     let mut guard = state.session.lock().await;
     if guard.as_ref().map(|s| s.session_id) != Some(ctx.session_id) {
         return Err("解锁会话已变化，请重新同步确认结果".into());
+    }
+    if guard.as_ref().is_some_and(|s| s.meta.synced_at != base_sync) {
+        return Err("请求已发出，但本地库已更新。请先同步确认结果，避免重复保存。".into());
     }
     if let Some(id) = &ctx.registration
         && !guard.as_ref().is_some_and(|s| s.registrations.iter().any(|d| &d.id == id))
@@ -1584,10 +1600,12 @@ pub async fn create_for_draft(
     let mut ctx = prepare_write_for_draft(state, draft).await?;
     let payload = encrypt_cipher_for_create(&input, &ctx.user_key).map_err(|e| e.to_string())?;
 
+    validate_pending_write(state, &ctx).await?;
     let created = match ctx.client.create_cipher(&ctx.access_token, &payload).await {
         Ok(c) => c,
         Err(CoreError::ApiError { status: 401, .. }) => {
             refresh_write_token(&mut ctx).await?;
+            validate_pending_write(state, &ctx).await?;
             ctx.client
                 .create_cipher(&ctx.access_token, &payload)
                 .await
@@ -1755,6 +1773,22 @@ fn two_clients_require_a_refresh_before_resubmitting_an_edit() {
     assert!(save(&mut remote, refreshed.0, ("v4", "late retry")).is_err());
 }
 
+fn update_error(error: CoreError) -> String {
+    match error {
+        CoreError::ApiError { status: 409 | 412, .. } =>
+            "云端条目已变化，保存冲突。请保留输入，同步并重新打开条目后再保存。".into(),
+        other => other.to_string(),
+    }
+}
+
+#[test]
+fn update_conflicts_do_not_echo_server_content() {
+    for status in [409, 412] {
+        let message = update_error(CoreError::ApiError { status, message: "server-detail".into() });
+        assert!(message.contains("保存冲突") && !message.contains("server-detail"));
+    }
+}
+
 pub async fn perform_update_cipher(
     state: &AppState,
     cipher_id: String,
@@ -1792,6 +1826,7 @@ pub async fn perform_update_cipher(
     }
     let req_body = build_cipher_update_request(&encrypted);
 
+    validate_pending_write(state, &ctx).await?;
     let updated = match ctx
         .client
         .update_cipher(&ctx.access_token, &cipher_id, &req_body)
@@ -1800,12 +1835,13 @@ pub async fn perform_update_cipher(
         Ok(c) => c,
         Err(CoreError::ApiError { status: 401, .. }) => {
             refresh_write_token(&mut ctx).await?;
+            validate_pending_write(state, &ctx).await?;
             ctx.client
                 .update_cipher(&ctx.access_token, &cipher_id, &req_body)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(update_error)?
         }
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(update_error(e)),
     };
 
     if let Some(pos) = raw_sync.ciphers.iter().position(|c| c.id == cipher_id) {

@@ -516,8 +516,7 @@ impl Target {
         let scope = form(uia, &self.field);
         let mut edits = Vec::new();
         // Chrome 从 form 节点枚举时可能漏掉账号框。从文档枚举，仍逐项核对文档和最近的 form。
-        let root = &self.docs[0];
-        for input in self.visible_edits(uia, root)? {
+        for input in self.visible_edits(uia, scope.as_ref())? {
             probe::check().ok()?;
             if self.same_documents(uia, &input)
                 && match (&scope, form(uia, &input)) {
