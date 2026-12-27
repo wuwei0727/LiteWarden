@@ -100,12 +100,16 @@ jobs:
           if ((Get-Content downloads/SHA256SUMS.txt -Raw).Trim() -ne "$hash  LiteWarden_Setup.exe") { throw 'Artifact mismatch' }
           $ref = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:GITHUB_REF_NAME" | ConvertFrom-Json
           if ($LASTEXITCODE) { throw 'Unable to verify release ref' }
-          $notes = '--generate-notes'
+          $notes = @('--generate-notes')
           $target = $ref.object.sha
           if ($ref.object.type -eq 'tag') {
             $tag = gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$target" | ConvertFrom-Json
+            if ($LASTEXITCODE) { throw 'Unable to read annotated tag' }
             $target = $tag.object.sha
-            $notes = '--notes-from-tag'
+            if (-not [string]::IsNullOrWhiteSpace($tag.message)) {
+              $tag.message | Set-Content -LiteralPath release-notes.md -Encoding utf8
+              $notes = @('--notes-file', 'release-notes.md')
+            }
           }
           if ($target -ne $env:GITHUB_SHA) { throw 'Tag moved during build' }
-          gh release create $env:GITHUB_REF_NAME downloads/LiteWarden_Setup.exe downloads/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag $notes --title "LiteWarden $env:GITHUB_REF_NAME"
+          gh release create $env:GITHUB_REF_NAME downloads/LiteWarden_Setup.exe downloads/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag @notes --title "LiteWarden $env:GITHUB_REF_NAME"
