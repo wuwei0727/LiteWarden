@@ -8,6 +8,9 @@ use windows::Win32::System::Registry::{
 use windows::core::w;
 
 const RUN_SUBKEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+#[cfg(debug_assertions)]
+const VALUE_NAME: windows::core::PCWSTR = w!("LiteWardenDev");
+#[cfg(not(debug_assertions))]
 const VALUE_NAME: windows::core::PCWSTR = w!("LiteWarden");
 
 /// 查询当前用户是否已配置开机静默自启（HKCU\...\Run）

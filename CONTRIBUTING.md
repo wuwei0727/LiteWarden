@@ -34,3 +34,19 @@ pnpm build
 # 打包并原地升级安装到本机（生成单文件安装包 packaging/win11-passkey/out/LiteWarden_Setup.exe）
 .\packaging\win11-passkey\build-msix.ps1 -Build -Install
 ```
+
+## Windows 测试构建与正式发布
+
+[Windows installer 工作流](.github/workflows/windows-installer.yml) 在推送到 main 时自动生成测试包。手动运行时请选择 main。测试包使用临时证书，保留 7 天，仅供隔离环境测试，不能用于正式升级。
+
+正式发布使用与源码版本一致的 `vX.Y.Z` 标签。请先确保 main 已同步、工作区干净且发布工作流已合并。以下命令仅在确定正式发版时运行，版本号为示例。
+
+```powershell
+.\packaging\release.ps1 -Version 0.1.7 -Notes "改进安装和升级体验"
+```
+
+脚本运行检查，提交版本文件，并一次性推送 main 和版本标签。也可以提前提交版本文件，再推送相同版本的标签。工作流核对提交、版本和签名指纹后，自动发布 `LiteWarden_Setup.exe` 与 `SHA256SUMS.txt`。使用附注标签时读取标签说明，轻量标签使用自动发布说明。
+
+- GitHub Actions 使用仓库密钥 `LITEWARDEN_PFX_BASE64` 和 `LITEWARDEN_PFX_PASSWORD`。仅正式版本标签的签名步骤读取它们，密钥缺失或指纹不匹配时停止发版。限制可推送标签和修改工作流的人员，切勿把密钥文件提交到仓库。
+- Setup、MSIX 和包内程序共用同一签名证书。更换证书时需同步更新工作流的预期指纹和签名密钥，在独立 Windows 环境验证升级后再发布。
+- 正式版保留原有管理员任务；调试版使用 LiteWardenDevAdminLaunch 和 LiteWardenDevAdminAutostart。更新旧开发版后再使用管理员启动，避免旧程序仍写入正式版任务。

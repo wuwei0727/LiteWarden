@@ -833,9 +833,8 @@ async fn download_and_install_update(
     {
         return Err("无效的安装包文件名".into());
     }
-    let lower_name = trimmed_name.to_ascii_lowercase();
-    if !lower_name.ends_with(".msix") && !lower_name.ends_with(".exe") {
-        return Err("不支持的安装包格式".into());
+    if !trimmed_name.eq_ignore_ascii_case("LiteWarden_Setup.exe") {
+        return Err("更新仅支持官方单文件安装器".into());
     }
 
     // Never trust a digest, path or file name supplied by the webview alone.
@@ -916,18 +915,11 @@ async fn download_and_install_update(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let current_pid = std::process::id();
         let escaped_path = dest_path.to_string_lossy().replace('\'', "''");
-        let is_msix = lower_name.ends_with(".msix");
 
         let escaped_log = diag_log::update_log_path()
             .to_string_lossy()
             .replace('\'', "''");
         let escaped_name = trimmed_name.replace('\'', "''");
-        let install_step = if is_msix {
-            "Add-AppxPackage -Path $pkgPath -ForceApplicationShutdown"
-        } else {
-            "Start-Process -FilePath $pkgPath -Wait"
-        };
-
         // 安装失败兜底：无论成功与否都重新拉起已安装的 LiteWarden（失败时即为旧版本），
         // 并把每一步结果写入 logs/litewarden-update.log，便于诊断报告收集
         let ps_script = r#"
@@ -946,7 +938,8 @@ $ok = $false
 try {
   W 'installing __NAME__'
   if ((Get-FileHash -LiteralPath $pkgPath -Algorithm SHA256 -ErrorAction Stop).Hash -ne '__DIGEST__') { throw 'SHA-256 mismatch' }
-  __INSTALL__
+  $installer = Start-Process -FilePath $pkgPath -ArgumentList '--update' -Verb RunAs -PassThru -Wait
+  if (!$installer -or $installer.ExitCode -ne 0) { throw 'Setup failed or was cancelled' }
   $ok = $true
   W 'install succeeded'
 } catch {
@@ -969,8 +962,7 @@ if ($ok) { Remove-Item -LiteralPath $pkgPath -Force -ErrorAction SilentlyContinu
         .replace("__PATH__", &escaped_path)
         .replace("__PID__", &current_pid.to_string())
         .replace("__NAME__", &escaped_name)
-        .replace("__DIGEST__", &digest)
-        .replace("__INSTALL__", install_step);
+        .replace("__DIGEST__", &digest);
 
         let utf16_bytes: Vec<u8> = ps_script
             .encode_utf16()
@@ -1308,6 +1300,11 @@ fn set_sync_settings(
     Ok(dto)
 }
 
+#[cfg(windows)]
+const ADMIN_PREFERENCE: &str = if cfg!(debug_assertions) { "dev_run_as_admin" } else { "desktop_run_as_admin" };
+#[cfg(windows)]
+const ADMIN_AUTOSTART: &str = if cfg!(debug_assertions) { "dev_autostart_admin" } else { "desktop_autostart_admin" };
+
 #[tauri::command]
 fn get_desktop_behavior(state: State<'_, AppState>) -> DesktopBehaviorDto {
     #[cfg(windows)]
@@ -1315,7 +1312,7 @@ fn get_desktop_behavior(state: State<'_, AppState>) -> DesktopBehaviorDto {
         || state
             .open_store()
             .ok()
-            .and_then(|s| s.get_setting("desktop_autostart_admin").ok().flatten())
+            .and_then(|s| s.get_setting(ADMIN_AUTOSTART).ok().flatten())
             .map(|v| v == "true")
             .unwrap_or(false)
             && platform::windows::admin_task::is_admin_task_installed();
@@ -1342,21 +1339,21 @@ fn set_desktop_behavior(
             let prefer_admin = state
                 .open_store()
                 .ok()
-                .and_then(|s| s.get_setting("desktop_run_as_admin").ok().flatten())
+                .and_then(|s| s.get_setting(ADMIN_PREFERENCE).ok().flatten())
                 .map(|s| s == "true")
                 .unwrap_or(false);
             if prefer_admin && platform::windows::admin_task::is_admin_task_installed() {
                 platform::windows::admin_task::install_admin_tasks(v)?;
                 if let Ok(store) = state.open_store() {
                     let _ = store.set_setting(
-                        "desktop_autostart_admin",
+                        ADMIN_AUTOSTART,
                         if v { "true" } else { "false" },
                     );
                 }
             } else {
                 platform::windows::autostart::set_autostart_enabled(v)?;
                 if let Ok(store) = state.open_store() {
-                    let _ = store.set_setting("desktop_autostart_admin", "false");
+                    let _ = store.set_setting(ADMIN_AUTOSTART, "false");
                 }
             }
         }
@@ -2499,7 +2496,7 @@ fn get_admin_privilege_status(state: State<'_, AppState>) -> AdminPrivilegeStatu
         let prefer_admin = state
             .open_store()
             .ok()
-            .and_then(|s| s.get_setting("desktop_run_as_admin").ok().flatten())
+            .and_then(|s| s.get_setting(ADMIN_PREFERENCE).ok().flatten())
             .map(|v| v == "true")
             .unwrap_or(false);
         AdminPrivilegeStatusDto {
@@ -2531,7 +2528,7 @@ fn set_admin_privilege_mode(
         let store = state.open_store()?;
         let normal_autostart = platform::windows::autostart::is_autostart_enabled();
         let admin_autostart = store
-            .get_setting("desktop_autostart_admin")
+            .get_setting(ADMIN_AUTOSTART)
             .ok()
             .flatten()
             .map(|v| v == "true")
@@ -2541,10 +2538,10 @@ fn set_admin_privilege_mode(
         if enabled {
             platform::windows::admin_task::install_admin_tasks(want_autostart)?;
             store
-                .set_setting("desktop_run_as_admin", "true")
+                .set_setting(ADMIN_PREFERENCE, "true")
                 .map_err(|e| format!("保存管理员模式配置失败: {e}"))?;
             if want_autostart {
-                let _ = store.set_setting("desktop_autostart_admin", "true");
+                let _ = store.set_setting(ADMIN_AUTOSTART, "true");
             }
             if relaunch_now.unwrap_or(false)
                 && !platform::windows::window_probe::is_current_process_elevated()
@@ -2560,9 +2557,9 @@ fn set_admin_privilege_mode(
             }
         } else {
             store
-                .set_setting("desktop_run_as_admin", "false")
+                .set_setting(ADMIN_PREFERENCE, "false")
                 .map_err(|e| format!("保存管理员模式配置失败: {e}"))?;
-            let _ = store.set_setting("desktop_autostart_admin", "false");
+            let _ = store.set_setting(ADMIN_AUTOSTART, "false");
             platform::windows::admin_task::remove_admin_tasks(want_autostart)?;
         }
 
@@ -3280,12 +3277,12 @@ pub fn run() {
             let early_store = litewarden_core::store::VaultStore::open(&early_db_path).ok();
             let prefer_admin = early_store
                 .as_ref()
-                .and_then(|s| s.get_setting("desktop_run_as_admin").ok().flatten())
+                .and_then(|s| s.get_setting(ADMIN_PREFERENCE).ok().flatten())
                 .map(|v| v == "true")
                 .unwrap_or(false);
             let admin_autostart = early_store
                 .as_ref()
-                .and_then(|s| s.get_setting("desktop_autostart_admin").ok().flatten())
+                .and_then(|s| s.get_setting(ADMIN_AUTOSTART).ok().flatten())
                 .map(|v| v == "true")
                 .unwrap_or(false);
             if prefer_admin {
@@ -3331,7 +3328,7 @@ pub fn run() {
                     .state::<AppState>()
                     .open_store()
                     .ok()
-                    .and_then(|s| s.get_setting("desktop_autostart_admin").ok().flatten())
+                    .and_then(|s| s.get_setting(ADMIN_AUTOSTART).ok().flatten())
                     .map(|v| v == "true")
                     .unwrap_or(false);
                 platform::windows::admin_task::sync_admin_task_exe_if_elevated(admin_autostart);
@@ -3498,7 +3495,7 @@ pub fn run() {
                     && !is_passkey_plugin
                 {
                     // 管理员权限主进程不注册高权限 COM，改为启动安全命名管道服务；
-                    // 浏览器请求 Passkey 时由系统按需拉起普通权限 --passkey-plugin 代理转发。
+                    // 浏览器请求 Passkey 时由系统按需拉起 --passkey-plugin 代理转发。
                     platform::windows::passkey_plugin::start_passkey_bridge_server(
                         app.handle().clone(),
                     );

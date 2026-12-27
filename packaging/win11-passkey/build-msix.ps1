@@ -71,12 +71,15 @@ Save-ResizedPng $SourceIcon (Join-Path $AssetsDir "Square44x44Logo.png") 44
 Save-ResizedPng $SourceIcon (Join-Path $AssetsDir "Square150x150Logo.png") 150
 Save-ResizedPng $SourceIcon (Join-Path $AssetsDir "StoreLogo.png") 50
 
-# 2. Ensure self-signed cert exists and is trusted in LocalMachine\Root
+# 2. Select the signing certificate; never substitute a different key for a release.
 $Subject = "CN=LiteWarden SelfSigned"
 $Cert = Get-ChildItem Cert:\CurrentUser\My |
-  Where-Object { $_.Subject -eq $Subject -and $_.NotAfter -gt (Get-Date).AddDays(30) } |
+  Where-Object { $_.HasPrivateKey -and $_.Subject -eq $Subject -and $_.NotAfter -gt (Get-Date).AddDays(30) -and
+    (!$env:LITEWARDEN_SIGNING_THUMBPRINT -or $_.Thumbprint -eq $env:LITEWARDEN_SIGNING_THUMBPRINT) } |
+  Sort-Object NotAfter -Descending |
   Select-Object -First 1
 
+if (!$Cert -and $env:LITEWARDEN_SIGNING_THUMBPRINT) { throw "Required signing key unavailable or expiring" }
 if (-not $Cert) {
   Write-Host "Creating self-signed certificate ($Subject)..." -ForegroundColor Cyan
   $Cert = New-SelfSignedCertificate `
@@ -94,14 +97,10 @@ New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 $CerPath = Join-Path $BuildDir "LiteWardenSelfSigned.cer"
 Export-Certificate -Cert $Cert -FilePath $CerPath -Force | Out-Null
 
-$LocalRootExists = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
-  Where-Object { $_.Thumbprint -eq $Cert.Thumbprint }
-if ($Install -and -not $LocalRootExists) {
-  Write-Host "Requesting UAC elevation to trust certificate in LocalMachine\Root..." -ForegroundColor Yellow
-  $proc = Start-Process -FilePath "certutil.exe" -ArgumentList "-addstore", "Root", "`"$CerPath`"" -Verb RunAs -Wait -PassThru
-  if ($proc.ExitCode -ne 0) {
-    throw "Failed to import certificate into LocalMachine\Root (exit code: $($proc.ExitCode))."
-  }
+$InstallScript = Join-Path $ScriptDir 'install-package.ps1'
+# GitHub-hosted runners are disposable. They need explicit trust for SignTool /pa.
+if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+  Import-Certificate -FilePath $CerPath -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
 }
 
 # 3. Stage full MSIX payload (manifest without AllowExternalContent + litewarden.exe + Assets)
@@ -132,8 +131,7 @@ $StagedExe = Join-Path $StageDir "litewarden.exe"
 Copy-Item $ReleaseExe $StagedExe
 & $SignTool sign /fd SHA256 /sha1 $Cert.Thumbprint $StagedExe | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "Failed to sign the packaged LiteWarden executable" }
-& $SignTool verify /pa $StagedExe | Out-Host
-if ($LASTEXITCODE -ne 0) { throw "Failed to verify the packaged LiteWarden executable" }
+
 
 # 4. Pack and sign full MSIX
 $MsixOut = Join-Path $BuildDir "LiteWarden_${AppBaseVersion}_x64.msix"
@@ -163,6 +161,7 @@ if (Test-Path $Csc) {
     "/out:$SetupOut",
     "/win32manifest:$SetupManifest",
     "/resource:$CerPath,LiteWarden.cer",
+    "/resource:$InstallScript,Install.ps1",
     "/resource:$MsixOut,LiteWarden.msix",
     "/reference:System.Drawing.dll",
     "/reference:System.Windows.Forms.dll",
@@ -176,6 +175,18 @@ if (Test-Path $Csc) {
 } else {
   throw "Cannot build Setup without csc.exe"
 }
+
+& $SignTool sign /fd SHA256 /sha1 $Cert.Thumbprint $SetupOut | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "Setup signing failed" }
+function Test-LiteWardenArtifacts {
+  foreach ($file in @($StagedExe, $MsixOut, $SetupOut)) {
+    & $SignTool verify /pa $file | Out-Host
+    if ($LASTEXITCODE -ne 0 -or (Get-AuthenticodeSignature -LiteralPath $file).SignerCertificate.Thumbprint -ne $Cert.Thumbprint) {
+      throw "Signature verification failed: $file"
+    }
+  }
+}
+if (!$Install) { Test-LiteWardenArtifacts }
 
 # Hash the final, signed payloads and the finished installer.
 $Checksums = Join-Path $BuildDir "SHA256SUMS.txt"
@@ -195,11 +206,24 @@ Write-Host "Verified SHA-256: $Checksums"
 
 if ($Install) {
   Write-Host "Installing / upgrading $MsixOut ..." -ForegroundColor Cyan
-  try {
-    Add-AppxPackage -Path $MsixOut -ForceApplicationShutdown -ErrorAction Stop
-  } catch {
-    throw "In-place upgrade failed. Keeping the installed package. $_"
+  $CertificateBase64 = [Convert]::ToBase64String($Cert.RawData)
+  $ExpectedHash = (Get-FileHash -LiteralPath $MsixOut -Algorithm SHA256).Hash
+  $PackagePath = $MsixOut
+  $SetupPath = $SetupOut
+  $prefix = foreach ($var in 'CertificateBase64','ExpectedHash','PackagePath','SetupPath') {
+    '$' + $var + "='" + (Get-Variable -Name $var -ValueOnly).Replace("'","''") + "';"
   }
+  $caller = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  $command = ($prefix -join '') + "if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne '$caller') { throw 'Wrong elevation account' };" + [IO.File]::ReadAllText($InstallScript) + "`nexit 0"
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+  $params = @{ FilePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; ArgumentList = @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded); Wait=$true; PassThru=$true; WindowStyle='Hidden' }
+  if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')) {
+    $params.Verb = 'RunAs'
+  }
+  if ($encoded.Length -gt 30000) { throw 'Installation command exceeds Windows limits' }
+  $proc = Start-Process @params
+  if ($proc.ExitCode -ne 0) { throw "Elevated MSIX install or migration failed ($($proc.ExitCode))" }
+  Test-LiteWardenArtifacts
 }
 
 Write-Host ""

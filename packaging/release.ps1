@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  LiteWarden 一键发版：改版本号 → 测试 → 打包 MSIX → 提交推送 → 打标签 → 发布 GitHub Release
+  LiteWarden 一键发版：改版本号 → 测试 → 推送版本提交与标签 → GitHub Actions 自动签名和发布
 
 .EXAMPLE
   .\packaging\release.ps1 -Version 0.1.4 -NotesFile .\notes.md
@@ -37,22 +37,23 @@ function Set-FileVersion([string]$relPath, [string]$pattern, [string]$replacemen
 
 # 0. 前置校验
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号格式应为 x.y.z，例如 0.1.4" }
-if (-not $Notes -and -not $NotesFile) { throw "请通过 -Notes 或 -NotesFile 提供发布说明" }
+
 if ($NotesFile -and -not (Test-Path $NotesFile)) { throw "找不到发布说明文件: $NotesFile" }
 
 Push-Location $RepoRoot
 try {
   Step "检查环境"
-  Invoke-Checked "gh 登录状态检查" { gh auth status *> $null }
+
   $branch = (git branch --show-current).Trim()
   if ($branch -ne "main") { throw "当前分支为 $branch，请切换到 main 后再发版" }
   git fetch --tags --quiet
   if (git tag --list $Tag) { throw "标签 $Tag 已存在，请换一个版本号" }
 
-  $pending = git status --porcelain
-  if ($pending) {
-    Write-Host "  以下未提交改动将一并包含在本次发版提交中：" -ForegroundColor Yellow
-    $pending | ForEach-Object { Write-Host "    $_" }
+  if (git status --porcelain --untracked-files=no) { throw "请先提交或暂存到其他位置，发版仅提交版本文件。" }
+  if ((git rev-parse HEAD) -ne (git rev-parse origin/main)) { throw "请先同步 main" }
+  if ($DryRun) {
+    Write-Host "[DryRun] $Tag 将触发 GitHub Actions 自动签名和发布，本次不写入版本或推送。"
+    return
   }
 
   Step "更新版本号为 $Version"
@@ -60,6 +61,7 @@ try {
   Set-FileVersion "package.json" '"version":\s*"\d+\.\d+\.\d+"' "`"version`": `"$Version`""
   Set-FileVersion "src-tauri\tauri.conf.json" '"version":\s*"\d+\.\d+\.\d+"' "`"version`": `"$Version`""
 
+  Invoke-Checked "更新 Cargo.lock" { cargo metadata --format-version 1 | Out-Null }
   if (-not $SkipTests) {
     Step "运行测试与检查"
     Invoke-Checked "cargo test" { cargo test --workspace }
@@ -77,40 +79,18 @@ try {
     }
   }
 
-  Step "打包 MSIX 与安装器"
-  & (Join-Path $RepoRoot "packaging\win11-passkey\build-msix.ps1") -Build
-  $OutDir = Join-Path $RepoRoot "packaging\win11-passkey\out"
-  $Assets = @(
-    (Join-Path $OutDir "LiteWarden_Setup.exe"),
-    (Join-Path $OutDir "LiteWarden_${Version}_x64.msix"),
-    (Join-Path $OutDir "LiteWardenSelfSigned.cer"),
-    (Join-Path $OutDir "SHA256SUMS.txt")
-  )
-  foreach ($a in $Assets) { if (-not (Test-Path $a)) { throw "缺少发布附件: $a" } }
-
-  if ($DryRun) {
-    Write-Host "`n[DryRun] 已完成版本号更新、测试与打包，跳过提交、推送与发布。" -ForegroundColor Yellow
-    return
-  }
-
-  Step "提交并推送"
-  Invoke-Checked "git add" { git add -A }
+  Step "仅提交版本文件，推送后由 GitHub Actions 发布"
+  Invoke-Checked "git add" { git add -- Cargo.toml Cargo.lock package.json src-tauri/tauri.conf.json }
   Invoke-Checked "git commit" { git commit -m "chore: release $Tag" }
-  Invoke-Checked "git push" { git push }
-  Invoke-Checked "git tag" { git tag $Tag }
-  Invoke-Checked "git push tag" { git push origin $Tag }
-
-  Step "发布 GitHub Release $Tag"
-  $NotesPath = $NotesFile
-  if (-not $NotesPath) {
-    $NotesPath = Join-Path ([System.IO.Path]::GetTempPath()) "litewarden-release-notes.md"
-    [System.IO.File]::WriteAllText($NotesPath, $Notes, $Utf8NoBom)
+  if ($NotesFile) {
+    Invoke-Checked "git tag" { git tag -a $Tag -F $NotesFile }
+  } elseif ($Notes) {
+    Invoke-Checked "git tag" { git tag -a $Tag -m $Notes }
+  } else {
+    Invoke-Checked "git tag" { git tag $Tag }
   }
-  Invoke-Checked "gh release create" {
-    gh release create $Tag @Assets -R $Repo --title "LiteWarden $Tag" --notes-file $NotesPath
-  }
-
-  Write-Host "`n发布完成: https://github.com/$Repo/releases/tag/$Tag" -ForegroundColor Green
+  Invoke-Checked "git push" { git push --atomic origin main "refs/tags/$Tag" }
+  Write-Host "已提交 $Tag，查看构建进度 https://github.com/$Repo/actions/workflows/windows-installer.yml"
 } finally {
   Pop-Location
 }

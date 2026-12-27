@@ -721,19 +721,7 @@ fn normalize_sha256_digest(raw: Option<&str>) -> Option<String> {
 }
 
 fn select_preferred_release_asset(assets: &[GithubReleaseAsset]) -> Option<&GithubReleaseAsset> {
-    assets
-        .iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with(".msix"))
-        .or_else(|| {
-            assets
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case("LiteWarden_Setup.exe"))
-        })
-        .or_else(|| {
-            assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        })
+    assets.iter().find(|asset| asset.name.eq_ignore_ascii_case("LiteWarden_Setup.exe"))
 }
 
 pub fn is_allowed_release_download_url(raw_url: &str) -> bool {
@@ -1017,9 +1005,10 @@ mod tests {
             },
         ];
         let picked = select_preferred_release_asset(&assets).unwrap();
-        assert_eq!(picked.name, "LiteWarden_0.1.2_x64.msix");
+        assert_eq!(picked.name, "LiteWarden_Setup.exe");
+        assert!(select_preferred_release_asset(&assets[2..]).is_none());
         assert_eq!(
-            normalize_sha256_digest(picked.digest.as_deref()),
+            normalize_sha256_digest(assets[2].digest.as_deref()),
             Some("8e3c195601668a2dc334be11e44e1c3af808d0d560262d89cbeb070d443fdc88".into())
         );
         assert!(is_allowed_release_download_url(&picked.browser_download_url));

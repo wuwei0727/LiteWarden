@@ -16,11 +16,11 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, FlushFileBuffers, ReadFile, WriteFile,
+    SECURITY_SQOS_PRESENT, SECURITY_IDENTIFICATION, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, FlushFileBuffers, ReadFile, WriteFile,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW, GetNamedPipeServerProcessId,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR, w};
@@ -103,9 +103,13 @@ impl Drop for OwnedSd {
 }
 
 fn current_user_sid_string() -> Option<String> {
+    process_user_sid(unsafe { GetCurrentProcess() })
+}
+
+fn process_user_sid(process: HANDLE) -> Option<String> {
     unsafe {
         let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
             return None;
         }
         let mut len = 0u32;
@@ -290,7 +294,29 @@ where
     });
 }
 
-/// 普通权限代理端向管理员主进程发起桥接调用
+// A Windows session without a split token can also activate the COM proxy
+// elevated. Never send that proxy's requests to an unrelated pipe server.
+fn is_same_elevated_host(pipe: HANDLE) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut pid = 0;
+    unsafe {
+        if GetNamedPipeServerProcessId(pipe, &mut pid).is_err() {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let valid = super::window_probe::is_token_elevated(process) == Some(true)
+            && current_user_sid_string().is_some_and(|sid| process_user_sid(process) == Some(sid))
+            && super::window_probe::query_process_image(pid).is_some_and(|(_, path)| {
+                std::env::current_exe().is_ok_and(|exe| exe.as_os_str().eq_ignore_ascii_case(std::ffi::OsStr::new(&path)))
+            });
+        let _ = CloseHandle(process);
+        valid
+    }
+}
+
+/// 代理端向管理员主进程发起桥接调用
 pub fn call_bridge(req: &BridgeRequest) -> Result<BridgeResponse, String> {
     let result = call_once(req);
     // 只重试无副作用的状态查询，不重复解锁、签名或注册。
@@ -311,7 +337,7 @@ fn call_once(req: &BridgeRequest) -> Result<BridgeResponse, String> {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 None,
             )
         };
@@ -333,6 +359,9 @@ fn call_once(req: &BridgeRequest) -> Result<BridgeResponse, String> {
     }
 
     let res = (|| {
+        if super::window_probe::is_current_process_elevated() && !is_same_elevated_host(pipe) {
+            return Err("无法确认通行密钥主进程身份".into());
+        }
         send_frame(pipe, req)?;
         recv_frame::<BridgeResponse>(pipe)
     })();
@@ -366,9 +395,11 @@ mod tests {
         let client = std::thread::spawn(move || unsafe {
             let h = CreateFileW(&name, FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
                 FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None).unwrap();
+            let verified = is_same_elevated_host(h);
             std::thread::sleep(std::time::Duration::from_millis(50));
             let result = recv_frame::<BridgeResponse>(h);
             CloseHandle(h).unwrap();
+            assert_eq!(verified, super::super::window_probe::is_current_process_elevated());
             result
         });
         unsafe {

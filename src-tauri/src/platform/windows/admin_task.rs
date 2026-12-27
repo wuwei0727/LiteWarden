@@ -10,8 +10,12 @@ use super::autostart;
 use super::window_probe::is_current_process_elevated;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-pub const TASK_LAUNCH_NAME: &str = "LiteWardenAdminLaunch";
-pub const TASK_AUTOSTART_NAME: &str = "LiteWardenAdminAutostart";
+pub const TASK_LAUNCH_NAME: &str = if cfg!(debug_assertions) {
+    "LiteWardenDevAdminLaunch"
+} else { "LiteWardenAdminLaunch" };
+pub const TASK_AUTOSTART_NAME: &str = if cfg!(debug_assertions) {
+    "LiteWardenDevAdminAutostart"
+} else { "LiteWardenAdminAutostart" };
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -190,8 +194,9 @@ pub fn install_admin_tasks(autostart_minimized: bool) -> Result<(), String> {
         .to_string();
 
     let temp_dir = std::env::temp_dir();
-    let launch_xml_path = temp_dir.join("litewarden-admin-launch.xml");
-    let auto_xml_path = temp_dir.join("litewarden-admin-autostart.xml");
+    let suffix = uuid::Uuid::new_v4();
+    let launch_xml_path = temp_dir.join(format!("{TASK_LAUNCH_NAME}-{suffix}.xml"));
+    let auto_xml_path = temp_dir.join(format!("{TASK_AUTOSTART_NAME}-{suffix}.xml"));
 
     write_utf16_xml(&launch_xml_path, &build_task_xml(&exe_path, "--relaunch", false))?;
     if autostart_minimized {

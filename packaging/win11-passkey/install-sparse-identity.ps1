@@ -56,7 +56,7 @@ Save-ResizedPng $SourceIcon (Join-Path $AssetsDir "Square44x44Logo.png") 44
 Save-ResizedPng $SourceIcon (Join-Path $AssetsDir "Square150x150Logo.png") 150
 Save-ResizedPng $SourceIcon (Join-Path $AssetsDir "StoreLogo.png") 50
 
-# 3. Create or reuse self-signed code-signing certificate in CurrentUser\My & Root
+# 3. Create or reuse self-signed code-signing certificate in CurrentUser\My & TrustedPeople
 $Subject = "CN=LiteWarden SelfSigned"
 $Cert = Get-ChildItem Cert:\CurrentUser\My |
   Where-Object { $_.Subject -eq $Subject -and $_.NotAfter -gt (Get-Date).AddDays(30) } |
@@ -80,15 +80,7 @@ New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 $CerPath = Join-Path $BuildDir "LiteWardenSelfSigned.cer"
 Export-Certificate -Cert $Cert -FilePath $CerPath -Force | Out-Null
 
-$LocalRootExists = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
-  Where-Object { $_.Thumbprint -eq $Cert.Thumbprint }
-if (-not $LocalRootExists) {
-  Write-Host "AppXSVC requires the certificate in LocalMachine\Root. Requesting UAC elevation to trust certificate..." -ForegroundColor Yellow
-  $proc = Start-Process -FilePath "certutil.exe" -ArgumentList "-addstore", "Root", "`"$CerPath`"" -Verb RunAs -Wait -PassThru
-  if ($proc.ExitCode -ne 0) {
-    throw "Failed to import certificate into LocalMachine\Root (exit code: $($proc.ExitCode))."
-  }
-}
+. "$PSScriptRoot/sparse-trust.ps1"
 
 # 4. Pack sparse MSIX and sign it
 $StageDir = Join-Path $BuildDir "pkg"
@@ -108,9 +100,14 @@ Write-Host "Signing sparse MSIX..." -ForegroundColor Cyan
 & $SignTool sign /fd SHA256 /sha1 $Cert.Thumbprint $MsixPath | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
 
+Set-SparseCertificateTrust $Cert $MsixPath
+
 # 5. Reinstall sparse package with ExternalLocation pointing to ExeDir
 $ExistingPkg = Get-AppxPackage -Name "com.litewarden.app" -ErrorAction SilentlyContinue
 if ($ExistingPkg) {
+  if (!(Get-AppxPackageManifest $ExistingPkg).SelectSingleNode("//*[local-name()='AllowExternalContent' and text()='true']")) {
+    throw "Full LiteWarden installation detected; refusing to replace it"
+  }
   Write-Host "Removing previous sparse package..." -ForegroundColor Yellow
   Remove-AppxPackage -Package $ExistingPkg.PackageFullName
 }

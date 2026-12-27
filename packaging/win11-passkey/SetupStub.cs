@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
-using System.Security.Cryptography.X509Certificates;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -84,69 +84,43 @@ internal sealed class SetupForm : Form
             await Task.Run(() =>
             {
                 Directory.CreateDirectory(tempDir);
-                string cerPath = Path.Combine(tempDir, "LiteWardenSelfSigned.cer");
                 string msixPath = Path.Combine(tempDir, "LiteWarden.msix");
-
-                SetStatus("正在释放证书与安装包...");
-                ExtractResource("LiteWarden.cer", cerPath);
-                ExtractResource("LiteWarden.msix", msixPath);
-
-                SetStatus("正在检查并配置安装证书...");
-                if (!IsCertTrustedInLocalRoot(cerPath))
-                {
-                    SetStatus("正在导入安装证书到受信任的根证书颁发机构...");
-                    RunAndCheck(
-                        "certutil.exe",
-                        "-addstore Root \"" + cerPath + "\"",
-                        "导入安装证书失败"
-                    );
-                }
-
-                SetStatus("正在安装 LiteWarden 主程序（支持 Win11 通行密钥）...");
                 string errLogPath = Path.Combine(tempDir, "install-error.txt");
-                string psScript = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; " +
-                    "try { Add-AppxPackage -ForceApplicationShutdown -ForceUpdateFromAnyVersion -Path '" + msixPath.Replace("'", "''") + "' } " +
-                    "catch { $_.Exception.Message | Out-File -FilePath '" + errLogPath.Replace("'", "''") + "' -Encoding utf8; exit 1 }";
-                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
-                RunAndCheck(
-                    "powershell.exe",
-                    "-NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -EncodedCommand " + encoded,
-                    "安装 LiteWarden MSIX 失败",
-                    errLogPath
-                );
-
-                // 若此前已授权免 UAC 管理员启动计划任务，顺手把任务路径更新为新版安装位置
-                string syncTaskScript = "$ErrorActionPreference='SilentlyContinue'; " +
-                    "$p = Get-AppxPackage -Name 'com.litewarden.app' | Select-Object -First 1; " +
-                    "if ($p) { $newExe = Join-Path $p.InstallLocation 'litewarden.exe'; " +
-                    "foreach ($tn in @('LiteWardenAdminLaunch','LiteWardenAdminAutostart')) { " +
-                    "$xmlOut = schtasks.exe /Query /TN $tn /XML 2>$null; " +
-                    "if ($LASTEXITCODE -eq 0 -and $xmlOut) { " +
-                    "$xmlStr = ($xmlOut -join \"`r`n\") -replace '<Command>.*?</Command>', ('<Command>' + [Security.SecurityElement]::Escape($newExe) + '</Command>'); " +
-                    "$tmpXml = Join-Path $env:TEMP ($tn + '_upd.xml'); " +
-                    "[IO.File]::WriteAllText($tmpXml, $xmlStr, [Text.Encoding]::Unicode); " +
-                    "schtasks.exe /Create /TN $tn /XML $tmpXml /F | Out-Null; " +
-                    "Remove-Item $tmpXml -Force -ErrorAction SilentlyContinue } } }";
-                string syncEncoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(syncTaskScript));
-                try
+                SetStatus("正在验证安装包并配置受信任人证书...");
+                string script;
+                using (var reader = new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("Install.ps1")))
+                    script = reader.ReadToEnd();
+                string cert;
+                using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("LiteWarden.cer"))
+                using (var buffer = new MemoryStream())
                 {
-                    using (var syncProc = Process.Start(new ProcessStartInfo
-                    {
-                        FileName = "powershell.exe",
-                        Arguments = "-NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -EncodedCommand " + syncEncoded,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    }))
-                    {
-                        if (syncProc != null) syncProc.WaitForExit(8000);
-                    }
+                    stream.CopyTo(buffer);
+                    cert = Convert.ToBase64String(buffer.ToArray());
                 }
-                catch { }
+                string hash;
+                using (var sha = SHA256.Create())
+                using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("LiteWarden.msix"))
+                    hash = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+                ExtractResource("LiteWarden.msix", msixPath);
+                string psScript = "$CertificateBase64='" + cert + "';$ExpectedHash='" + hash +
+                    "';$PackagePath='" + msixPath.Replace("'", "''") +
+                    "';$SetupPath='" + Application.ExecutablePath.Replace("'", "''") +
+                    "';try {\n" + script + "\nexit 0 } catch { $_.Exception.Message | Out-File -LiteralPath '" +
+                    errLogPath.Replace("'", "''") + "' -Encoding utf8; exit 1 }";
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
+                RunAndCheck(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+                    "-NoProfile -NonInteractive -InputFormat None -EncodedCommand " + encoded,
+                    "安装 LiteWarden MSIX 失败", errLogPath);
 
                 SetStatus("安装完成！");
             });
 
             Hide();
+            if (Array.IndexOf(Environment.GetCommandLineArgs(), "--update") >= 0)
+            {
+                Close();
+                return;
+            }
             MessageBox.Show(
                 "LiteWarden 安装完成！\n\n已自动完成证书信任与全功能安装（支持 Win11 通行密钥）。\n点击“确定”后将为您启动应用。",
                 "LiteWarden 安装程序",
@@ -194,24 +168,6 @@ internal sealed class SetupForm : Form
         }
     }
 
-    private static bool IsCertTrustedInLocalRoot(string cerPath)
-    {
-        try
-        {
-            using (var cert = new X509Certificate2(cerPath))
-            using (var store = new X509Store(StoreName.Root, StoreLocation.LocalMachine))
-            {
-                store.Open(OpenFlags.ReadOnly);
-                var matches = store.Certificates.Find(X509FindType.FindByThumbprint, cert.Thumbprint, false);
-                return matches.Count > 0;
-            }
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     private static void ExtractResource(string resourceName, string destinationPath)
     {
         Assembly asm = Assembly.GetExecutingAssembly();
@@ -243,10 +199,10 @@ internal sealed class SetupForm : Form
             {
                 throw new InvalidOperationException(errorTitle + "：无法启动 " + fileName);
             }
-            if (!proc.WaitForExit(60000))
+            if (!proc.WaitForExit(180000))
             {
                 try { proc.Kill(); } catch { }
-                throw new InvalidOperationException(errorTitle + "：执行超时（超过 60 秒）");
+                throw new InvalidOperationException(errorTitle + "：执行超时（超过 180 秒）");
             }
             if (proc.ExitCode != 0)
             {
@@ -269,33 +225,6 @@ internal static class SetupProgram
     [STAThread]
     private static void Main()
     {
-        // 自动清理可能卡在后台的同名旧版安装器进程
-        try
-        {
-            int selfId = Process.GetCurrentProcess().Id;
-            foreach (var p in Process.GetProcesses())
-            {
-                try
-                {
-                    if (p.Id != selfId && (
-                            (p.ProcessName.StartsWith("LiteWarden", StringComparison.OrdinalIgnoreCase) && p.ProcessName.IndexOf("Setup", StringComparison.OrdinalIgnoreCase) >= 0)
-                            || p.ProcessName.Equals("litewarden", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        p.Kill();
-                        p.WaitForExit(3000);
-                    }
-                }
-                catch
-                {
-                    // 忽略单个进程清理异常
-                }
-            }
-        }
-        catch
-        {
-            // 忽略枚举异常
-        }
-
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new SetupForm());

@@ -1,7 +1,8 @@
-name: Windows installer verification
+name: Windows installer
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ["v*"]
 
 permissions:
@@ -13,7 +14,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Validate release source and version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -cne "v$version") { throw "Release tag/version mismatch" }
+          if ((Get-Content package.json -Raw | ConvertFrom-Json).version -ne $version) { throw "Frontend version mismatch" }
+          $cargo = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          if (($cargo.packages | Where-Object name -eq 'litewarden').version -ne $version) { throw "Rust version mismatch" }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE) { throw "Release commit is not on main" }
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -25,17 +38,74 @@ jobs:
       - run: pnpm exec tsc --noEmit
       - run: cargo check --workspace --locked
       - run: cargo test -p litewarden-core --locked
+      - run: cargo test -p litewarden --lib --locked passkey
       - run: node --experimental-strip-types --test src-tauri/tests/security-center.mjs
       - run: ./packaging/test-update-recovery.ps1
-      - name: Build with a temporary runner certificate without installing
+      - name: Import pinned release certificate
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          PFX_DATA: ${{ secrets.LITEWARDEN_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.LITEWARDEN_PFX_PASSWORD }}
+        run: |
+          if (!$env:PFX_DATA -or !$env:PFX_PASSWORD) { throw 'Release credentials missing' }
+          $file = Join-Path $env:RUNNER_TEMP 'litewarden-release.pfx'
+          try {
+            [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($env:PFX_DATA))
+            $password = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $file -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            if (!$cert.HasPrivateKey -or $cert.Thumbprint -ne '5A68626BD7791A9E885EEDBBE3ABE2CBB689E4DC') { throw 'Wrong release certificate' }
+            "LITEWARDEN_SIGNING_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+          } finally {
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+          }
+      - name: Build and verify signed EXE and MSIX
         run: ./packaging/win11-passkey/build-msix.ps1 -Build
+      - name: Prepare public downloads
+        shell: pwsh
+        run: |
+          $dir = 'packaging/win11-passkey/out'
+          $item = Get-Item "$dir/LiteWarden_Setup.exe"
+          $signature = Get-AuthenticodeSignature $item.FullName
+          if ($signature.Status -ne 'Valid') { throw 'Invalid signature' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $signature.SignerCertificate.Thumbprint -ne $env:LITEWARDEN_SIGNING_THUMBPRINT) { throw 'Wrong signer' }
+          New-Item -ItemType Directory -Path downloads | Out-Null
+          Copy-Item -LiteralPath $item.FullName -Destination downloads
+          $hash = (Get-FileHash $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  LiteWarden_Setup.exe" | Set-Content downloads/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: LiteWarden-ci-test-only-${{ github.sha }}
+          name: ${{ github.ref_type == 'tag' && 'release' || 'test-only' }}-${{ github.sha }}
           if-no-files-found: error
           retention-days: 7
-          path: |
-            packaging/win11-passkey/out/LiteWarden_Setup.exe
-            packaging/win11-passkey/out/*.msix
-            packaging/win11-passkey/out/LiteWardenSelfSigned.cer
-            packaging/win11-passkey/out/SHA256SUMS.txt
+          path: downloads/
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ github.sha }}
+          path: downloads
+      - name: Verify and publish Setup and SHA-256 only
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = (Get-FileHash downloads/LiteWarden_Setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content downloads/SHA256SUMS.txt -Raw).Trim() -ne "$hash  LiteWarden_Setup.exe") { throw 'Artifact mismatch' }
+          $ref = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:GITHUB_REF_NAME" | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Unable to verify release ref' }
+          $notes = '--generate-notes'
+          $target = $ref.object.sha
+          if ($ref.object.type -eq 'tag') {
+            $tag = gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$target" | ConvertFrom-Json
+            $target = $tag.object.sha
+            $notes = '--notes-from-tag'
+          }
+          if ($target -ne $env:GITHUB_SHA) { throw 'Tag moved during build' }
+          gh release create $env:GITHUB_REF_NAME downloads/LiteWarden_Setup.exe downloads/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag $notes --title "LiteWarden $env:GITHUB_REF_NAME"

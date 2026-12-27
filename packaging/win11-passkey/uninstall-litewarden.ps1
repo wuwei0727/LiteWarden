@@ -1,70 +1,52 @@
-﻿$ErrorActionPreference = "Continue"
-$ProgressPreference = "SilentlyContinue"
-
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  LiteWarden 卸载与证书清理工具" -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host ""
-
-# 0. 先结束正在运行或后台残留的 LiteWarden 进程
-Get-Process -Name "litewarden" -ErrorAction SilentlyContinue | ForEach-Object {
-  try {
-    $_.Kill()
-    $_.WaitForExit(3000) | Out-Null
-  } catch {}
-}
-schtasks.exe /Delete /TN "LiteWardenAdminLaunch" /F 2>$null | Out-Null
-schtasks.exe /Delete /TN "LiteWardenAdminAutostart" /F 2>$null | Out-Null
-
-# 1. 卸载 MSIX / 稀疏包程序
-$pkgs = Get-AppxPackage -Name "com.litewarden.app" -ErrorAction SilentlyContinue
-if ($pkgs) {
-  foreach ($pkg in $pkgs) {
-    Write-Host "[1/3] 正在卸载程序包: $($pkg.PackageFullName) ..." -ForegroundColor Yellow
-    Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction SilentlyContinue
+param([switch]$Sparse, [string]$SparsePackage, [switch]$Interactive)
+$ErrorActionPreference = 'Stop'
+$cleanup = {
+  param($sparseMode, $packageFile, $owner)
+  $ErrorActionPreference = 'Stop'
+  if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $owner) { throw 'Use the same Windows account for elevation.' }
+  $packages = @(Get-AppxPackage -Name 'com.litewarden.app')
+  foreach ($pkg in $packages) {
+    $manifest = Get-AppxPackageManifest -Package $pkg.PackageFullName
+    $external = $manifest.SelectSingleNode("//*[local-name()='AllowExternalContent' and text()='true']")
+    if ([bool]$external -ne $sparseMode) { continue }
+    if ($pkg.Publisher -notmatch '^CN=LiteWarden (SelfSigned|Local [a-zA-Z0-9_-]+)$') { continue }
+    $source = if ($sparseMode) { $packageFile } else { Join-Path $pkg.InstallLocation 'litewarden.exe' }
+    $thumb = $null
+    if ($source -and (Test-Path -LiteralPath $source -PathType Leaf)) {
+      $sig = Get-AuthenticodeSignature -LiteralPath $source
+      if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -eq $pkg.Publisher -and
+          $sig.SignerCertificate.Issuer -eq $pkg.Publisher) {
+        $thumb = $sig.SignerCertificate.Thumbprint
+      }
+    }
+    Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
+    if (!$sparseMode) {
+      foreach ($name in 'LiteWardenAdminLaunch','LiteWardenAdminAutostart') {
+        $task = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
+        if ($task -and $task.Actions.Execute -eq $source) { $task | Unregister-ScheduledTask -Confirm:$false }
+      }
+    }
+    if (!$thumb) { Write-Warning 'No verified package signer. Leaving certificates untouched.'; continue }
+    $remaining = Get-AppxPackage -AllUsers -Name 'com.litewarden.app' | Where-Object { $_.Publisher -eq $pkg.Publisher -and $_.PackageUserInformation.InstallState -contains 'Installed' }
+    if ($remaining) { Write-Warning 'Another installation still needs this certificate.'; continue }
+    foreach ($location in 'TrustedPeople','Root') {
+      $path = "Cert:\LocalMachine\$location\$thumb"
+      if ((Test-Path -LiteralPath $path) -and !(Get-Item -LiteralPath $path).HasPrivateKey) {
+        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+        if (Test-Path -LiteralPath $path) { throw "Failed to clean $location" }
+      }
+    }
   }
-} else {
-  Write-Host "[1/3] 未检测到已安装的 LiteWarden 程序包。" -ForegroundColor Gray
 }
-
-# 2. 移除当前用户个人证书
-$myCerts = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
-  Where-Object { $_.Subject -like "CN=LiteWarden*" }
-if ($myCerts) {
-  foreach ($c in $myCerts) {
-    Write-Host "[2/3] 正在移除个人证书: $($c.Subject) ($($c.Thumbprint))" -ForegroundColor Yellow
-    Remove-Item $c.PSPath -Force -ErrorAction SilentlyContinue
-  }
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if ($Interactive) { Start-Sleep -Milliseconds 1200 }
+if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole('Administrator')) {
+  & $cleanup $Sparse.IsPresent $SparsePackage $identity.User.Value
 } else {
-  Write-Host "[2/3] CurrentUser\My 中未检测到 LiteWarden 证书。" -ForegroundColor Gray
+  $mode = if ($Sparse) { '$true' } else { '$false' }
+  $code = "& {" + $cleanup.ToString() + "} " + $mode + " '" + $SparsePackage.Replace("'","''") + "' '" + $identity.User.Value + "'"
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+  $process = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList '-NoProfile','-EncodedCommand',$encoded -Verb RunAs -Wait -PassThru
+  if ($process.ExitCode -ne 0) { throw 'Uninstall or certificate cleanup failed.' }
 }
-
-# 3. 提权移除本机受信任的根证书（使用 certutil -delstore Root 按指纹精确删除）
-$rootCerts = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
-  Where-Object { $_.Subject -like "CN=LiteWarden*" }
-if ($rootCerts) {
-  Write-Host "[3/3] 正在请求管理员权限以移除受信任根证书..." -ForegroundColor Yellow
-  $lines = $rootCerts | ForEach-Object { "certutil.exe -delstore Root $($_.Thumbprint)" }
-  $elevatedScript = "`$ErrorActionPreference='Stop'; " + ($lines -join "; ")
-  $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($elevatedScript))
-  $proc = Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encoded -Verb RunAs -Wait -PassThru
-  if ($proc.ExitCode -eq 0) {
-    Write-Host "[3/3] 已成功移除 LocalMachine\Root 中的 LiteWarden 证书。" -ForegroundColor Green
-  } else {
-    Write-Host "[3/3] 移除根证书未完成（退出码: $($proc.ExitCode)）。" -ForegroundColor Red
-  }
-} else {
-  Write-Host "[3/3] LocalMachine\Root 中未检测到 LiteWarden 证书。" -ForegroundColor Gray
-}
-
-# 4. 结果核验
-$leftPkg = Get-AppxPackage -Name "com.litewarden.app" -ErrorAction SilentlyContinue
-$leftMy = (Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like "CN=LiteWarden*" } | Measure-Object).Count
-$leftRoot = (Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like "CN=LiteWarden*" } | Measure-Object).Count
-
-Write-Host ""
-if (-not $leftPkg -and $leftMy -eq 0 -and $leftRoot -eq 0) {
-  Write-Host "清理完成！所有 LiteWarden 程序包与自签名证书均已移除。" -ForegroundColor Green
-} else {
-  Write-Host "仍有残留（程序包=$($null -ne $leftPkg), 个人证书=$leftMy, 根证书=$leftRoot），请确认 UAC 授权后重试。" -ForegroundColor Red
-}
+if ($Interactive) { Read-Host 'LiteWarden removal finished. Press Enter to close' }

@@ -71,7 +71,7 @@ pub(super) fn query_process_image(pid: u32) -> Option<(String, String)> {
     }
 }
 
-fn is_token_elevated(process_handle: HANDLE) -> Option<bool> {
+pub(super) fn is_token_elevated(process_handle: HANDLE) -> Option<bool> {
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(process_handle, TOKEN_QUERY, &mut token).is_err() {

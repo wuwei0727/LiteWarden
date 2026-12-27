@@ -839,6 +839,9 @@ $sdkBin = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64' -Dire
 
 $existing = Get-AppxPackage -Name 'com.litewarden.app' -ErrorAction SilentlyContinue
 if ($existing) {{
+  if (!(Get-AppxPackageManifest $existing).SelectSingleNode("//*[local-name()='AllowExternalContent' and text()='true']")) {{
+    throw "Full LiteWarden installation detected; refusing to replace it"
+  }}
   Remove-AppxPackage -Package $existing.PackageFullName
 }}
 
@@ -850,16 +853,13 @@ if ($sdkBin) {{
     $cert = New-SelfSignedCertificate -Type Custom -Subject $subject -KeyUsage DigitalSignature -FriendlyName 'LiteWarden Local SelfSigned' -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={{text}}1.3.6.1.5.5.7.3.3', '2.5.29.19={{text}}') -NotAfter (Get-Date).AddYears(5)
   }}
   Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
-  $inRoot = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue | Where-Object {{ $_.Thumbprint -eq $cert.Thumbprint }}
-  if (-not $inRoot) {{
-    $p = Start-Process -FilePath 'certutil.exe' -ArgumentList '-addstore', 'Root', ('"' + $cerPath + '"') -Verb RunAs -Wait -PassThru
-    if ($p.ExitCode -ne 0) {{ throw '未授予信任本机自签名证书权限' }}
-  }}
   if (Test-Path $msixPath) {{ Remove-Item -Force $msixPath }}
   & (Join-Path $sdkBin.FullName 'makeappx.exe') pack /d $stage /p $msixPath /nv /o | Out-Null
   if ($LASTEXITCODE -ne 0) {{ throw 'makeappx 打包失败' }}
   & (Join-Path $sdkBin.FullName 'signtool.exe') sign /fd SHA256 /sha1 $cert.Thumbprint $msixPath | Out-Null
   if ($LASTEXITCODE -ne 0) {{ throw 'signtool 自签名失败' }}
+  {sparse_trust}
+  Set-SparseCertificateTrust $cert $msixPath
   Add-AppxPackage -Path $msixPath -ExternalLocation $exeDir
   Write-Output 'SIGNED_MSIX'
 }} else {{
@@ -867,6 +867,7 @@ if ($sdkBin) {{
   Write-Output 'DEV_REGISTER'
 }}
 "#,
+        sparse_trust = include_str!("../../../../packaging/win11-passkey/sparse-trust.ps1"),
         stage = stage_dir.to_string_lossy().replace('\'', "''"),
         exe_dir = exe_dir.to_string_lossy().replace('\'', "''"),
         manifest = manifest_path.to_string_lossy().replace('\'', "''"),
@@ -918,26 +919,12 @@ pub fn remove_local_passkey_identity(data_dir: &Path) -> Result<String, String> 
 
     let _ = unregister_win11_passkey_plugin();
 
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-Get-AppxPackage -Name 'com.litewarden.app' -ErrorAction SilentlyContinue | ForEach-Object {
-  Remove-AppxPackage -Package $_.PackageFullName -ErrorAction SilentlyContinue
-}
-Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
-  Where-Object { $_.Subject -like 'CN=LiteWarden Local*' } |
-  Remove-Item -Force -ErrorAction SilentlyContinue
-$rootCerts = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
-  Where-Object { $_.Subject -like 'CN=LiteWarden Local*' }
-if ($rootCerts) {
-  $lines = $rootCerts | ForEach-Object { "certutil.exe -delstore Root $($_.Thumbprint)" }
-  $cmd = $lines -join "; "
-  $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($cmd))
-  Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded -Verb RunAs -Wait
-}
-"#;
-
+    let package = data_dir.join("passkey-identity").join("LiteWardenLocal.msix");
+    let script = format!("& {{ {} }} -Sparse -SparsePackage '{}'",
+        include_str!("../../../../packaging/win11-passkey/uninstall-litewarden.ps1"),
+        package.to_string_lossy().replace('\'', "''"));
     let status = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .status()
         .map_err(|e| format!("执行 PowerShell 清理失败: {e}"))?;
 
@@ -953,81 +940,15 @@ if ($rootCerts) {
     Ok("已移除本机稀疏包身份与自签名证书，重新开启时可再次一键生成。".into())
 }
 
-/// 启动独立的控制台卸载向导，退出应用后卸载 LiteWarden 程序包并清理全部自签名证书
+/// 启动独立的控制台卸载向导，退出应用后卸载 LiteWarden 程序包并按签名指纹清理本机信任
 pub fn launch_uninstall_app_and_certs() -> Result<(), String> {
     use base64::Engine;
     use std::os::windows::process::CommandExt;
 
     let _ = unregister_win11_passkey_plugin();
 
-    let script = r#"
-$ErrorActionPreference = 'Continue'
-$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = 'LiteWarden 卸载与证书清理工具'
-
-Write-Host '========================================' -ForegroundColor Cyan
-Write-Host '  LiteWarden 卸载与证书清理工具' -ForegroundColor Cyan
-Write-Host '========================================' -ForegroundColor Cyan
-Write-Host ''
-Write-Host '正在等待 LiteWarden 主程序退出...' -ForegroundColor Gray
-Start-Sleep -Milliseconds 900
-Get-Process -Name 'litewarden' -ErrorAction SilentlyContinue | ForEach-Object {
-  try { $_.Kill(); $_.WaitForExit(3000) | Out-Null } catch {}
-}
-schtasks.exe /Delete /TN 'LiteWardenAdminLaunch' /F 2>$null | Out-Null
-schtasks.exe /Delete /TN 'LiteWardenAdminAutostart' /F 2>$null | Out-Null
-
-$pkgs = Get-AppxPackage -Name 'com.litewarden.app' -ErrorAction SilentlyContinue
-if ($pkgs) {
-  foreach ($pkg in $pkgs) {
-    Write-Host "[1/3] 正在卸载程序包: $($pkg.PackageFullName) ..." -ForegroundColor Yellow
-    Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction SilentlyContinue
-  }
-} else {
-  Write-Host '[1/3] 未检测到已安装的 LiteWarden 程序包。' -ForegroundColor Gray
-}
-
-$myCerts = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
-  Where-Object { $_.Subject -like 'CN=LiteWarden*' }
-if ($myCerts) {
-  foreach ($c in $myCerts) {
-    Write-Host "[2/3] 正在移除个人证书: $($c.Subject) ($($c.Thumbprint))" -ForegroundColor Yellow
-    Remove-Item $c.PSPath -Force -ErrorAction SilentlyContinue
-  }
-} else {
-  Write-Host '[2/3] CurrentUser\My 中未检测到 LiteWarden 证书。' -ForegroundColor Gray
-}
-
-$rootCerts = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
-  Where-Object { $_.Subject -like 'CN=LiteWarden*' }
-if ($rootCerts) {
-  Write-Host '[3/3] 正在请求管理员权限以移除受信任根证书...' -ForegroundColor Yellow
-  $lines = $rootCerts | ForEach-Object { "certutil.exe -delstore Root $($_.Thumbprint)" }
-  $elevatedScript = "`$ErrorActionPreference='Stop'; " + ($lines -join '; ')
-  $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($elevatedScript))
-  $proc = Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded -Verb RunAs -Wait -PassThru
-  if ($proc.ExitCode -eq 0) {
-    Write-Host '[3/3] 已成功移除 LocalMachine\Root 中的 LiteWarden 证书。' -ForegroundColor Green
-  } else {
-    Write-Host "[3/3] 移除根证书未完成（退出码: $($proc.ExitCode)）。" -ForegroundColor Red
-  }
-} else {
-  Write-Host '[3/3] LocalMachine\Root 中未检测到 LiteWarden 证书。' -ForegroundColor Gray
-}
-
-Write-Host ''
-$remPkg = [bool](Get-AppxPackage -Name 'com.litewarden.app' -ErrorAction SilentlyContinue)
-$remMy = (Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like 'CN=LiteWarden*' }).Count
-$remRoot = (Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like 'CN=LiteWarden*' }).Count
-if (-not $remPkg -and $remMy -eq 0 -and $remRoot -eq 0) {
-  Write-Host '清理完成！所有 LiteWarden 程序包与自签名证书均已移除。' -ForegroundColor Green
-} else {
-  Write-Host "仍有残留（程序包=$remPkg, 个人证书=$remMy, 根证书=$remRoot），请确认 UAC 授权后重试。" -ForegroundColor Red
-}
-Write-Host ''
-Read-Host '按回车键关闭此窗口'
-"#;
+    let script = format!("& {{ {} }} -Interactive",
+        include_str!("../../../../packaging/win11-passkey/uninstall-litewarden.ps1"));
 
     let mut utf16le = Vec::with_capacity(script.len() * 2);
     for unit in script.encode_utf16() {
@@ -2000,7 +1921,7 @@ fn resolve_create_passkey(
     ))
 }
 
-/// 管理员主进程调用：启动仅限当前用户访问的安全命名管道服务，处理来自普通权限代理的 Passkey 请求
+/// 管理员主进程调用：启动仅限当前用户访问的安全命名管道服务，处理来自代理的 Passkey 请求
 pub fn start_passkey_bridge_server(app: tauri::AppHandle) {
     let _ = APP_HANDLE.set(app.clone());
     if !detect_msix_package_identity() {
@@ -2121,12 +2042,11 @@ pub fn start_passkey_bridge_server(app: tauri::AppHandle) {
     });
 }
 
-/// 普通权限 `--passkey-plugin` 进程调用：若检测到管理员主进程管道在线，则运行纯 Rust 无 WebView2 轻量 COM 代理
+/// `--passkey-plugin` 进程调用：若检测到管理员主进程管道在线，则运行纯 Rust 无 WebView2 轻量 COM 代理
 pub fn try_run_headless_passkey_proxy() -> bool {
-    if super::window_probe::is_current_process_elevated()
-        || !detect_msix_package_identity()
-        || !is_bridge_alive()
-    {
+    // Elevated COM activation is possible in a single-token Windows session.
+    // Validate its peer on every request before taking the proxy path.
+    if !detect_msix_package_identity() || !is_bridge_alive() {
         return false;
     }
 

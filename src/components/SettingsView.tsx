@@ -2592,7 +2592,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                 卸载 LiteWarden 与自签名证书
               </div>
               <p className="mt-0.5 text-[11px] text-fg-muted">
-                同时移除个人证书和受信任根证书，需要管理员授权。
+                按签名指纹清理本机信任，保留个人签名证书和私钥。需要管理员授权。
               </p>
             </div>
             {!confirmUninstall && (
