@@ -154,6 +154,7 @@ function SignupAccount({ data }: { data: Suggestions }) {
 
 function modes(data: Suggestions, row?: Row): Mode[] {
   if (!row) return [];
+  if (data.mode === "desktop") return ["both"];
   if (data.mode === "password" && row.hasPassword && row.accountAction) {
     return row.accountAction === "fill" ? ["both", "password"] : ["password", "both"];
   }
@@ -197,7 +198,7 @@ function Close({ id }: { id: number }) {
 
 function Destination({ data }: { data: Suggestions }) {
   return <div className="flex shrink-0 items-start gap-1.5 border-t border-border/70 px-3 py-1 text-[11px] leading-4 text-fg-muted">
-    <span className="shrink-0">填入网站</span>
+    <span className="shrink-0">{data.mode === "desktop" ? "填入应用" : "填入网站"}</span>
     <bdi dir="ltr" className="min-w-0 break-all font-mono font-medium text-fg">{data.destination || data.site}</bdi>
   </div>;
 }
@@ -211,7 +212,7 @@ function FieldPanel({ data }: { data: Suggestions }) {
   return <>
     <header className="flex h-11 shrink-0 items-center gap-2 border-b px-2">
       <div className="min-w-0 flex-1 pl-1">
-        <div className="font-semibold">{data.mode === "desktop" ? "桌面登录 · " + (data.field_label || "账号和密码") : old ? "修改密码 · 仅填当前密码" : "身份信息 · " + data.field_label}</div>
+        <div className="font-semibold">{old ? "修改密码 · 仅填当前密码" : "身份信息 · " + data.field_label}</div>
         <bdi className="block truncate text-[11px] text-fg-muted">{data.destination || data.site}</bdi>
       </div>
       <Close id={data.id} />
@@ -440,6 +441,10 @@ function SearchPanel({ data }: { data: Suggestions }) {
       return { ...item, score: scores.every(Boolean) ? scores.reduce((a, b) => a + b, 0) : 0 };
     }).filter((item) => item.score > 0).sort((a, b) => b.score - a.score || a.index - b.index);
   }, [entries, query]);
+  const desktop = data.mode === "desktop";
+  useEffect(() => {
+    if (desktop && data.selected !== null) setCursor(data.selected);
+  }, [desktop, data.selected]);
   const current = results[cursor];
   const choices = modes(data, current?.row);
   const mode = preferred && choices.includes(preferred) ? preferred : choices[0];
@@ -473,7 +478,7 @@ function SearchPanel({ data }: { data: Suggestions }) {
     const selected = preferred && available.includes(preferred) ? preferred : available[0];
     if (!selected) return;
     const submit = () => action(data.id, "choose", item.index, selected);
-    if (!pointer) return submit();
+    if (!pointer || (desktop && !document.hasFocus())) return submit();
     // 保留浮窗接住快速连击，避免第二次点击落到后方网页。
     pending.current = submit;
     setWaiting(true);
@@ -503,10 +508,10 @@ function SearchPanel({ data }: { data: Suggestions }) {
     <div className="flex h-11 shrink-0 items-center gap-2 px-2.5">
       <Search className="size-4 shrink-0 text-primary-hover" />
       <input ref={input} type="text" value={query} autoComplete="off" spellCheck={false}
-        aria-label="搜索登录信息" placeholder="搜索名称、账号、域名或简拼"
+        aria-label="搜索登录信息" placeholder={desktop ? "搜索此应用的账号、名称或简拼" : "搜索名称、账号、域名或简拼"}
         className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-fg-muted"
         onChange={(e) => { setQuery(e.target.value); setCursor(0); }} />
-      <button title="收起搜索" aria-label="收起搜索" onClick={collapse} className="rounded p-1 text-fg-muted hover:bg-surface-hover"><ChevronUp className="size-4" /></button>
+      {!desktop && <button title="收起搜索" aria-label="收起搜索" onClick={collapse} className="rounded p-1 text-fg-muted hover:bg-surface-hover"><ChevronUp className="size-4" /></button>}
       <Close id={data.id} />
     </div>
     <Destination data={data} />
@@ -527,7 +532,7 @@ function SearchPanel({ data }: { data: Suggestions }) {
       <button disabled={choices.length < 2} title="左右键切换填充方式，搜索中使用 Alt + 左右键"
         className="rounded px-1 py-1 text-fg enabled:hover:bg-surface-hover"
         onClick={() => setPreferred(choices[(choices.indexOf(mode) + 1) % choices.length])}>
-        {choices.length > 1 && "‹  "}{mode === "both" && current?.row.accountAction === "switch" ? "切换并填充" : mode ? labels[mode] : "不可填"}{choices.length > 1 && "  ›"}
+        {choices.length > 1 && "‹  "}{desktop ? data.field_label || labels.both : mode === "both" && current?.row.accountAction === "switch" ? "切换并填充" : mode ? labels[mode] : "不可填"}{choices.length > 1 && "  ›"}
       </button>
       <button disabled={!mode} onClick={(e) => choose(current, e.detail > 0)} className="flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-primary-fg disabled:opacity-40">
         <CornerDownLeft className="size-3" />填充
@@ -559,7 +564,7 @@ export default function AutofillPopup() {
   return <main className="flex h-screen select-none flex-col overflow-hidden rounded-xl border border-border bg-surface text-xs text-fg [--primary-hover:light-dark(#1d4ed8,#93c5fd)]"
     onMouseDown={(e) => { if (!(e.target instanceof HTMLInputElement)) e.preventDefault(); }}
     onContextMenu={(e) => e.preventDefault()}>
-    {data.mode === "desktop" || data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? (data.expanded ? <CodeSearch key={data.id} data={data} /> : <CodePanel data={data} />) : ["register", "registered", "resume", "partial", "refused"].includes(data.mode) ?
+    {data.mode === "desktop" ? <SearchPanel key={data.id} data={data} /> : data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? (data.expanded ? <CodeSearch key={data.id} data={data} /> : <CodePanel data={data} />) : ["register", "registered", "resume", "partial", "refused"].includes(data.mode) ?
       <RegistrationSuggestion key={data.id} {...data} site={data.destination || data.site} /> :
       data.mode === "login-entry" || (!data.expanded && data.login_account && !data.rows.length) ? <LoginEntry key={data.id} data={data} /> :
       data.expanded ? <SearchPanel key={data.id} data={data} /> : <Compact data={data} />}

@@ -12,7 +12,7 @@ use super::super::window_probe::{
 use super::layout::Layout;
 use super::probe;
 use litewarden_core::{
-    matcher::{PopupPortMatch, browser_popup_match, popup_title_score, strip_browser_title_suffix},
+    matcher::{is_browser_executable, PopupPortMatch, browser_popup_match, popup_title_score, strip_browser_title_suffix},
     models::VaultCipher,
 };
 use tauri::Url;
@@ -551,6 +551,7 @@ fn documents(
             probe::check().ok()?;
             node = walker.GetParentElement(&node).ok()?;
             if same(uia, &node, root) {
+                strip_app_shell(&mut docs);
                 return (!docs.is_empty()).then_some(docs);
             }
             if node.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
@@ -558,6 +559,78 @@ fn documents(
             }
         }
         None
+    }
+}
+
+// Electron 的 webview 可位于应用自定义协议文档中。仅剥离最外层应用外壳，
+// 不查找“任意一个 HTTPS 祖先”，远程网页之间的完整来源链必须保留。
+fn app_shell(url: &Url) -> bool {
+    url.has_host() && url.username().is_empty() && url.password().is_none()
+        && !matches!(url.scheme(), "http" | "https" | "ws" | "wss" | "ftp" | "file"
+            | "blob" | "data" | "about" | "javascript" | "chrome" | "chrome-extension"
+            | "moz-extension" | "edge" | "resource" | "view-source")
+}
+
+fn strip_app_shell(docs: &mut Vec<IUIAutomationElement>) {
+    if docs.len() < 2 { return; }
+    let outer = docs.last().unwrap();
+    if !renderer(outer) || !raw_document_url(outer).is_some_and(|url| app_shell(&url)) {
+        return;
+    }
+    let mut end = docs.len() - 1;
+    let wrapper = &docs[end - 1];
+    if end > 1 && raw_document_url(wrapper).is_none() {
+        // Chromium 的无地址 webview 容器与内容文档重合，且自身没有 ValuePattern。
+        let inner = &docs[end - 2];
+        unsafe {
+            if !renderer(wrapper) || value_pattern(wrapper).is_some()
+                || !wrapper.CurrentBoundingRectangle().is_ok_and(|r| {
+                    r.right > r.left && r.bottom > r.top && inner.CurrentBoundingRectangle().ok() == Some(r)
+                }) { return; }
+        }
+        end -= 1;
+    }
+    if renderer(&docs[end - 1]) && document_url(&docs[end - 1]).is_some() {
+        docs.truncate(end);
+    }
+}
+
+#[test]
+fn remote_documents_are_never_application_shells() {
+    for raw in ["https://example.test/", "http://localhost/", "file:///app", "about:blank",
+        "blob:https://example.test/uuid", "data:text/html,test", "chrome-extension://id/app"] {
+        assert!(!app_shell(&Url::parse(raw).unwrap()));
+    }
+    assert!(app_shell(&Url::parse("custom-ui://app/main").unwrap()));
+}
+
+#[test]
+#[ignore = "只读核对指定宿主窗口内的测试网页，不获取输入值"]
+fn live_embedded_login() {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let uia = crate::platform::windows::browser_url::automation().unwrap();
+        let hwnd = HWND(std::env::var("LW_TEST_HWND").unwrap().parse::<isize>().unwrap() as _);
+        let expected = std::env::var("LW_TEST_HOST").unwrap();
+        let root = uia.ElementFromHandle(hwnd).unwrap();
+        let cond = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true)).unwrap();
+        let fields = root.FindAll(TreeScope_Descendants, &cond).unwrap();
+        for i in 0..fields.Length().unwrap() {
+            let field = fields.GetElement(i).unwrap();
+            if field.CurrentIsOffscreen().unwrap().as_bool() { continue; }
+            let Some(chain) = documents(&uia, &root, &field) else { continue };
+            if !chain.first().and_then(document_url).is_some_and(|url| url.host_str() == Some(&expected)) { continue; }
+            assert!(web_field(&uia, &root, &field));
+            assert!(!allows_visual(&uia, &root));
+            assert_eq!(field_kind(&field), Ok(Field::Password));
+            assert!(verified_site(&uia, &root, &chain).is_some());
+            let (page, _) = document_pair(&chain).expect("unverified document chain");
+            assert!(web_source(&uia, &root, &chain, &page).is_some());
+            assert!(web_source(&uia, &root, &chain, &Url::parse("https://unrelated.invalid/").unwrap()).is_none());
+            return;
+        }
+        panic!("no visible password field for test host");
     }
 }
 
@@ -744,7 +817,7 @@ fn bounded_controls(
     }
 }
 
-fn document_url(doc: &IUIAutomationElement) -> Option<Url> {
+fn raw_document_url(doc: &IUIAutomationElement) -> Option<Url> {
     unsafe {
         let raw = value_pattern(doc)
             .and_then(|p| p.CurrentValue().ok())
@@ -757,12 +830,43 @@ fn document_url(doc: &IUIAutomationElement) -> Option<Url> {
                 .CurrentValue()
                 .ok()
             })?;
-        let url = Url::parse(&raw.to_string()).ok()?;
-        (url.scheme() == "https"
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none())
-        .then_some(url)
+        Url::parse(&raw.to_string()).ok()
+    }
+}
+
+fn document_url(doc: &IUIAutomationElement) -> Option<Url> {
+    raw_document_url(doc).filter(|url| {
+        url.scheme() == "https" && url.host().is_some()
+            && url.username().is_empty() && url.password().is_none()
+    })
+}
+
+// 只接受焦点祖先链，不能用第一个文档、窗口标题或网页中的地址输入框推断。
+#[cfg(test)]
+fn embedded_site(
+    uia: &IUIAutomation, hwnd: HWND,
+) -> Option<String> {
+    unsafe {
+        let root = uia.ElementFromHandle(hwnd).ok()?;
+        let field = uia.GetFocusedElement().ok()?;
+        let docs = documents(uia, &root, &field)?;
+        verified_site(uia, &root, &docs)
+    }
+}
+
+fn verified_site(
+    uia: &IUIAutomation, root: &IUIAutomationElement, docs: &[IUIAutomationElement],
+) -> Option<String> {
+    let (page, _) = document_pair(docs)?;
+    web_source(uia, root, docs, &page)?;
+    Some(page.to_string())
+}
+
+fn embedded_source(doc: &IUIAutomationElement, page: &Url) -> Option<IUIAutomationElement> {
+    unsafe {
+        if doc.CurrentIsOffscreen().ok()?.as_bool() { return None; }
+        let live = value_pattern(doc)?.CurrentValue().ok()?;
+        (Url::parse(&live.to_string()).ok()? == *page).then(|| doc.clone())
     }
 }
 
@@ -801,38 +905,74 @@ pub(super) fn browser_surface(hwnd: HWND) -> bool {
     name.starts_with("Chrome_WidgetWin_") || name == "MozillaWindowClass"
 }
 
-pub(in crate::platform::windows) fn chromium_window(hwnd: HWND) -> bool {
-    let mut class = [0u16; 128];
-    let n = unsafe { GetClassNameW(hwnd, &mut class) };
-    n > 0 && String::from_utf16_lossy(&class[..n as usize]).starts_with("Chrome_WidgetWin_")
-}
-
-// 外层 None 表示未发现地址栏。来源未核实时仍按浏览器处理，禁止退回桌面键入。
-pub(in crate::platform::windows) fn chromium_site(
-    uia: &IUIAutomation,
-    hwnd: HWND,
+// 有网页但来源不明时返回 Some(None)，不能降级为桌面规则。
+pub(in crate::platform::windows) fn web_site(
+    uia: &IUIAutomation, hwnd: HWND,
 ) -> Option<Option<String>> {
     unsafe {
         let root = uia.ElementFromHandle(hwnd).ok()?;
-        let bar = native_bar(uia, &root)?;
-        let site = (|| {
-            if bar.CurrentHasKeyboardFocus().ok()?.as_bool() {
-                return None;
-            }
-            let address = value_pattern(&bar)?.CurrentValue().ok()?.to_string();
-            let cond = uia.CreatePropertyCondition(
-                UIA_ControlTypePropertyId,
-                &VARIANT::from(UIA_DocumentControlTypeId.0),
-            ).ok()?;
-            let doc = root.FindFirst(TreeScope_Descendants, &cond).ok()?;
-            if doc.CurrentIsOffscreen().ok()?.as_bool() {
-                return None;
-            }
-            let page = document_url(&doc)?;
-            address_matches(&page, &address).then(|| page.to_string())
-        })();
-        Some(site)
+        if let Ok(field) = uia.GetFocusedElement()
+            && let Some(chain) = web_chain(uia, &root, &field) {
+            return Some(verified_site(uia, &root, &chain));
+        }
+        if browser_surface(hwnd) && native_bar(uia, &root).is_some() {
+            return Some(None);
+        }
+        None
     }
+}
+
+pub(super) fn web_focus(uia: &IUIAutomation, root: &IUIAutomationElement) -> bool {
+    unsafe { uia.GetFocusedElement() }.is_ok_and(|field| web_field(uia, root, &field))
+}
+
+fn web_field(uia: &IUIAutomation, root: &IUIAutomationElement, field: &IUIAutomationElement) -> bool {
+    web_chain(uia, root, field).is_some()
+}
+
+fn web_chain(
+    uia: &IUIAutomation, root: &IUIAutomationElement, field: &IUIAutomationElement,
+) -> Option<Vec<IUIAutomationElement>> {
+    let docs = documents(uia, root, field)?;
+    let outer = docs.last()?;
+    (docs.len() > 1 || renderer(outer)
+        || raw_document_url(outer).is_some_and(|url| matches!(url.scheme(), "http" | "https")))
+        .then_some(docs)
+}
+
+// 视觉识别没有可追踪的字段祖先链，窗口包含可见网页时不能改用图像定位。
+pub(super) fn allows_visual(uia: &IUIAutomation, root: &IUIAutomationElement) -> bool {
+    unsafe {
+        let Ok(cond) = uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0),
+        ) else { return false };
+        let Ok(docs) = root.FindAll(TreeScope_Descendants, &cond) else { return false };
+        let Ok(count) = docs.Length() else { return false };
+        count <= 32 && (0..count).all(|i| docs.GetElement(i).is_ok_and(|doc| {
+            !renderer(&doc) || doc.CurrentIsOffscreen().is_ok_and(|v| v.as_bool())
+        }))
+    }
+}
+
+fn renderer(doc: &IUIAutomationElement) -> bool {
+    unsafe { doc.CurrentFrameworkId() }.is_ok_and(|id| {
+        matches!(id.to_string().as_str(), "Chrome" | "Chromium" | "Edge" | "Mozilla" | "Gecko")
+    })
+}
+
+fn web_source(
+    uia: &IUIAutomation, root: &IUIAutomationElement, docs: &[IUIAutomationElement], page: &Url,
+) -> Option<IUIAutomationElement> {
+    if let Some(bar) = native_bar(uia, root) {
+        unsafe {
+            if bar.CurrentHasKeyboardFocus().ok()?.as_bool() { return None; }
+            let value = value_pattern(&bar)?.CurrentValue().ok()?;
+            return address_matches(page, &value.to_string()).then_some(bar);
+        }
+    }
+    let doc = docs.last()?;
+    if !renderer(doc) { return None; }
+    embedded_source(doc, page)
 }
 
 fn address_control(class: &str, name: &str, id: &str) -> bool {
@@ -986,6 +1126,11 @@ impl Target {
     }
 
     pub(super) fn window_title_hint(hwnd: HWND) -> String {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+        if !query_process_image(pid).is_some_and(|(exe, _)| is_browser_executable(&exe)) {
+            return String::new();
+        }
         strip_browser_title_suffix(&get_window_title(hwnd)).to_ascii_lowercase()
     }
 
@@ -1004,12 +1149,14 @@ impl Target {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let (exe, _) = query_process_image(pid)?;
-            if !matches!(exe.to_ascii_lowercase().as_str(), "chrome.exe" | "msedge.exe" | "firefox.exe") {
-                if pid == std::process::id() || !chromium_window(hwnd) {
+            if !is_browser_executable(&exe) {
+                if pid == std::process::id() || is_target_elevated_above_self(pid) {
                     return None;
                 }
                 let root = uia.ElementFromHandle(hwnd).ok()?;
-                native_bar(uia, &root)?;
+                if !web_focus(uia, &root) && !(browser_surface(hwnd) && native_bar(uia, &root).is_some()) {
+                    return None;
+                }
             }
             Some((hwnd, pid))
         }
@@ -1057,10 +1204,14 @@ impl Target {
             let same_document = cached.filter(|c| kind == Field::Password && c.hwnd == hwnd && c.page == page
                 && c.input_page == input_page && same(uia,&root,&c.root)
                 && c.docs.len() == docs.len() && c.docs.iter().zip(&docs).all(|(a,b)|same(uia,a,b)));
-            let bar = same_document.filter(|c| c.bar.CurrentHasKeyboardFocus().is_ok_and(|v| !v.as_bool())
-                && c.bar.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()))
-                .map(|c|c.bar.clone()).or_else(||address_bar(uia,&root))
-                .ok_or("未识别到浏览器地址栏")?;
+            let exe = query_process_image(pid).ok_or("无法确认窗口进程")?.0;
+            let bar = if is_browser_executable(&exe) {
+                same_document.filter(|c| c.bar.CurrentHasKeyboardFocus().is_ok_and(|v| !v.as_bool())
+                    && c.bar.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()))
+                    .map(|c| c.bar.clone()).or_else(|| address_bar(uia, &root))
+            } else {
+                web_source(uia, &root, &docs, &page)
+            }.ok_or("未核实浏览器地址或内嵌网页来源")?;
             trace.stage("表单")?;
             let rect = field
                 .CurrentBoundingRectangle()
@@ -1773,6 +1924,10 @@ impl Target {
             if page != self.page || input != self.input_page {
                 return Err("页面或嵌入页来源已变化");
             }
+            if self.bar.CurrentControlType().ok() == Some(UIA_DocumentControlTypeId)
+                && !self.bar.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()) {
+                return Err("内嵌网页已隐藏");
+            }
             let address = value_pattern(&self.bar)
                 .and_then(|p| p.CurrentValue().ok())
                 .ok_or("地址栏不可读")?;
@@ -2130,13 +2285,18 @@ mod tests {
             let uia = crate::platform::windows::browser_url::automation().unwrap();
             let root = uia.ElementFromHandle(hwnd).unwrap();
             let cond = uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("LWGuardField")).unwrap();
-            let field = root.FindFirst(TreeScope_Descendants, &cond).expect("missing child field");
+            let field = (0..20).find_map(|_| {
+                let found = root.FindFirst(TreeScope_Descendants, &cond).ok();
+                if found.is_none() { std::thread::sleep(std::time::Duration::from_millis(100)); }
+                found
+            }).expect("missing child field");
             let docs = documents(&uia, &root, &field).expect("missing document chain");
             assert!(docs.len() >= 2, "iframe missing from document chain");
             let page = document_url(docs.last().unwrap()).unwrap();
             let child = document_url(docs.first().unwrap()).unwrap();
             assert_ne!(page.origin(), child.origin());
             assert!(document_pair(&docs).is_none());
+            assert!(embedded_site(&uia, hwnd).is_none());
         }
     }
 
@@ -2156,6 +2316,13 @@ mod tests {
                 .CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true))
                 .unwrap();
             let field = root.FindFirst(TreeScope_Descendants, &filter).unwrap();
+            if let Ok(expected) = std::env::var("LW_TEST_URL")
+                && expected.starts_with("https://lw-") && !expected.ends_with("/frame") {
+                assert_eq!(embedded_site(&uia, hwnd).as_deref(), Some(expected.as_str()));
+                let chain = documents(&uia, &root, &field).unwrap();
+                let doc = chain.last().unwrap();
+                assert!(embedded_source(doc, &Url::parse("https://unrelated.invalid/").unwrap()).is_none());
+            }
             let page = Url::parse("https://example.test/login").unwrap();
             let mut target = Target {
                 hwnd,
@@ -2427,6 +2594,13 @@ fn isolated_browser_form() {
         assert_eq!(target.docs.len(), 1);
         let expected = std::env::var("LW_TEST_URL").unwrap();
         assert_eq!(target.page.as_str(), expected);
+        if expected.starts_with("https://lw-") {
+            // 在同一组虚构表单上单独测试无原生地址栏时的文档读取和换站保护。
+            let doc = target.docs.last().unwrap();
+            assert!(embedded_source(doc, &target.page).is_some());
+            assert!(embedded_source(doc, &Url::parse("https://unrelated.invalid/").unwrap()).is_none());
+            assert_eq!(embedded_site(&uia, hwnd).as_deref(), Some(expected.as_str()));
+        }
         match expected.as_str() {
             // 仅测试入口允许这三张公开表单。应用识别逻辑不依赖域名。
             "https://www.python.org/accounts/signup/"

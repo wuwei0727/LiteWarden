@@ -191,8 +191,8 @@ pub fn inspect_hwnd(hwnd: HWND) -> Option<TargetWindowInfo> {
 
     let (is_browser, current_browser_url) = if is_browser_executable(&exe_name) {
         (true, browser_url::read_browser_url(hwnd))
-    } else if !is_elevated && super::browser_popup::chromium_window(hwnd) {
-        match browser_url::with_automation(|uia| super::browser_popup::chromium_site(uia, hwnd)) {
+    } else if !is_elevated {
+        match browser_url::with_automation(|uia| super::browser_popup::web_site(uia, hwnd)) {
             Some(site) => (true, site),
             None => (false, None),
         }

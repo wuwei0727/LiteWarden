@@ -488,6 +488,9 @@ pub fn execute_autotype(
         return Err("操作被打断、密码库忙或目标已变化".into());
     }
 
+    if target.is_browser && !litewarden_core::matcher::is_browser_executable(&target.exe_name) {
+        return Err("内嵌网页仅支持可核验目标的控件填充".into());
+    }
     crate::diag_log::debug("autotype","使用原有模拟键入序列");
     // 3. 智能自动注入：浏览器走纯 Unicode，桌面软件/游戏走硬件扫描码（非 ASCII 自动回退 Unicode）
     let use_scancode = !target.is_browser;

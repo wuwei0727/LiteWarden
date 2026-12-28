@@ -9,7 +9,7 @@ pub mod save;
 mod search;
 mod signup;
 mod target;
-pub(super) use target::{chromium_site, chromium_window};
+pub(super) use target::web_site;
 pub(crate) use target::quick;
 mod totp;
 
@@ -960,7 +960,7 @@ fn show_panel(
         .width()
         .clamp(scale(264), scale(320))
         .min(work.right - work.left);
-    let expanded = data.expanded;
+    let expanded = data.expanded || data.mode == "desktop";
     let rows = max_rows.min(data.rows.len().max(1)) as i32;
     let host = data.destination.as_ref().unwrap_or(&data.site);
     let extra = if registration && !expanded {
@@ -970,7 +970,7 @@ fn show_panel(
     } else {
         0
     };
-    let base = if matches!(data.mode, "identity" | "old" | "desktop") {
+    let base = if matches!(data.mode, "identity" | "old") {
         48 + 46 * rows.min(5)
     } else if let Some(accounts) = data.accounts.as_ref().filter(|_| !expanded) {
         104 + 36 * accounts.values.len().min(5) as i32
@@ -999,7 +999,7 @@ fn show_panel(
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         super::webview_memory::wake(window);
     }
-    let anchored = if expanded {
+    let anchored = if data.expanded {
         let mut previous = RECT::default();
         unsafe {
             GetWindowRect(hwnd, &mut previous).ok()?;
@@ -1063,7 +1063,7 @@ fn show_panel(
     ACTIVE_ID.store(data.id, Ordering::Relaxed);
     SELECTED.store(false, Ordering::Relaxed);
     ACTIVE_HWND.store(
-        if expanded {
+        if data.expanded {
             0
         } else {
             source

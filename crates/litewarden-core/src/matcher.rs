@@ -916,7 +916,8 @@ pub fn rank_ciphers_for_window(
                 }
             }
 
-            for rule in &cipher.desktop_rules {
+            let embedded = win.is_browser && !is_browser_executable(&win.exe_name);
+            for rule in cipher.desktop_rules.iter().filter(|_| !embedded) {
                 if let Some((score, reason)) = rule_matches_window(rule, win) {
                     if score > best_score {
                         best_score = score;
@@ -939,7 +940,7 @@ pub fn rank_ciphers_for_window(
             let allow_browser_soft_recommend =
                 !(win.is_browser && mobile_only) && !blocked_by_strict_uri;
 
-            if allow_browser_soft_recommend {
+            if allow_browser_soft_recommend && !embedded {
                 if let Some(&u_score) = usage_scores.get(&cipher.id) {
                     if u_score >= 600 && u_score > best_score {
                         best_score = u_score;

@@ -2,6 +2,7 @@ param(
     [switch]$Foreground,
     [switch]$Extended,
     [switch]$CrossOnly,
+    [ValidateSet('horizontal','dialog','switch')][string]$LoginCase,
     [ValidateSet('Chrome','Edge','Firefox')][string]$Browser = 'Chrome'
 )
 $exe = switch ($Browser) {
@@ -31,52 +32,61 @@ try {
         $test = $messages | ForEach-Object { ConvertFrom-Json $_ } | Where-Object { $_.target.name -eq 'litewarden_lib' -and $_.executable } | Select-Object -Last 1 -ExpandProperty executable
         if (!$test) { throw 'Missing test executable' }
     }
-    if ($Browser -eq 'Firefox') {
-        $flags = @('--engine','firefox','--executable-path',$exe)
-        if ($Foreground) { $flags += '--headed' }
-        if ($Extended -or $CrossOnly) { $flags += '--ignore-https-errors' }
-        $null = Invoke-FixtureBrowser @flags open about:blank
-    } elseif ($Foreground) {
-        $null = Start-Process -FilePath $exe -ArgumentList "--user-data-dir=`"$profile`" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-sync --disable-background-networking --force-renderer-accessibility about:blank"
-        $portFile = Join-Path $profile DevToolsActivePort
-        for ($i=0; $i -lt 80 -and !(Test-Path $portFile); $i++) { Start-Sleep -Milliseconds 100 }
-        $null = Invoke-FixtureBrowser --pin-tab connect (Get-Content $portFile -First 1)
-    } else {
-        $null = Invoke-FixtureBrowser --executable-path $exe open about:blank
+    $pin = ''
+    if ($Foreground -and ($Extended -or $CrossOnly)) {
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            "CN=localhost", [Security.Cryptography.RSA]::Create(2048),
+            [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $cert = $request.CreateSelfSigned([DateTimeOffset]::Now.AddMinutes(-1),[DateTimeOffset]::Now.AddMinutes(5))
+        $spki = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($cert).ExportSubjectPublicKeyInfo()
+        $pin = '--ignore-certificate-errors-spki-list=' + [Convert]::ToBase64String([Security.Cryptography.SHA256]::HashData($spki))
     }
-    $agent = Invoke-FixtureBrowser eval 'navigator.userAgent'
-    $marker = switch ($Browser) { 'Chrome' {'Chrome/'} 'Edge' {'Edg/'} 'Firefox' {'Firefox/'} }
-    if ($agent -notlike "*$marker*") { throw "Unexpected browser $agent" }
-    Write-Output "$Browser $agent"
+    $direct = $Foreground -and $CrossOnly -and $Browser -ne 'Firefox'
+    if (!$direct) {
+        if ($Browser -eq 'Firefox') {
+            $flags = @('--engine','firefox','--executable-path',$exe)
+            if ($Foreground) { $flags += '--headed' }
+            if ($Extended -or $CrossOnly) { $flags += '--ignore-https-errors' }
+            $null = Invoke-FixtureBrowser @flags open about:blank
+        } elseif ($Foreground) {
+            $null = Start-Process -FilePath $exe -ArgumentList "--user-data-dir=`"$profile`" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-sync --disable-background-networking --force-renderer-accessibility $pin about:blank"
+            $portFile = Join-Path $profile DevToolsActivePort
+            for ($i=0; $i -lt 80 -and !(Test-Path $portFile); $i++) { Start-Sleep -Milliseconds 100 }
+            $null = Invoke-FixtureBrowser --pin-tab connect (Get-Content $portFile -First 1)
+        } else {
+            $null = Invoke-FixtureBrowser --executable-path $exe open about:blank
+        }
+        $agent = Invoke-FixtureBrowser eval 'navigator.userAgent'
+        $marker = switch ($Browser) { 'Chrome' {'Chrome/'} 'Edge' {'Edg/'} 'Firefox' {'Firefox/'} }
+        if ($agent -notlike "*$marker*") { throw "Unexpected browser $agent" }
+        Write-Output "$Browser $agent"
+    }
     $sites = 'lw-second.test','lw-regression.test'
     $cases = 'login','frame','single','six'
     if ($Extended -or $CrossOnly) {
         $sites = @('lw-regression.test')
         $cases = 'horizontal','dialog','switch','cross'
         if ($CrossOnly) { $cases = @('cross') }
-        $null = Invoke-FixtureBrowser network route 'https://lw-second.test/**' --body '{}'
+    }
+    if ($LoginCase) {
+        $sites = @('lw-regression.test')
+        $cases = @($LoginCase)
     }
     foreach ($site in $sites) {
-        $null = Invoke-FixtureBrowser network route "https://$site/**" --body '{}'
+        if (!$CrossOnly) { $null = Invoke-FixtureBrowser network route "https://$site/**" --body '{}' }
         foreach ($kind in $cases) {
             $env:LW_TEST_URL = "https://$site/$kind"
-            $null = Invoke-FixtureBrowser open $env:LW_TEST_URL
+            if ($kind -ne 'cross') { $null = Invoke-FixtureBrowser open $env:LW_TEST_URL }
             if ($kind -eq 'cross') {
                 if (!$Foreground) { continue }
-                if ($Browser -eq 'Firefox') {
-                    # Firefox's JSON viewer leaves the routed iframe at about:blank.
-                    # Serve two HTTPS origins on loopback with a process-only test certificate.
-                    $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
-                        "CN=localhost", [Security.Cryptography.RSA]::Create(2048),
-                        [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
-                    $cert = $request.CreateSelfSigned([DateTimeOffset]::Now.AddMinutes(-1),[DateTimeOffset]::Now.AddMinutes(5))
-                    $start = [Diagnostics.ProcessStartInfo]::new('node','-')
-                    $start.UseShellExecute = $false
-                    $start.RedirectStandardInput = $true
-                    $start.RedirectStandardOutput = $true
-                    $start.CreateNoWindow = $true
-                    $fixtureServer = [Diagnostics.Process]::Start($start)
-                    $fixtureServer.StandardInput.WriteLine(@"
+                # A real loopback frame exposes both origins to UIA even with Chromium site isolation.
+                $start = [Diagnostics.ProcessStartInfo]::new('node','-')
+                $start.UseShellExecute = $false
+                $start.RedirectStandardInput = $true
+                $start.RedirectStandardOutput = $true
+                $start.CreateNoWindow = $true
+                $fixtureServer = [Diagnostics.Process]::Start($start)
+                $fixtureServer.StandardInput.WriteLine(@"
 const https = require('node:https');
 const opts = {pfx: Buffer.from('$([Convert]::ToBase64String($cert.Export("Pfx")))','base64'),passphrase:''};
 function serve(body, ready) {
@@ -86,27 +96,36 @@ function serve(body, ready) {
   });
   server.listen(0,'127.0.0.1',()=>ready('https://127.0.0.1:'+server.address().port));
 }
-serve('<input type=password aria-label=LWGuardField>', child =>
+serve('<input autofocus type=password aria-label=LWGuardField>', child =>
   serve('<title>LW-Frame-Guard-$session</title><iframe src="'+child+'"></iframe>', console.log));
-setTimeout(()=>process.exit(),30000);
+setTimeout(()=>process.exit(),90000);
 "@)
-                    $fixtureServer.StandardInput.Close()
-                    $cert.Dispose()
-                    $url = $fixtureServer.StandardOutput.ReadLine()
-                    if ($url -notmatch '^https://127[.]0[.]0[.]1:[0-9]+$') { throw 'Loopback fixture failed' }
-                    $null = Invoke-FixtureBrowser open $url
+                $fixtureServer.StandardInput.Close()
+                $cert.Dispose()
+                $url = $fixtureServer.StandardOutput.ReadLine()
+                if ($url -notmatch '^https://127[.]0[.]0[.]1:[0-9]+$') { throw 'Loopback fixture failed' }
+                if ($direct) {
+                    $null = Start-Process -FilePath $exe -ArgumentList "--user-data-dir=`"$profile`" --no-first-run --no-default-browser-check --disable-sync --disable-background-networking --force-renderer-accessibility $pin $url"
                 } else {
-                    $null = Invoke-FixtureBrowser eval "document.title='LW-Frame-Guard-$session';document.body.innerHTML='';const frame=document.createElement('iframe');frame.src='https://lw-second.test/nested';document.body.append(frame);true"
-                    Start-Sleep -Milliseconds 500
-                    $null = Invoke-FixtureBrowser frame iframe
-                    $hostCheck = Invoke-FixtureBrowser eval "if(location.hostname!=='lw-second.test')throw Error('wrong frame');document.body.innerHTML='<input aria-label=LWGuardField type=password>';document.querySelector('input').focus();location.hostname"
-                    if ($hostCheck -notlike '*lw-second.test*') { throw 'Unknown child origin' }
-                    $null = Invoke-FixtureBrowser frame main
+                    $null = Invoke-FixtureBrowser open $url
                 }
-                Start-Sleep -Milliseconds 350
-                $windows = @(Get-Process -Name $processName | Where-Object MainWindowTitle -Like "*$session*")
+                for ($i = 0; $i -lt 125; $i++) {
+                    Start-Sleep -Milliseconds 200
+                    $windows = @(Get-Process -Name $processName | Where-Object MainWindowTitle -Like "*$session*")
+                    if ($windows.Count -eq 1) { break }
+                }
                 if ($windows.Count -ne 1) { throw 'Cannot identify isolated window' }
                 $env:LW_TEST_HWND = $windows[0].MainWindowHandle.ToString()
+                $root = [Windows.Automation.AutomationElement]::FromHandle($windows[0].MainWindowHandle)
+                $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'LWGuardField')
+                for ($i = 0; $i -lt 60; $i++) {
+                    $field = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+                    if ($field) { break }
+                    Start-Sleep -Milliseconds 200
+                }
+                if (!$field) { throw 'Missing cross-origin password field' }
+                $field.SetFocus()
+                Start-Sleep -Milliseconds 200
                 & $test isolated_cross_origin_frame --ignored
                 if ($LASTEXITCODE) { throw 'Cross-origin check failed' }
                 Write-Output 'Cross-origin check passed'
@@ -176,8 +195,14 @@ setTimeout(()=>process.exit(),30000);
             $root = [Windows.Automation.AutomationElement]::FromHandle($windows[0].MainWindowHandle)
             $label = if ($login) {'Password'} else {'Authentication code from authenticator app'}
             $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$label)
-            $root.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition).SetFocus()
-            Start-Sleep -Milliseconds 200
+            $focused = $false
+            for ($i = 0; $i -lt 20; $i++) {
+                $field = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+                if ($field) { $field.SetFocus() }
+                Start-Sleep -Milliseconds 200
+                if ($field -and $field.Current.HasKeyboardFocus) { $focused = $true; break }
+            }
+            if (!$focused) { throw "Fixture input lost foreground focus: $kind" }
             $case = if ($login) {'chrome_password_first'} else {'isolated_browser_form'}
             & $test $case --ignored
             if ($LASTEXITCODE) { throw "UIA failure $site $kind" }
@@ -191,7 +216,7 @@ setTimeout(()=>process.exit(),30000);
     if ($fixtureServer -and !$fixtureServer.HasExited) { $fixtureServer.Kill() }
     $env:LW_TEST_HWND = $previousWindow
     $env:LW_TEST_URL = $previousUrl
-    & slipwing browser --session $session close
+    if (!$direct) { & slipwing browser --session $session close }
     if ($Foreground) {
         Get-CimInstance Win32_Process -Filter "Name='$processName.exe'" | Where-Object { $_.CommandLine -like "*$profile*" } | ForEach-Object {
             $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue

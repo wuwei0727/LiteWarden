@@ -90,6 +90,7 @@ fn rows_for(
     info: &TargetWindowInfo,
     locked: bool,
 ) -> Option<(Option<uuid::Uuid>, Vec<Row>)> {
+    if info.is_browser || info.is_elevated { return None; }
     let settings = state.browser_popup();
     let (session, rows) = if locked {
         (None, Vec::new())
@@ -116,7 +117,7 @@ fn rows_for(
                         && c.password.as_ref().is_some_and(|v| !v.is_empty())
                 })
                 .take(settings.max_rows)
-                .map(|c| Row::from_cipher(c, Match::Direct, false))
+                .map(|c| Row::from_cipher(c, Match::Direct, true))
                 .collect::<Vec<_>>();
             (Some(session.session_id), rows)
         }
@@ -282,21 +283,18 @@ impl Panel {
             return None;
         }
         show_panel(window, &panel.data, &layout, rect, panel.info.hwnd, None, false)?;
+        // SWP_NOACTIVATE 保留原控件焦点，用户点击后才允许搜索框接收输入。
+        if !locked && window.set_focusable(true).is_err() {
+            hide_panel(window, true);
+            return None;
+        }
         crate::diag_log::debug("desktop-popup", "桌面登录建议已显示");
         Some(panel)
     }
 
     fn valid(&self, state: &AppState, uia: &IUIAutomation, anchor: bool) -> bool {
-        if quick::suppressed()
-            || save::active()
-            || !allowed(&state.browser_popup(), &self.info.exe_name)
+        if !self.session_valid(state)
             || (self.visual.is_none() && !verify_foreground_matches(&self.info))
-            || get_window_title(HWND(self.info.hwnd as _)) != self.info.title
-            || !state
-                .session
-                .try_lock()
-                .is_ok_and(|s| s.as_ref().map(|v| v.session_id) == self.session)
-            || (self.session.is_none() && !state.browser_popup().desktop_show_locked)
         {
             return false;
         }
@@ -319,6 +317,22 @@ impl Panel {
             return false;
         };
         !anchor || unsafe { field.CurrentBoundingRectangle() }.ok() == Some(self.rect)
+    }
+
+    fn session_valid(&self, state: &AppState) -> bool {
+        if quick::suppressed()
+            || save::active()
+            || !allowed(&state.browser_popup(), &self.info.exe_name)
+            || get_window_title(HWND(self.info.hwnd as _)) != self.info.title
+            || !state
+                .session
+                .try_lock()
+                .is_ok_and(|s| s.as_ref().map(|v| v.session_id) == self.session)
+            || (self.session.is_none() && !state.browser_popup().desktop_show_locked)
+        {
+            return false;
+        }
+        true
     }
 
     fn fill(&self, state: &AppState, uia: &IUIAutomation, index: Option<usize>) -> Option<()> {
@@ -421,10 +435,15 @@ impl Panel {
             return false;
         };
         let current = panel.data.id;
-        let valid = panel.valid(state, uia, true);
+        let searching = panel.session.is_some()
+            && window.hwnd().is_ok_and(|h| h.0 == unsafe { GetForegroundWindow() }.0);
+        let valid = if searching { panel.session_valid(state) } else { panel.valid(state, uia, true) };
         let consumed = match msg {
             Ok(Message::Choose(id, index, _, _)) if *id == current => {
-                hide_panel(window, false);
+                if searching && valid {
+                    unsafe { let _ = SetForegroundWindow(HWND(panel.info.hwnd as _)); }
+                }
+                hide_panel(window, panel.session.is_some());
                 if panel.session.is_none() {
                     if valid && index.unwrap_or(0) == 0 {
                         let hw = HWND(panel.info.hwnd as _);
@@ -441,7 +460,8 @@ impl Panel {
                         crate::present_main_window(window.app_handle());
                         crate::diag_log::info("desktop-popup", "已请求解锁，等待返回登录窗口");
                     }
-                } else if valid && panel.fill(state, uia, *index).is_some() {
+                } else if valid && panel.valid(state, uia, true)
+                    && panel.fill(state, uia, *index).is_some() {
                     if panel.data.paired
                         && let Some(row) = panel
                             .data
@@ -494,12 +514,13 @@ impl Panel {
                 let _ = window.emit_to(LABEL, EVENT, &panel.data);
                 return true;
             }
+            Ok(Message::Edited(id)) if *id == current => true,
             Ok(Message::Settings | Message::QuickStep(_)) => false,
             Ok(Message::Focus) | Err(mpsc::RecvTimeoutError::Timeout) if valid => return true,
             _ if valid => return false,
             _ => false,
         };
-        hide_panel(window, false);
+        hide_panel(window, panel.session.is_some());
         *active = None;
         consumed
     }

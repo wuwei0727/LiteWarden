@@ -422,6 +422,33 @@ fn test_window_ranking_browser_isolation_and_autotype_sequence() {
         browser_url: Some("https://wx.mail.qq.com/login/loginpage".into()),
         app_icon_data_url: None,
     };
+    // 同一个内嵌浏览器切换站点，历史使用、宿主标题和桌面规则均不得覆盖实际网址。
+    let mut host = TargetWindowInfo {
+        exe_name: "arbitrary-host.exe".into(),
+        title: "google".into(),
+        ..qq_chrome_win.clone()
+    };
+    let mut bound = google_fav.clone();
+    bound.desktop_rules.push(DesktopRule {
+        platform: "win".into(), value: "google".into(), field: DesktopMatchField::Title,
+        is_regex: false, sequence: Some("{PASSWORD}".into()),
+    });
+    let entries = [bound, qq_mail.clone()];
+    for (url, expected) in [
+        (Some("https://mail.qq.com/login"), Some("q1")),
+        (Some("https://accounts.google.com/login"), Some("g1")),
+        (None, None),
+    ] {
+        host.browser_url = url.map(String::from);
+        let result = rank_ciphers_for_window(
+            &entries, Some(&host), &["g1".into()], &HashMap::from([("g1".into(), 999)]),
+        );
+        assert!(result.iter().all(|row| row.matched_sequence.is_none()));
+        let hits: Vec<_> = result.iter().filter(|row| row.reason.is_some())
+            .map(|row| row.cipher_id.as_str()).collect();
+        assert_eq!(hits, expected.into_iter().collect::<Vec<_>>());
+    }
+
     let ranked_qq = rank_ciphers_for_window(
         &[google_fav.clone(), qq_mail.clone()],
         Some(&qq_chrome_win),

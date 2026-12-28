@@ -395,7 +395,11 @@ pub(crate) fn locate_desktop(
             current
         };
         let bounds = unsafe { root.CurrentBoundingRectangle() }.map_err(|_| "窗口位置不可读")?;
+        if web_focus(uia, &root) { return Err("网页不能使用桌面绑定"); }
         let result = desktop_fields(uia, &root);
+        if result.as_ref().is_ok_and(|fields| fields.iter().any(|e| web_field(uia, &root, e))) {
+            return Err("网页输入框不能使用桌面绑定");
+        }
         match result {
             Ok(fields) if fields.len() >= 2 => {
                 if let [name, pass] = fields.as_slice()
@@ -439,6 +443,9 @@ pub(crate) fn locate_desktop(
             && let Some(fields) = h.recover(uia, &root)
         {
             crate::diag_log::debug("desktop-popup", "同窗口控件位置已重新核验");
+            if fields.iter().any(|e| web_field(uia, &root, e)) {
+                return Err("网页输入框不能使用桌面绑定");
+            }
             return Ok(fields);
         }
         crate::diag_log::debug("desktop-popup", &format!("定位等待={delay}ms 原因={last}"));
@@ -813,7 +820,8 @@ fn browser(
     let edit = choose(uia, fields, kind).ok_or("请先点选要填充的登录框，再呼出快捷填充")?;
     let docs = documents(uia, &root, &edit).ok_or("无法确认表单来源")?;
     let (page, _) = document_pair(&docs).ok_or("拒绝跨域或来源不明的嵌入登录页")?;
-    if !address_matches(&page, expected) {
+    let embedded = !litewarden_core::matcher::is_browser_executable(&info.exe_name);
+    if (embedded && expected != page.as_str()) || !address_matches(&page, expected) {
         return Err("网页已变化，请重新选择");
     }
     check(stop)?;
@@ -995,6 +1003,8 @@ pub(crate) fn fill(
                     let (Some(name), Some(password)) = (plan.account, plan.password) else {
                         return Err("视觉定位仅支持完整登录");
                     };
+                    let root = unsafe { uia.ElementFromHandle(hwnd) }.map_err(|_| "窗口已变化")?;
+                    if !allows_visual(&uia, &root) { return Err("无法在网页中使用视觉填充"); }
                     let form = super::super::visual::Form::detect(info, None, None, None)
                         .ok_or("未确认唯一的桌面登录表单")?;
                     form.fill(info, name, password, stop)?;
