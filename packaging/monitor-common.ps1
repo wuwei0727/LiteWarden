@@ -119,4 +119,17 @@ function Close-LiteWardenArchives([string]$Directory, [string]$Day, [int]$Interv
             Complete-LiteWardenDay $file.FullName $IntervalSeconds
         }
     }
+    Remove-LiteWardenExpiredSamples $Directory $Day
+}
+function Remove-LiteWardenExpiredSamples([string]$Directory,[string]$Day,[long]$Limit=32MB) {
+    $cutoff = [datetime]::ParseExact($Day,'yyyy-MM-dd',$null).AddDays(-29).ToString('yyyy-MM-dd')
+    $bytes = 0L
+    foreach ($file in (Get-ChildItem -LiteralPath $Directory -File | Sort-Object Name -Descending)) {
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        if ($file.Name -notmatch '^daily-(\d{4}-\d\d-\d\d)-(All|Dev|Release|MSIX|Unknown)\.csv(\.summary\.json)?$') {continue}
+        $date = $Matches[1]
+        if ($date -lt $Day -and ($date -lt $cutoff -or $bytes+$file.Length -gt $Limit)) {
+            Remove-Item -LiteralPath $file.FullName -ErrorAction Continue
+        } else { $bytes += $file.Length }
+    }
 }
