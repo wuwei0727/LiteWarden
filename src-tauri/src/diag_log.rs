@@ -15,7 +15,7 @@ fn log_dir_lock() -> &'static RwLock<PathBuf> {
     LOG_DIR.get_or_init(|| RwLock::new(std::env::temp_dir().join("litewarden-logs")))
 }
 
-fn write_mutex() -> &'static Mutex<()> {
+pub(crate) fn write_mutex() -> &'static Mutex<()> {
     LOG_WRITE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
@@ -147,6 +147,7 @@ pub fn install_panic_hook() {
     }
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
+        crate::diagnostics::record(crate::diagnostics::Event::Panic);
         let thread_name = std::thread::current()
             .name()
             .unwrap_or("unnamed")
@@ -185,7 +186,7 @@ pub fn read_tail_text(path: &Path, max_bytes: usize) -> Option<String> {
 pub fn report_summary(text: &str) -> String {
     let mut counts = std::collections::BTreeMap::new();
     for line in text.lines() {
-        let level = ["ERROR", "WARN", "INFO", "DEBUG"].into_iter()
+        let level = ["ERROR", "WARN", "INFO", "DEBUG", "PANIC"].into_iter()
             .find(|level| line.contains(&format!("[{level}]"))).unwrap_or("OTHER");
         let area = ["browser-popup", "desktop-popup", "sync", "backup", "app", "passkey", "update", "hotkey"]
             .into_iter().find(|area| line.contains(&format!("[{area}]"))).unwrap_or("other");

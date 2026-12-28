@@ -1099,6 +1099,7 @@ fn show_panel(
     if reposition {
         return Some(());
     }
+    crate::diagnostics::sample(crate::diagnostics::Event::SuggestionsShown);
     SOURCE_HWND.store(source, Ordering::Release);
     ACTIVE_ID.store(data.id, Ordering::Relaxed);
     SELECTED.store(false, Ordering::Relaxed);
@@ -2175,6 +2176,7 @@ fn listen(
                                 login.stop("已选择自动填充，取消手动登录提醒");
                             }
                             manual = None;
+                            crate::diagnostics::sample(crate::diagnostics::Event::FillRequested);
                             p.remember_login(&state, i);
                             if !state.get_hide_on_blur() && matches!(p.data.mode, "username" | "password" | "both")
                                 && let Some(qa) = app.get_webview_window("quick-access")

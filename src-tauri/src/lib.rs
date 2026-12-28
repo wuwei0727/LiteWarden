@@ -2,6 +2,8 @@ mod backups;
 mod clipboard;
 mod ddg_credentials;
 mod diag_log;
+mod diagnostics;
+use diagnostics::{Event as DiagnosticEvent, record as record_event};
 mod platform;
 #[cfg(windows)]
 mod quick_hotkey;
@@ -743,6 +745,15 @@ async fn export_diagnostic_report(
         append_section("Passkey 提供程序日志 (litewarden-passkey.log)", &p_cur, 96 * 1024);
     }
 
+    #[cfg(windows)]
+    {
+        let summary = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(diagnostics::windows_report),
+        ).await.ok().and_then(Result::ok).flatten();
+        report.push_str("--- 系统异常与运行轨迹（UTC，最近 30 天） ---\n");
+        report.push_str(summary.as_deref().unwrap_or("系统诊断不可用，请查看 Windows 应用程序事件日志。\n"));
+    }
     std::fs::write(&target_path, report.as_bytes())
         .map_err(|e| format!("写入诊断报告失败: {e}"))?;
     diag_log::info("diag", "diagnostic report exported");
@@ -765,6 +776,7 @@ fn log_frontend_event(level: String, tag: String, message: String) {
     } else {
         safe_tag.as_str()
     };
+    if level == "error" { record_event(DiagnosticEvent::FrontendError); }
     let prefixed = format!("ui:{tag_ref}");
     match level.as_str() {
         "error" => diag_log::error(&prefixed, &message),
@@ -985,6 +997,7 @@ if ($ok) { Remove-Item -LiteralPath $pkgPath -Force -ErrorAction SilentlyContinu
             .map_err(|e| format!("启动更新安装程序失败: {e}"))?;
 
         diag_log::info("update", &format!("updater launched for {trimmed_name}, exiting app"));
+        record_event(DiagnosticEvent::UpdateExit);
         request_app_exit(&app);
         Ok(())
     }
@@ -1405,6 +1418,7 @@ fn clear_pin(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<PinSta
 async fn sync_vault(
     state: State<'_, AppState>,
 ) -> Result<litewarden_core::models::VaultSnapshot, String> {
+    record_event(DiagnosticEvent::SyncRequested);
     const MANUAL_SYNC_COOLDOWN_MS: u64 = 10_000;
     let last_ms = state
         .last_sync_success_ms
@@ -1568,6 +1582,7 @@ async fn lock_vault(app: tauri::AppHandle, state: State<'_, AppState>) -> Result
     let mut guard = state.session.lock().await;
     *guard = None; // SymmetricKey 触发 ZeroizeOnDrop，自动擦除内存密钥
     drop(guard);
+    record_event(DiagnosticEvent::VaultLocked);
     clear_quick_access(&app);
     Ok(())
 }
@@ -3013,6 +3028,7 @@ async fn execute_quick_fill(
     clear_before_type: Option<bool>,
     target_generation: u64,
 ) -> Result<QuickFillResultDto, String> {
+    record_event(DiagnosticEvent::FillRequested);
     let (generation, pending, target, focus_hwnd) = state.capture_snapshot();
     if pending || target_generation != generation {
         return Err("目标窗口识别中或已变化，请核对后再填充".into());
@@ -3315,12 +3331,19 @@ pub fn run() {
         }
     }
 
+    diagnostics::start(&default_app_data_dir().join("diagnostics"));
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
     // 必须在 Builder 上提前注册 AppState，避免 release/MSIX 下前端 0ms 启动抢在 setup() 前调用 get_app_status
     tauri::Builder::default()
         .manage(AppState::new(early_db_path))
         .setup(move |app| {
+            tauri::async_runtime::spawn(async {
+                loop {
+                    let _ = tokio::task::spawn_blocking(diagnostics::maintain).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(86400)).await;
+                }
+            });
             backups::start_scheduler(app.handle().clone());
             #[cfg(windows)]
             {
@@ -3785,6 +3808,7 @@ pub fn run() {
         .run(|_app_handle, event| {
             // 防止后台 COM 服务 / 消息循环线程导致进程退出阶段在任务管理器残留无窗口僵尸进程
             if matches!(event, tauri::RunEvent::Exit) {
+                record_event(DiagnosticEvent::CleanExit);
                 #[cfg(windows)]
                 std::thread::spawn(|| {
                     std::thread::sleep(std::time::Duration::from_millis(800));

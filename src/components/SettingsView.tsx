@@ -93,7 +93,7 @@ const settingsGroups = [
     { id: "transfer", label: "导入与导出", desc: "导出文件在本机生成。导入支持 Chrome、Edge 的 CSV 和 Bitwarden 明文 JSON，可先预览、去重并指定分组。", icon: ArrowLeftRight },
   ] },
   { label: "应用维护", tabs: [
-    { id: "diagnostics", label: "诊断与反馈", desc: "最多显示最近 20 条填充提示，相邻重复提示已合并。诊断报告只含运行环境、分类统计和事件摘要，不导出原始日志、网址或账号。", icon: Activity },
+    { id: "diagnostics", label: "诊断与反馈", desc: "最多显示最近 20 条填充提示，相邻重复提示已合并。报告包含运行环境、系统异常和操作摘要，仅在本机生成。", icon: Activity },
     { id: "about", label: "关于与更新", desc: "查看版本、检查更新或卸载 LiteWarden", icon: Info },
   ] },
 ] as const;
@@ -2363,7 +2363,7 @@ export function SettingsView({ snapshot, onLock, onLogout, onBack, sidebarCollap
                     诊断日志与问题反馈
                   </div>
                   <p className="mt-0.5 text-[11px] text-fg-muted">
-                    报告不含原始日志、网址或账号。
+                    报告包含近 30 天的系统异常和操作摘要，不含原始日志、网址或账号，不会自动上传。
                   </p>
                 </div>
                 {diagStatus && (

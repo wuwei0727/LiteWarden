@@ -46,6 +46,9 @@ impl Job {
             return Err(probe::STALE);
         }
         let t = Instant::now();
+        if self.point.is_some() {
+            crate::diagnostics::sample(crate::diagnostics::Event::FocusProbe);
+        }
         let hit = self.point.and_then(|p| unsafe {
             let e = uia.ElementFromPoint(p).ok()?;
             (e.CurrentControlType().ok()? == UIA_EditControlTypeId

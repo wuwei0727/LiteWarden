@@ -126,6 +126,7 @@ $FullManifest = $ManifestRaw -replace '\s*<uap10:AllowExternalContent>true</uap1
 [System.IO.File]::WriteAllText((Join-Path $StageDir "AppxManifest.xml"), $FullManifest, [System.Text.UTF8Encoding]::new($false))
 
 Copy-Item $AssetsDir (Join-Path $StageDir "Assets") -Recurse
+Copy-Item (Join-Path $ScriptDir "export-diagnostics.ps1") $StageDir
 # Explorer requires a signed executable to keep the tray GUID across versioned MSIX paths.
 $StagedExe = Join-Path $StageDir "litewarden.exe"
 Copy-Item $ReleaseExe $StagedExe
