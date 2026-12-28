@@ -2,6 +2,10 @@
 # Inputs are passed as data, never as executable fragments.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+function Send-SetupStage([string]$Stage) {
+    if ($FromSetup) { [Console]::WriteLine("LW_STAGE=$Stage") }
+}
+Send-SetupStage 'verify'
 $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($CertificateBase64))
 if ($cert.Subject -ne 'CN=LiteWarden SelfSigned' -or $cert.Issuer -ne $cert.Subject -or $cert.HasPrivateKey) { throw 'Unexpected package certificate' }
 if ((Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash -ne $ExpectedHash) { throw 'MSIX hash mismatch' }
@@ -48,14 +52,17 @@ try {
     } finally { $zip.Dispose() }
     # Standalone Setup only. The build script still needs task repair and migration.
     if ($FromSetup) {
+        Send-SetupStage 'check'
         $current = Get-LiteWardenPackage
         if ($current -and $current.Status -eq 'Ok' -and [version]$current.Version -eq $version) {
             Assert-LiteWardenSignature (Join-Path $current.InstallLocation 'litewarden.exe')
             exit 10 # Verified same version, skip forced shutdown and deployment.
         }
     }
+    Send-SetupStage 'deploy'
     Add-AppxPackage -Path $PackagePath -ForceApplicationShutdown -ErrorAction Stop
     $deployed = $true
+    Send-SetupStage 'validate'
     $pkg = Wait-LiteWardenPackage $version
     $exe = Join-Path $pkg.InstallLocation 'litewarden.exe'
     Assert-LiteWardenSignature $exe
@@ -78,6 +85,7 @@ try {
     throw
 }
 # Repair only existing LiteWarden production tasks; never create an elevation grant.
+Send-SetupStage 'tasks'
 $existingTasks = Get-ScheduledTask -ErrorAction SilentlyContinue |
     Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -in 'LiteWardenAdminLaunch','LiteWardenAdminAutostart' }
 foreach ($task in $existingTasks) {

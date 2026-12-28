@@ -15,6 +15,10 @@ internal sealed class SetupForm : Form
     private readonly Label _titleLabel;
     private readonly Label _statusLabel;
     private readonly ProgressBar _progressBar;
+    private readonly Label _elapsedLabel;
+    private readonly Label _hintLabel;
+    private readonly Stopwatch _elapsed = Stopwatch.StartNew();
+    private bool _repeated;
 
     public SetupForm()
     {
@@ -23,7 +27,7 @@ internal sealed class SetupForm : Form
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(420, 148);
+        ClientSize = new Size(440, 156);
         BackColor = Color.FromArgb(15, 23, 42);
         ForeColor = Color.FromArgb(241, 245, 249);
         try
@@ -37,29 +41,44 @@ internal sealed class SetupForm : Form
 
         _titleLabel = new Label
         {
-            Text = "正在安装 LiteWarden（全功能版）",
+            Text = "正在安装 LiteWarden",
             Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold),
             AutoSize = false,
-            Bounds = new Rectangle(24, 20, 372, 26),
+            Bounds = new Rectangle(24, 18, 280, 26),
             ForeColor = Color.White
         };
 
         _statusLabel = new Label
         {
-            Text = "正在准备安装资源，请稍候...",
+            Text = "正在准备安装文件…",
             Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular),
             AutoSize = false,
-            Bounds = new Rectangle(24, 54, 372, 24),
-            ForeColor = Color.FromArgb(148, 163, 184)
+            Bounds = new Rectangle(24, 53, 392, 24),
+            ForeColor = Color.FromArgb(203, 213, 225)
         };
 
         _progressBar = new ProgressBar
         {
             Style = ProgressBarStyle.Marquee,
             MarqueeAnimationSpeed = 28,
-            Bounds = new Rectangle(24, 92, 372, 20)
+            Bounds = new Rectangle(24, 84, 392, 9)
         };
 
+        _elapsedLabel = new Label
+        {
+            Bounds = new Rectangle(304, 18, 112, 26),
+            TextAlign = ContentAlignment.MiddleRight,
+            ForeColor = Color.FromArgb(148, 163, 184)
+        };
+        _hintLabel = new Label
+        {
+            Text = "安装期间无需重复打开安装包。",
+            Bounds = new Rectangle(24, 108, 392, 28),
+            Font = new Font("Microsoft YaHei UI", 9f),
+            ForeColor = Color.FromArgb(148, 163, 184)
+        };
+        Controls.Add(_elapsedLabel);
+        Controls.Add(_hintLabel);
         Controls.Add(_titleLabel);
         Controls.Add(_statusLabel);
         Controls.Add(_progressBar);
@@ -68,18 +87,44 @@ internal sealed class SetupForm : Form
         Shown += async (_, __) => await RunInstallAsync();
     }
 
-    private void SetStatus(string text)
+    public void RefreshElapsed(bool repeated)
     {
-        if (InvokeRequired)
+        if (!_elapsed.IsRunning) return;
+        _elapsedLabel.Text = "已用 " + (int)_elapsed.Elapsed.TotalSeconds + " 秒";
+        _repeated |= repeated;
+        if (_repeated)
+            _hintLabel.Text = "正在继续原来的安装，无需再次打开。";
+        else if (_elapsed.Elapsed.TotalSeconds >= 15)
+            _hintLabel.Text = "此步骤可能需要一些时间，请保持窗口打开。";
+    }
+
+    private void OnStage(object sender, DataReceivedEventArgs args)
+    {
+        string text;
+        switch (args.Data)
         {
-            BeginInvoke(new Action<string>(SetStatus), text);
-            return;
+            case "LW_STAGE=verify": text = "正在校验安装包和数字签名…"; break;
+            case "LW_STAGE=check": text = "正在检查已安装的版本…"; break;
+            case "LW_STAGE=deploy": text = "Windows 正在安装应用…"; break;
+            case "LW_STAGE=validate": text = "正在核对安装结果和程序签名…"; break;
+            case "LW_STAGE=tasks": text = "正在检查启动任务，安装即将完成…"; break;
+            default: return;
         }
-        _statusLabel.Text = text;
+        BeginInvoke(new Action(() => { if (_elapsed.IsRunning) _statusLabel.Text = text; }));
+    }
+
+    private void Finish(string title)
+    {
+        RefreshElapsed(false);
+        _elapsed.Stop();
+        _titleLabel.Text = title;
+        _progressBar.Hide();
+        _hintLabel.Hide();
     }
 
     private async Task RunInstallAsync()
     {
+        bool launching = false;
         string tempDir = Path.Combine(Path.GetTempPath(), "LiteWardenSetup_" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -88,7 +133,6 @@ internal sealed class SetupForm : Form
                 Directory.CreateDirectory(tempDir);
                 string msixPath = Path.Combine(tempDir, "LiteWarden.msix");
                 string errLogPath = Path.Combine(tempDir, "install-error.txt");
-                SetStatus("正在验证安装包并配置受信任人证书...");
                 string script;
                 using (var reader = new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("Install.ps1")))
                     script = reader.ReadToEnd();
@@ -110,6 +154,7 @@ internal sealed class SetupForm : Form
                     "';try {\n" + script + "\nexit 0 } catch { $_.Exception.Message | Out-File -LiteralPath '" +
                     errLogPath.Replace("'", "''") + "' -Encoding utf8; exit 1 }";
                 string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
+                BeginInvoke(new Action(() => _statusLabel.Text = "正在启动 Windows 安装检查…"));
                 return RunAndCheck(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
                     "-NoProfile -NonInteractive -InputFormat None -EncodedCommand " + encoded,
                     "安装 LiteWarden MSIX 失败", errLogPath);
@@ -120,7 +165,8 @@ internal sealed class SetupForm : Form
                 Close();
                 return;
             }
-            SetStatus(alreadyInstalled ? "已安装当前版本。" : "安装完成！");
+            Finish(alreadyInstalled ? "已安装相同版本" : "安装完成");
+            _statusLabel.Text = "点击“确定”启动 LiteWarden。";
             MessageBox.Show(this,
                 (alreadyInstalled ? "已安装相同版本的 LiteWarden，无需重复安装。" : "LiteWarden 安装完成！") +
                 "\n\n点击“确定”启动应用。",
@@ -129,6 +175,7 @@ internal sealed class SetupForm : Form
                 MessageBoxIcon.Information
             );
 
+            launching = true;
             string launchScript = "$p = Get-AppxPackage -Name 'com.litewarden.app' | Select-Object -First 1; " +
                 "if ($p) { Start-Process 'explorer.exe' -ArgumentList ('shell:AppsFolder\\' + $p.PackageFamilyName + '!LiteWardenApp') }";
             string launchEncoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(launchScript));
@@ -143,10 +190,13 @@ internal sealed class SetupForm : Form
         }
         catch (Exception ex)
         {
-            SetStatus("安装失败。");
+            string stage = launching ? "启动应用" : _statusLabel.Text.TrimEnd('…');
+            string title = launching ? "已安装，但无法启动应用" : "安装失败";
+            Finish(title);
+            _statusLabel.Text = "出错时的步骤：" + stage;
             MessageBox.Show(this,
-                "安装过程中发生错误：\n\n" + ex.Message,
-                "LiteWarden 安装失败",
+                "出错时的步骤：" + stage + "\n\n" + ex.Message,
+                "LiteWarden " + title,
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error
             );
@@ -185,11 +235,12 @@ internal sealed class SetupForm : Form
         }
     }
 
-    private static bool RunAndCheck(string fileName, string arguments, string errorTitle, string errLogPath = null)
+    private bool RunAndCheck(string fileName, string arguments, string errorTitle, string errLogPath = null)
     {
         var psi = new ProcessStartInfo
         {
             FileName = fileName,
+            RedirectStandardOutput = true,
             Arguments = arguments,
             UseShellExecute = false,
             CreateNoWindow = true
@@ -202,11 +253,14 @@ internal sealed class SetupForm : Form
             {
                 throw new InvalidOperationException(errorTitle + "：无法启动 " + fileName);
             }
+            proc.OutputDataReceived += OnStage;
+            proc.BeginOutputReadLine();
             if (!proc.WaitForExit(180000))
             {
                 try { proc.Kill(); } catch { }
                 throw new InvalidOperationException(errorTitle + "：执行超时（超过 180 秒）");
             }
+            proc.WaitForExit(); // Drain pending stage callbacks before showing the result.
             if (proc.ExitCode == 10) return true; // Verified existing installation.
             if (proc.ExitCode != 0)
             {
@@ -258,7 +312,9 @@ internal static class SetupProgram
                 using (var timer = new System.Windows.Forms.Timer { Interval = 200 })
                 {
                     timer.Tick += delegate {
-                        if (signal.WaitOne(0)) SetForegroundWindow(GetLastActivePopup(form.Handle));
+                        bool repeated = signal.WaitOne(0);
+                        form.RefreshElapsed(repeated);
+                        if (repeated) SetForegroundWindow(GetLastActivePopup(form.Handle));
                     };
                     timer.Start();
                     Application.Run(form);
