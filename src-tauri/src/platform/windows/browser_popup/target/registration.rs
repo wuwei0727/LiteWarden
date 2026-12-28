@@ -335,6 +335,23 @@ pub(super) fn eligible(input: &IUIAutomationElement) -> bool {
     }
 }
 
+fn login_button(name: &str, input: RECT, button: RECT) -> Option<bool> {
+    let h = input.bottom - input.top;
+    if h <= 0 || button.bottom <= button.top || button.right <= button.left { return None; }
+    let center = button.left + (button.right - button.left) / 2;
+    match name {
+        "hide" | "hidepassword" | "concealpassword" | "隐藏" | "隐藏密码" | "隱藏密碼"
+            if button.left <= input.right + h / 2 && button.right >= input.right - h
+                && button.right - button.left <= 3 * h
+                && input.bottom.min(button.bottom) - input.top.max(button.top) >= h / 3 => Some(true),
+        "login" | "signin" | "logon" | "登录" | "登入" | "登錄" | "登录账号" | "登录账户"
+        | "continue" | "继续" | "繼續"
+            if (0..=6 * h).contains(&(button.top - input.bottom))
+                && (input.left..=input.right + h).contains(&center) => Some(false),
+        _ => None,
+    }
+}
+
 fn form(uia: &IUIAutomation, field: &IUIAutomationElement) -> Option<IUIAutomationElement> {
     unsafe {
         let walker = uia.RawViewWalker().ok()?;
@@ -528,6 +545,43 @@ impl Target {
         ))
     }
 
+    // 首次识别时密码可能已显示。只认同一登录表单中贴着密码框的显隐按钮和下方的登录操作。
+    pub(super) fn visible_login_controls(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> bool {
+        if self.docs.len() != 1 || self.page.scheme() != "https" || self.page.origin() != self.input_page.origin() {
+            return false;
+        }
+        let context = self.registration_context();
+        if signup(&context) || change(&context) || reset_page(&context)
+            || !has(&context, &["login", "signin", "登录", "登入", "logon"])
+        {
+            return false;
+        }
+        let Ok(rect) = (unsafe { input.CurrentBoundingRectangle() }) else { return false };
+        let scope = form(uia, input);
+        let Some(buttons) = bounded_controls(uia, &self.docs[0], Some(UIA_ButtonControlTypeId), 48, scope.as_ref()) else {
+            return false;
+        };
+        let mut toggle = false;
+        let mut submit = false;
+        for button in buttons {
+            if probe::check().is_err() { return false; }
+            let Ok(name) = (unsafe { button.CurrentName() }) else { continue };
+            let name = compact(&name.to_string());
+            let Ok(bounds) = (unsafe { button.CurrentBoundingRectangle() }) else { continue };
+            let Some(is_toggle) = login_button(&name, rect, bounds) else { continue };
+            if !unsafe { button.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool())
+                || !self.same_documents(uia, &button) { continue; }
+            match (&scope, form(uia, &button)) {
+                (Some(a), Some(b)) if same(uia, a, &b) => (),
+                (None, None) => (),
+                _ => continue,
+            }
+            if is_toggle { toggle = true; } else { submit = true; }
+            if toggle && submit { return true; }
+        }
+        false
+    }
+
     pub(super) fn check_login_pair(
         &self,
         input: &IUIAutomationElement,
@@ -651,7 +705,12 @@ impl Target {
             .iter()
             .map(|e| probe::check().map(|_| (protected_field(e), field_label(e))))
             .collect::<Result<_, _>>()?;
-        let indices = password_indices(&fields)?;
+        let indices = match password_indices(&fields) {
+            Err(_) if field_label(&self.field) == Label::Current
+                && self.verified_reveal(uia, &self.field)
+                && (edits.len() == 1 || self.find_pair(uia).is_ok()) => return Ok(None),
+            result => result?,
+        };
         let revealed = indices.iter().any(|&i| !fields[i].0);
         let mut passwords: Vec<_> = indices.iter().map(|&i| &edits[i]).collect();
         let old = if passwords.len() >= 2
@@ -721,11 +780,11 @@ impl Target {
         }
         if revealed && old.is_none() && second.is_none() {
             if !single_revealed_signup(&context, &a, known && !self.changing()) {
-                if account && self.verified_reveal(uia, first) {
-                    self.find_pair(uia)?;
+                if self.verified_reveal(uia, first) && (account || edits.len() == 1) {
+                    if account { self.find_pair(uia)?; }
                     return Ok(None);
                 }
-                return Err("明文密码框缺少原登录控件配对或明确注册信息");
+                return Err(super::REVEAL_NEEDS_PAIR);
             }
         } else if old.is_none()
             && !reset && step.is_none() && purpose(&context, &a, b.as_deref(), account, known)? == Purpose::Login
@@ -940,6 +999,27 @@ fn single_revealed_signup(context: &str, hint: &str, known: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visible_login_needs_aligned_controls() {
+        let field = RECT { left: 20, top: 100, right: 360, bottom: 150 };
+        let eye = RECT { left: 360, top: 102, right: 410, bottom: 148 };
+        let login = RECT { left: 20, top: 220, right: 410, bottom: 270 };
+        assert_eq!(login_button("hidepassword", field, RECT { right: 480, ..eye }), Some(true));
+        assert_eq!(login_button("hide", field, RECT { left: 430, right: 470, ..eye }), None);
+        for label in ["hide", "hidepassword", "隐藏密码"] {
+            assert_eq!(login_button(label, field, eye), Some(true));
+            assert_eq!(login_button(label, field, login), None);
+        }
+        for label in ["登录", "signin", "login"] {
+            assert_eq!(login_button(label, field, login), Some(false));
+            assert_eq!(login_button(label, field, eye), None);
+        }
+        for label in ["signup", "resetpassword", "设置密码", "showpassword", "forgotpassword"] {
+            assert_eq!(login_button(label, field, eye), None);
+            assert_eq!(login_button(label, field, login), None);
+        }
+    }
+
     #[test]
     fn pair_retry_requires_a_verified_anchor() {
         assert!(pair_continuity(true, false, None));

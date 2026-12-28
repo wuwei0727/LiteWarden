@@ -2,6 +2,8 @@ pub(crate) mod quick;
 mod otp;
 use super::identity::Kind;
 mod registration;
+pub(super) const REVEAL_UNVERIFIED: &str = "明文登录框与原账号或密码框不一致";
+const REVEAL_NEEDS_PAIR: &str = "明文密码框缺少原登录控件配对或明确注册信息";
 #[path = "password_receipt.rs"]
 mod receipt;
 pub(super) use receipt::PasswordReceipt;
@@ -305,13 +307,45 @@ impl ProfilePlan {
 }
 
 // 仅在焦点已离开原输入框时调用。弹出列表不能授权恢复焦点或写入。
+fn account_above(account: RECT, input: RECT) -> bool {
+    let height = input.bottom - input.top;
+    account.top < account.bottom && account.right > account.left
+        && account.left < input.right && account.right > input.left
+        && (0..=4 * height).contains(&(input.top - account.bottom))
+}
+
+fn verify_readonly_account(value: &str, username: &str) -> Result<(), &'static str> {
+    if !username.trim().is_empty() && value.trim() == username.trim() {
+        Ok(())
+    } else {
+        Err("页面显示的账号与所选账号不一致")
+    }
+}
+
+#[test]
+fn readonly_login_needs_a_nearby_matching_account() {
+    let rect = |left, top| RECT { left, top, right: left + 150, bottom: top + 35 };
+    let input = rect(30, 300);
+    assert!(account_above(rect(30, 215), input));
+    assert!(!account_above(rect(30, 30), input));
+    assert!(!account_above(rect(230, 215), input));
+    assert!(!account_above(rect(30, 350), input));
+    assert!(verify_readonly_account("user", "user").is_ok());
+    assert!(verify_readonly_account("user2", "user").is_err());
+    assert!(verify_readonly_account("", "").is_err());
+}
+
+fn candidate_list(kind: UIA_CONTROLTYPE_ID) -> bool {
+    [UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_MenuControlTypeId].contains(&kind)
+}
+
 fn search_focus_allowed(
     kind: UIA_CONTROLTYPE_ID,
     restore: bool,
     in_document: impl FnOnce() -> bool,
 ) -> bool {
     if !restore {
-        return kind != UIA_EditControlTypeId;
+        return kind != UIA_EditControlTypeId && kind != UIA_ComboBoxControlTypeId;
     }
     (kind == UIA_DocumentControlTypeId || kind == UIA_PaneControlTypeId) && in_document()
 }
@@ -322,6 +356,12 @@ fn showing_search_does_not_authorize_refocusing_or_switching_fields() {
         assert!(search_focus_allowed(kind, false, || false));
         assert!(!search_focus_allowed(kind, true, || true));
     }
+    for kind in [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId, UIA_ButtonControlTypeId] {
+        assert!(!candidate_list(kind));
+    }
+    assert!(candidate_list(UIA_ListItemControlTypeId));
+    assert!(candidate_list(UIA_MenuItemControlTypeId));
+    assert!(!search_focus_allowed(UIA_ComboBoxControlTypeId, false, || true));
     assert!(!search_focus_allowed(UIA_EditControlTypeId, false, || true));
 }
 
@@ -385,7 +425,7 @@ pub(super) fn probe_kind(e: &IUIAutomationElement) -> Result<Field, &'static str
 
 pub(super) struct Classification {
     pub usual: Result<Field, &'static str>,
-    resolved: Result<Field, &'static str>,
+    pub(super) resolved: Result<Field, &'static str>,
 }
 
 pub(super) fn classify_focus(field: &IUIAutomationElement) -> Classification {
@@ -445,7 +485,9 @@ pub(super) fn field_kind(element: &IUIAutomationElement) -> Result<Field, &'stat
 
 fn field_with_hint(element: &IUIAutomationElement, known: Option<String>) -> Result<Field, &'static str> {
     unsafe {
-        if element.CurrentControlType().ok() != Some(UIA_EditControlTypeId) {
+        let control = element.CurrentControlType().ok();
+        let combo = control == Some(UIA_ComboBoxControlTypeId);
+        if !combo && control != Some(UIA_EditControlTypeId) {
             return Err("焦点不是标准编辑框");
         }
         if !element.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
@@ -463,6 +505,15 @@ fn field_with_hint(element: &IUIAutomationElement, known: Option<String>) -> Res
         }
         if !protected_field(element) && unrelated_input(&hint) {
             return Err("搜索、筛选或非登录用途输入框");
+        }
+        // Chrome 将带 datalist 的账号框公开为组合框。排除普通下拉框和非账号字段。
+        if combo {
+            if !protected_field(element) && classify(false, &hint) == Some(Field::Username)
+                && element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).is_ok()
+            {
+                return Ok(Field::Username);
+            }
+            return Err("组合框不是可编辑账号框");
         }
         if !protected_field(element) && let Some(k) = identity_from_hint(element, &hint) {
             return Ok(match k {
@@ -934,26 +985,33 @@ fn document_edits(
 }
 
 fn controls(uia: &IUIAutomation, doc: &IUIAutomationElement, kind: UIA_CONTROLTYPE_ID) -> Option<Vec<IUIAutomationElement>> {
-    bounded_controls(uia, doc, kind, 32, None)
+    bounded_controls(uia, doc, Some(kind), 32, None)
 }
 
+// None 枚举登录表单的编辑框和组合框，单次查询保留 DOM 顺序。
 fn bounded_controls(
-    uia: &IUIAutomation, doc: &IUIAutomationElement, kind: UIA_CONTROLTYPE_ID,
+    uia: &IUIAutomation, doc: &IUIAutomationElement, kind: Option<UIA_CONTROLTYPE_ID>,
     limit: i32, form: Option<&IUIAutomationElement>,
 ) -> Option<Vec<IUIAutomationElement>> {
     unsafe {
         let edit = uia
             .CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
-                &VARIANT::from(kind.0),
+                &VARIANT::from(kind.unwrap_or(UIA_EditControlTypeId).0),
             )
             .ok()?;
+        let edit = if kind.is_none() {
+            let combo = uia.CreatePropertyCondition(
+                UIA_ControlTypePropertyId, &VARIANT::from(UIA_ComboBoxControlTypeId.0),
+            ).ok()?;
+            uia.CreateOrCondition(&edit, &combo).ok()?
+        } else { edit };
         let edits = doc.FindAll(TreeScope_Descendants, &edit).ok()?;
         let count = edits.Length().ok()?;
         if count > limit {
             // 仅在超出文档预算时缩小到明确的表单，读取错误不回退。
             probe::check().ok()?;
-            return controls(uia, form?, kind);
+            return bounded_controls(uia, form?, kind, 32, None);
         }
         (0..count).map(|i| edits.GetElement(i).ok()).collect()
     }
@@ -1444,7 +1502,15 @@ impl Target {
                         trace.stage("复用密码组")?;
                         Some(group)
                     }
-                    None => target.detect_registration(uia)?,
+                    None => match target.detect_registration(uia) {
+                        Err(REVEAL_NEEDS_PAIR) if !target.cross_origin_login()
+                            && target.find_pair(uia).err() == Some(REVEAL_UNVERIFIED) => {
+                            // 仅提供提示定位。快捷填充等其他调用方仍然收到拒绝。
+                            trace.blocked_login = Some(target);
+                            return Err(REVEAL_NEEDS_PAIR);
+                        }
+                        result => result?,
+                    },
                 };
                 if target.registration.is_none() && !target.verified_reveal(uia, &target.field) {
                     usual_kind?;
@@ -1462,6 +1528,7 @@ impl Target {
     // 只继承此前在同一文档确认过的受保护密码框和配对账号，不按名称猜测普通文本框。
     fn remember_login_pair(&mut self, uia: &IUIAutomation, old: &Self) {
         if old.kind == Field::Password && old.registration.is_none()
+            && old.verified_pair.is_some()
             && self.hwnd == old.hwnd && self.page == old.page && self.input_page == old.input_page
             && self.page.origin() == self.input_page.origin()
             && let Some(account) = &old.pair
@@ -1473,15 +1540,25 @@ impl Target {
     }
 
     fn verified_reveal(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> bool {
-        self.verified_pair.as_ref().is_some_and(|(_, password)| same(uia, password, input))
-            && !protected_field(input) && registration::login_label(input)
+        !protected_field(input) && registration::login_label(input)
             && registration::eligible(input) && otp::hint(&input_hint(input)) == otp::Hint::Other
             && self.check_login_pair(input).is_ok()
+            && match &self.verified_pair {
+                Some((_, password)) => same(uia, password, input),
+                None => self.visible_login_controls(uia, input),
+            }
     }
 
     fn checked_kind(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> Result<Field, &'static str> {
         if self.verified_reveal(uia, input) {
-            self.find_pair(uia)?;
+            if self.pair.is_some() || self.verified_pair.is_some() || self.kind != Field::Password {
+                let fresh = self.find_pair(uia)?;
+                if self.pair.as_ref().is_some_and(|old| !same(uia, old, &fresh)) {
+                    return Err("登录表单已变化");
+                }
+            } else if !self.form_edits(uia).is_some_and(|edits| edits.len() == 1 && same(uia, input, &edits[0])) {
+                return Err("登录表单已变化");
+            }
             return Ok(Field::Password);
         }
         if self.kind == Field::Totp { return probe_kind(input); }
@@ -1596,8 +1673,10 @@ impl Target {
     fn visible_edits(&self, uia: &IUIAutomation, form: Option<&IUIAutomationElement>) -> Option<Vec<IUIAutomationElement>> {
         unsafe {
             let mut visible = Vec::new();
-            for input in bounded_controls(uia, &self.docs[0], UIA_EditControlTypeId, 96, form)? {
+            for input in bounded_controls(uia, &self.docs[0], None, 96, form)? {
                 probe::check().ok()?;
+                if input.CurrentControlType().ok()? == UIA_ComboBoxControlTypeId
+                    && field_kind(&input) != Ok(Field::Username) { continue; }
                 if input.CurrentIsOffscreen().ok()?.as_bool()
                     || !input.CurrentIsEnabled().ok()?.as_bool()
                 {
@@ -1672,9 +1751,9 @@ impl Target {
         self.check_login_pair(input)?;
         if !protected_field(input) {
             if !self.verified_reveal(uia, input)
-                || !self.verified_pair.as_ref().is_some_and(|(a, _)| same(uia, a, &edits[account]))
+                || self.verified_pair.as_ref().is_some_and(|(a, _)| !same(uia, a, &edits[account]))
             {
-                return Err("明文登录框与原账号或密码框不一致");
+                return Err(REVEAL_UNVERIFIED);
             }
         } else if field_kind(input)? != Field::Password {
             return Err("目标未识别为密码框");
@@ -1690,6 +1769,23 @@ impl Target {
         } else {
             input.clone()
         })
+    }
+
+    // 在第一次确认保护状态时记录控件，避免浮窗已打开后切换显隐丢失原配对。
+    pub(super) fn remember_masked_pair(&mut self) {
+        if self.verified_pair.is_none() && let Some(login) = self.login_pair()
+            && let Some(account) = login.pair && protected_field(&login.field)
+        {
+            self.verified_pair = Some((account, login.field));
+        }
+    }
+
+    pub(super) fn login_masked_again(&self, uia: &IUIAutomation) -> bool {
+        match self.kind {
+            Field::Password => protected_field(&self.field),
+            Field::Username => self.find_pair(uia).is_ok_and(|p| protected_field(&p)),
+            _ => false,
+        }
     }
 
     pub fn paired(&self) -> bool {
@@ -1709,7 +1805,7 @@ impl Target {
             login.kind = Field::Password;
         }
         (login.kind == Field::Password && (protected_field(&login.field)
-            || login.verified_pair.is_some() && registration::login_label(&login.field))).then_some(login)
+            || registration::login_label(&login.field))).then_some(login)
     }
 
     pub(super) fn login_account(&self) -> Option<String> {
@@ -1742,11 +1838,12 @@ impl Target {
             Field::Username => Field::Password,
             _ => return None,
         };
-        if field_kind(&next.field).ok()? != next.kind { return None; }
+        if next.checked_kind(uia, &next.field).ok()? != next.kind { return None; }
         let login = next.login_pair()?;
-        if !protected_field(&login.field) || field_kind(login.pair.as_ref()?).ok()? != Field::Username {
+        if login.checked_kind(uia, &login.field).ok()? != Field::Password || field_kind(login.pair.as_ref()?).ok()? != Field::Username {
             return None;
         }
+        if !same(uia, &login.find_pair(uia).ok()?, login.pair.as_ref()?) { return None; }
         login.check_login_pair(&login.field).ok()?;
         next.paired_username = if next.kind == Field::Password { Some(login.login_account()?) } else { None };
         next.refresh_display_rect(uia).ok()?;
@@ -1918,8 +2015,12 @@ impl Target {
 
     // 页面动画可能在识别期间改变坐标。只跟随原文档、原焦点控件，不替换写入目标。
     pub(super) fn refresh_display_rect(&mut self, uia: &IUIAutomation) -> Result<(), &'static str> {
-        if self.display_focus(uia)?.is_some() {
-            return Err("输入焦点已变化");
+        if let Some(control) = self.display_focus(uia)? {
+            if self.kind != Field::Username || self.registration.is_some()
+                || !candidate_list(UIA_CONTROLTYPE_ID(control)) || !self.same_documents(uia, &self.field)
+            {
+                return Err("输入焦点已变化");
+            }
         }
         self.sample_rect(uia)
     }
@@ -1952,17 +2053,17 @@ impl Target {
             if self.field.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool()) {
                 return Ok(None);
             }
-            if probe::scanning() {
-                return Err("输入焦点已变化");
-            }
             let Ok(focus) = uia.GetFocusedElement() else {
-                return Ok(Some(0));
+                return if probe::scanning() { Err("输入焦点已变化") } else { Ok(Some(0)) };
             };
             if same(uia, &focus, &self.field) {
                 return Ok(None);
             }
             let control = focus.CurrentControlType().unwrap_or_default();
-            if control == UIA_EditControlTypeId {
+            if probe::scanning() && !candidate_list(control) {
+                return Err("输入焦点已变化");
+            }
+            if control == UIA_EditControlTypeId || control == UIA_ComboBoxControlTypeId {
                 return Err("已切换到其他编辑框");
             }
             Ok(Some(control.0))
@@ -1994,7 +2095,7 @@ impl Target {
         ));
         // 展开只核对锚点，避免浏览器异步 SetFocus 抢走搜索框焦点。
         if restore {
-            self.refocus_login(uia, Some(&focus))
+            self.refocus_login(uia, &focus)
         } else if self.same_documents(uia, &self.field)
             && self.checked_kind(uia, &self.field)? == self.kind
             && unsafe { GetForegroundWindow() } == self.hwnd
@@ -2007,29 +2108,42 @@ impl Target {
 
     // 仅响应用户明确点选。焦点落在其他编辑框、页面变化时不抢回焦点。
     pub fn restore_clicked_field(&self, uia: &IUIAutomation) -> Result<(), &'static str> {
-        if self.display_focus(uia)?.is_none() {
-            return Ok(());
+        match self.validate(uia) {
+            Err("输入焦点已变化") => {}
+            other => return other,
         }
-        self.refocus_login(uia, None)
+        self.validate_page()?;
+        let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| "无法确认输入焦点")?;
+        let kind = unsafe { focus.CurrentControlType() }.map_err(|_| "无法确认焦点类型")?;
+        crate::diag_log::debug("browser-popup", &format!("点选登录条目时复核焦点，控件类型={}", kind.0));
+        if same(uia, &focus, &self.field) {
+            return self.validate(uia);
+        }
+        if !candidate_list(kind) && !search_focus_allowed(kind, true, || {
+            self.docs.first().is_some_and(|doc| same(uia, &focus, doc))
+                || self.same_documents(uia, &focus)
+        }) {
+            return Err("已离开原登录框");
+        }
+        self.refocus_login(uia, &focus)
     }
 
-    fn refocus_login(&self, uia: &IUIAutomation, expected: Option<&IUIAutomationElement>) -> Result<(), &'static str> {
+    fn refocus_login(&self, uia: &IUIAutomation, expected: &IUIAutomationElement) -> Result<(), &'static str> {
         if !self.same_documents(uia, &self.field)
             || self.checked_kind(uia, &self.field)? != self.kind
             || unsafe { GetForegroundWindow() } != self.hwnd
         {
             return Err("原登录框已变化");
         }
-        if let Some(expected) = expected {
-            let current = unsafe { uia.GetFocusedElement() }.map_err(|_| "无法确认输入焦点")?;
-            if !same(uia, expected, &current) {
-                return self.validate(uia);
-            }
+        let current = unsafe { uia.GetFocusedElement() }.map_err(|_| "无法确认输入焦点")?;
+        if !same(uia, expected, &current) {
+            return self.validate(uia);
         }
         unsafe { self.field.SetFocus() }.map_err(|_| "原登录框拒绝恢复焦点")?;
         for _ in 0..6 {
-            if self.display_focus(uia)?.is_none() {
-                return self.validate(uia);
+            match self.validate(uia) {
+                Err("输入焦点已变化") => {}
+                other => return other,
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -2144,6 +2258,33 @@ impl Target {
     }
 
     // 仅接受页面上可见的完整账号标识，不能用标题、相似域名或候选顺序推断。
+    // 分步登录页常把已选账号放在表单外的只读框。仅接受同文档、紧靠上方且非密码的账号框。
+    fn readonly_login(&self, uia: &IUIAutomation) -> Result<Option<(IUIAutomationElement, String)>, &'static str> {
+        let mut found = None;
+        for field in bounded_controls(uia, &self.docs[0], Some(UIA_EditControlTypeId), 96, None)
+            .ok_or("无法核对分步账号")?
+        {
+            if same(uia, &field, &self.field) { continue; }
+            unsafe {
+                let Ok(rect) = field.CurrentBoundingRectangle() else { continue };
+                if !account_above(rect, self.rect)
+                    || !field.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool())
+                    || protected_field(&field) || !self.same_documents(uia, &field)
+                { continue; }
+                let label = input_hint(&field);
+                if classify(false, &label) != Some(Field::Username) || registration::revealed_candidate(&field) {
+                    continue;
+                }
+                let pattern = value_pattern(&field).ok_or("账号框不可读")?;
+                if !pattern.CurrentIsReadOnly().is_ok_and(|v| v.as_bool()) { continue; }
+                let account = pattern.CurrentValue().map_err(|_| "只读账号不可读")?.to_string();
+                if found.is_some() || account.trim().is_empty() { return Err("无法唯一确认只读账号"); }
+                found = Some((field, account));
+            }
+        }
+        Ok(found)
+    }
+
     pub fn verify_password_step(
         &self,
         uia: &IUIAutomation,
@@ -2151,13 +2292,21 @@ impl Target {
     ) -> Result<(), &'static str> {
         if self.kind != Field::Password
             || self.registration.is_some()
-            || !protected_field(&self.field)
+            || self.checked_kind(uia, &self.field)? != Field::Password
             || self.docs.len() != 1
-            || !self
-                .form_edits(uia)
-                .is_some_and(|edits| edits.len() == 1 && same(uia, &edits[0], &self.field))
         {
             return Err("未确认唯一登录密码框");
+        }
+        let readonly = self.readonly_login(uia)?;
+        let mut edits = self.form_edits(uia).ok_or("无法检查当前表单")?;
+        if let Some((field, _)) = &readonly {
+            edits.retain(|e| !same(uia, e, field));
+        }
+        if edits.len() != 1 || !same(uia, &edits[0], &self.field) {
+            return Err("未确认唯一登录密码框");
+        }
+        if let Some((_, value)) = readonly {
+            return verify_readonly_account(&value, username);
         }
         unsafe {
             let condition = uia
@@ -2384,6 +2533,88 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "独立前台 Chrome，实站仅检查控件，虚构域名才写入测试值"]
+    fn chrome_login_visibility() {
+        use windows::Win32::System::Com::*;
+        let hwnd = HWND(std::env::var("LW_TEST_HWND").unwrap().parse::<isize>().unwrap() as _);
+        let mode = std::env::var("LW_LOGIN_CASE").unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            assert_eq!(GetForegroundWindow(), hwnd);
+            assert!(get_window_title(hwnd).starts_with("LW-CF-83"));
+            let uia = crate::platform::windows::browser_url::automation().unwrap();
+            let pid = uia.ElementFromHandle(hwnd).unwrap().CurrentProcessId().unwrap() as u32;
+            let mut trace = Default::default();
+            let captured = Target::capture(&uia, hwnd, pid, &mut trace, std::iter::empty(), None, None);
+            if mode == "reject-step" {
+                if let Ok(t) = captured {
+                    assert!(t.verify_password_step(&uia, "fixture@example.test").is_err());
+                }
+                return;
+            }
+            if mode == "blocked" {
+                assert!(captured.is_err());
+                assert!(trace.blocked_login.is_some());
+                return;
+            }
+            let mut t = captured.unwrap();
+            if mode == "step" || mode == "password" {
+                assert_eq!(t.kind, Field::Password);
+                assert!(t.registration.is_none());
+                if mode == "step" {
+                    assert!(t.verify_password_step(&uia, "other@example.test").is_err());
+                    t.verify_password_step(&uia, "fixture@example.test").unwrap();
+                } else {
+                    t.pair_username(&uia).unwrap();
+                }
+                let input = t.checked_input(&uia, Field::Password).unwrap();
+                if t.page.as_str() == "https://lw-reveal.test/login" && t.input_page == t.page {
+                    input.write("fixture-only").unwrap();
+                }
+                return;
+            }
+            assert_eq!(t.kind, Field::Username);
+            if mode == "unverified" || mode == "reject" {
+                assert!(!t.paired());
+                if mode == "unverified" { assert_eq!(trace.pair_reason, Some(REVEAL_UNVERIFIED)); }
+                assert!(t.checked_login_input(&uia, Field::Password, None).is_err());
+                return;
+            }
+            assert!(t.paired());
+            if matches!(mode.as_str(), "blur" | "switch") {
+                for _ in 0..100 {
+                    if t.validate(&uia).is_err() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                assert_eq!(t.validate(&uia), Err("输入焦点已变化"));
+                if mode == "switch" {
+                    assert!(t.restore_clicked_field(&uia).is_err());
+                    return;
+                }
+                t.restore_clicked_field(&uia).unwrap();
+            }
+            t.remember_masked_pair();
+            assert_eq!(t.verified_pair.is_some(), mode != "visible");
+            if mode == "toggle" || mode == "replace" {
+                for _ in 0..120 {
+                    if !protected_field(t.pair.as_ref().unwrap()) { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                assert!(!protected_field(t.pair.as_ref().unwrap()));
+                if mode == "replace" {
+                    assert!(t.checked_login_input(&uia, Field::Password, None).is_err());
+                    return;
+                }
+            }
+            t.checked_login_input(&uia, Field::Password, None).unwrap();
+            if t.page.as_str() == "https://lw-reveal.test/login" && t.input_page == t.page {
+                t.checked_login_input(&uia, Field::Username, None).unwrap().write("fixture-user").unwrap();
+                t.checked_login_input(&uia, Field::Password, None).unwrap().write("fixture-only").unwrap();
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "独立 Chrome LW-Reveal-83 登录页，设置 LW_TEST_HWND 后切换显示密码"]
     fn chrome_revealed_login() {
         use windows::Win32::System::Com::*;
@@ -2418,7 +2649,8 @@ mod tests {
             };
             assert_eq!(target.kind, Field::Password);
             target.pair_username(&uia).unwrap();
-            let old = target.clone();
+            let mut old = target.clone();
+            old.remember_masked_pair();
             for _ in 0..200 {
                 if !protected_field(&target.field) {
                     break;

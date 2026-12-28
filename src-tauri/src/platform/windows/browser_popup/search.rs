@@ -474,7 +474,7 @@ impl Popup {
         state: &AppState,
         uia: &IUIAutomation,
     ) -> Result<(), &'static str> {
-        if self.compact_login() && self.focus_gap.is_some() {
+        if self.compact_login() {
             self.check_session(state)?;
             self.target.restore_clicked_field(uia)?;
         }
@@ -510,6 +510,14 @@ impl Popup {
         } else {
             self.check_session(state)?;
             let control = self.target.display_focus(uia)?;
+            // 显隐按钮可能保留输入焦点，不一定再触发 UIA 焦点通知。重新走完整识别，不复用选择。
+            if control.is_none()
+                && self.data.needs_mask()
+                && self.mask_check.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(350))
+            {
+                self.mask_check = Some(Instant::now());
+                if self.target.login_masked_again(uia) { return Err("密码已隐藏，重新识别"); }
+            }
             if control.is_some() && !self.compact_login() {
                 return Err("输入焦点已变化");
             }

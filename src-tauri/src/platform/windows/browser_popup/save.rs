@@ -133,11 +133,13 @@ pub(super) fn track_login(
     let mut expires = Instant::now() + Duration::from_secs(180);
     if let Some(old) = slot && let Some(login) = &old.login && login.offered {
         login.stop("重新进入登录表单，独立跟踪本次登录");
-        // 已经编辑的草稿保留到用户处理或锁库，不能被下一次登录覆盖。
+        // 已经编辑的草稿保留到用户处理，不能被下一次登录覆盖。
         if let Ok(mut guard) = state.session.try_lock()
             && let Some(s) = guard.as_mut().filter(|s| s.session_id == old.session)
         {
+            let before = s.registrations.len();
             s.registrations.retain(|d| d.id != old.watch.id || !d.login_reminder || d.edit.is_some() || !d.password.is_empty());
+            if before != s.registrations.len() { s.record_drafts(state); }
         }
         *slot = None;
     }
@@ -211,6 +213,7 @@ impl ManualReminder {
         let session = guard.as_mut().filter(|s| s.session_id == self.session).ok_or("登录会话已变化")?;
         input.write(&secret).ok_or("浏览器拒绝写入密码")?;
         self.record_entry(&mut session.registrations, secret);
+        session.record_drafts(state);
         drop(guard);
         // 新订阅只关心填入之后的修改，避免旧订阅的异步写入通知清掉本次密码。
         let mut login = login::Login::start(uia, popup.data.id, &self.target);
@@ -298,7 +301,9 @@ impl ManualReminder {
                 // 用户可能已从主窗口保存或丢弃，不能再次创建。
                 if !session.registrations.iter().any(|d| d.id == id) { return true; }
             } else {
+                let before = session.registrations.len();
                 session.registrations.retain(|d| d.id != self.watch.id || d.edit.is_some());
+                if before != session.registrations.len() { session.record_drafts(state); }
             }
         }
         if self.login.as_ref().is_some_and(login::Login::ended) { return true; }
@@ -319,7 +324,7 @@ impl ManualReminder {
             let site = self.target.input_page.origin().ascii_serialization();
             let password = existing.as_ref().map_or("", |d| d.password.as_str());
             if let Some(reason) = skip_login_reminder(&session.snapshot.ciphers, &site, &self.username, password) {
-                if existing.is_some_and(|d| d.edit.is_none()) { session.remove_registration(&draft_id); }
+                if existing.is_some_and(|d| d.edit.is_none()) { session.remove_registration(&draft_id); session.record_drafts(state); }
                 login.stop(reason);
                 return true;
             }
@@ -335,6 +340,7 @@ impl ManualReminder {
                 login_reminder: self.login.is_some(), edit: None,
             });
         }
+        session.record_drafts(state);
         drop(guard);
         if let Some(login) = &mut self.login {
             login.offered = true;
@@ -351,7 +357,7 @@ const PANEL: &str = "login-save";
 // WebView 的可见性缓存可能仍为 false，单独调用 hide 会留下空白的置顶窗口。
 static OWNER: AtomicIsize = AtomicIsize::new(0);
 static CLOSING: AtomicBool = AtomicBool::new(false);
-// 首次创建时前端还没有注册事件，保留草稿 ID 到监听就绪。密码仍只在会话中。
+// 首次创建时前端还没有注册事件，保留草稿 ID 到监听就绪。不传递密码。
 static PENDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn take_pending() -> Option<String> {
@@ -639,6 +645,7 @@ fn details(d: &RegistrationDraft) -> RegistrationEdit {
 pub struct Request {
     op: String,
     id: String,
+    ids: Option<Vec<String>>,
     edit: Option<RegistrationEdit>,
     height: Option<i32>,
     uri: Option<String>,
@@ -648,7 +655,7 @@ pub struct Request {
     separate: Option<bool>,
 }
 
-// 返回是否需要保留内存草稿。临时切窗可恢复，明确关闭后只保留已填写的草稿。
+// 返回是否需要保留草稿。临时切窗可恢复，明确关闭后只保留已填写的草稿。
 fn park_draft(draft: &mut RegistrationDraft, edit: Option<RegistrationEdit>, pause: bool) -> bool {
     if pause {
         draft.edit = edit;
@@ -675,7 +682,7 @@ fn draft_summary(draft: &RegistrationDraft) -> Value {
 }
 
 fn main_draft_op(op: &str) -> bool {
-    matches!(op, "list" | "load" | "lookup" | "stash" | "discard" | "save")
+    matches!(op, "list" | "load" | "lookup" | "stash" | "discard" | "clear" | "save")
 }
 
 #[tauri::command]
@@ -687,6 +694,7 @@ pub async fn login_save(
     let Request {
         op,
         id,
+        ids,
         edit,
         height,
         uri,
@@ -716,16 +724,28 @@ pub async fn login_save(
     }
     // 云端写入期间会释放会话锁，避免主窗口和浮窗重复提交或同时丢弃。
     static WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _write = if matches!(op.as_str(), "save" | "discard" | "stash") {
+    let _write = if matches!(op.as_str(), "save" | "discard" | "clear" | "stash") {
         Some(WRITE.try_lock().map_err(|_| "正在处理草稿，请稍后重试")?)
     } else { None };
     let mut guard = state.session.lock().await;
     let session = guard.as_mut().ok_or("密码库已锁定")?;
     if embedded && op == "list" {
-        return Ok(Value::Array(session.registrations.iter().rev().map(draft_summary).collect()));
+        let warning = session.draft_warning(&state);
+        let rows: Vec<_> = session.registrations.iter().rev().map(draft_summary).collect();
+        return Ok(json!({ "rows": rows, "warning": warning }));
     }
-    if embedded && active() && matches!(op.as_str(), "save" | "discard" | "stash") {
+    if embedded && active() && matches!(op.as_str(), "save" | "discard" | "clear" | "stash") {
         return Err("请先关闭正在核对的保存浮窗，再重试".into());
+    }
+    if embedded && matches!(op.as_str(), "discard" | "clear") {
+        if op == "clear" {
+            session.discard_drafts(&state, &ids.ok_or("缺少待清理草稿")?, true)?;
+        } else {
+            session.discard_drafts(&state, &[id], false)?;
+        }
+        drop(guard);
+        let _ = window.emit_to("quick-access", "registration-saved", ());
+        return Ok(Value::Null);
     }
     let draft = session
         .registrations
@@ -760,14 +780,9 @@ pub async fn login_save(
                 .map(|c| json!({"id": c.id,"name": c.name,"folderId":c.folder_id,"revision": c.revision_date})).collect();
             return Ok(json!(found));
         }
-        "discard" if embedded => {
-            session.remove_registration(&id);
-            drop(guard);
-            let _ = window.emit_to("quick-access", "registration-saved", ());
-            return Ok(Value::Null);
-        }
         "stash" if embedded => {
             draft.edit = Some(edit.ok_or("缺少草稿内容")?);
+            session.persist_drafts(&state)?;
             return Ok(Value::Null);
         }
         "park" | "pause" => {
@@ -786,6 +801,7 @@ pub async fn login_save(
             if !park_draft(draft, edit, pause) {
                 session.remove_registration(&id);
             }
+            session.persist_drafts(&state)?;
             drop(guard);
             hide(&window)?;
             if resume {
@@ -825,6 +841,7 @@ pub async fn login_save(
         }
         if draft.login_reminder && unchanged_login(current, &e) {
             session.remove_registration(&id);
+            session.persist_drafts(&state)?;
             drop(guard);
             let _ = window.emit_to("quick-access", "registration-saved", ());
             if !embedded { hide(&window)?; }
@@ -876,6 +893,7 @@ pub async fn login_save(
         && s.registrations.iter().any(|r| r.id == id)
     {
         s.remove_registration(&id);
+        s.record_drafts(&state);
         let _ = window.emit_to("main", "vault-synced", &snapshot);
         let _ = window.emit_to("quick-access", "registration-saved", ());
     }

@@ -46,6 +46,10 @@ pub(super) fn hint(text: &str) -> Hint {
     ]) || s.replace("forgotpassword", "").contains("otp");
     if has(&[
         "captcha",
+        "支付", "付款", "转账", "轉帳", "交易確認", "交易确认",
+        "payment", "checkout", "transferconfirmation", "confirmtransaction",
+        "注册", "註冊", "创建账号", "建立帳戶", "signup", "createaccount",
+        "修改密码", "修改密碼", "更改密碼", "更改密码", "changepassword",
         "recoverycode",
         "backupcode",
         "恢复码",
@@ -119,6 +123,7 @@ pub(in super::super) struct Codes {
     rects: Vec<RECT>,
     pub automatic: bool,
     pub contextual: bool,
+    pub readonly_account: Option<String>,
 }
 
 pub(super) fn empty(e: &IUIAutomationElement) -> bool {
@@ -239,7 +244,23 @@ fn authenticator_instruction(text: &str) -> bool {
         || ordered(&[action, app, &["generated", "generates", "shows"], &["code"]])
 }
 
-// 单框可能没有 autocomplete。只有同时具备双因素标题和登录挑战说明才提升置信度。
+// 只读取路径分段，不使用域名、查询参数或页面中可能含有的令牌。
+fn challenge_route(path: &str) -> Hint {
+    let mut challenge = false;
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
+        let segment = segment.to_ascii_lowercase();
+        match segment.as_str() {
+            "reset" | "recovery" | "reset-password" | "change-password" | "register"
+            | "signup" | "sign-up" | "checkout" | "payment" | "transfer" | "enroll"
+            | "setup" | "sms" | "email" | "email-code" | "backup-code" => return Hint::Excluded,
+            "mfa" | "2fa" | "mfa-challenge" | "two-factor" | "two_factor" | "two-factor-authentication" => challenge = true,
+            _ => {}
+        }
+    }
+    if challenge { Hint::Manual } else { Hint::Other }
+}
+
+// 页面证据只决定能否参与登录续填。窗口、来源、会话、账号和时限由 Follow 复核。
 #[derive(Default)]
 struct ChallengeText {
     title: bool,
@@ -262,12 +283,15 @@ impl ChallengeText {
         let s = &self.fragments;
         self.excluded |= hint(&format!("{s} verification code")) == Hint::Excluded;
         self.title |= ["twofactorauthentication", "multifactorauthentication",
-            "twofactorverification", "双因素认证", "双重验证", "雙因素驗證", "兩步驗證"]
+            "twofactorverification", "双因素认证", "雙因素認證", "双因素验证", "雙因素驗證",
+            "双重验证", "雙重驗證", "两步验证", "兩步驗證", "两步认证", "兩步認證"]
             .iter().any(|t| s.contains(t));
         let prompt = &self.nearby;
-        self.prompt |= prompt.contains("secondfactor")
-            && (prompt.contains("required") || prompt.contains("enter"))
-            && (prompt.contains("login") || prompt.contains("signin"));
+        // 仅作未标注控件的辅助证据。标题和附近的登录动作可以来自不同文本节点。
+        let login = ["登入", "登录", "login", "signin"].iter().any(|word| prompt.contains(word));
+        let action = ["完成", "輸入", "输入", "required", "enter", "complete"]
+            .iter().any(|word| prompt.contains(word));
+        self.prompt |= login && action;
     }
 
     fn classify(&self, nearby: Option<Hint>) -> (Hint, bool) {
@@ -286,6 +310,22 @@ impl ChallengeText {
             return (Hint::Manual, false);
         }
         (Hint::Other, false)
+    }
+
+    fn form_evidence(&self, nearby: Option<Hint>, route: Hint, structured: bool) -> (Hint, bool) {
+        let (purpose, linked) = self.classify(nearby);
+        if route == Hint::Excluded || purpose == Hint::Excluded {
+            return (Hint::Excluded, false);
+        }
+        if purpose == Hint::Authenticator {
+            return (purpose, false);
+        }
+        // 明确的验证码输入语义或完整六格，仍需独立的二步验证信号。
+        // 不要求页面出现特定提示句，也不把单独的 one-time-code 当成验证器。
+        if linked || (structured && (self.title || route == Hint::Manual)) {
+            return (Hint::Manual, true);
+        }
+        (purpose, false)
     }
 
     fn qualifies(&self) -> bool {
@@ -368,6 +408,26 @@ fn value_is(e: &IUIAutomationElement, expected: &str) -> bool {
             .is_some_and(|s| s.as_wide().iter().copied().eq(expected.encode_utf16()))
 }
 
+// 同列的其他登录框隔开了上方字段标签与验证码说明。旁列控件不能遮断本列提示。
+fn separated_by_input(first: RECT, last: RECT, label: RECT, preceding: &[RECT]) -> bool {
+    preceding.iter().any(|r| {
+        label.bottom <= r.top && r.bottom <= first.top
+            && r.left < last.right && r.right > first.left
+            && label.left < r.right && label.right > r.left
+    })
+}
+
+#[test]
+fn login_fields_separate_account_labels_from_code_instructions() {
+    let rect = |left, top| RECT { left, top, right: left + 300, bottom: top + 30 };
+    let code = rect(0, 200);
+    let password = rect(0, 120);
+    assert!(separated_by_input(code, code, rect(0, 20), &[password]));
+    assert!(!separated_by_input(code, code, rect(0, 160), &[password]));
+    assert!(!separated_by_input(code, code, rect(0, 20), &[rect(320, 120)]));
+    assert!(!separated_by_input(code, code, rect(0, 20), &[]));
+}
+
 fn otp_visible(r: RECT) -> bool {
     r.right - r.left > 2 && r.bottom - r.top > 2
 }
@@ -381,7 +441,7 @@ fn otp_ignores_tiny_helper_but_keeps_six_boxes() {
 }
 
 impl Target {
-    fn heading(&self, uia: &IUIAutomation, first: RECT, last: RECT) -> Option<(Hint, bool)> {
+    fn heading(&self, uia: &IUIAutomation, first: RECT, last: RECT, structured: bool, preceding: &[RECT]) -> Option<(Hint, bool)> {
         unsafe {
             let height = first.bottom - first.top;
             let scan_prompt = first != last || first.right - first.left > 2 * height;
@@ -412,6 +472,7 @@ impl Target {
                 probe::check().ok()?;
                 let e = labels.GetElement(i).ok()?;
                 let bounds = e.CachedBoundingRectangle().ok()?;
+                if separated_by_input(first, last, bounds, preceding) { continue; }
                 let gap = label_gap(first, last, bounds);
                 let above = first.top - bounds.bottom;
                 if gap.is_none() && !(scan_prompt && (0..=6 * height).contains(&above)
@@ -451,7 +512,7 @@ impl Target {
                 nearby.push((gap, h));
             }
             let hint = nearby_hint(nearby.into_iter());
-            Some(if scan_prompt { challenge.classify(hint) } else { (hint.unwrap_or(Hint::Other), false) })
+            Some(challenge.form_evidence(hint, challenge_route(self.input_page.path()), structured))
         }
     }
 
@@ -477,7 +538,20 @@ impl Target {
             edits.push(self.field.clone());
             crate::diag_log::debug("browser-popup", "动态码枚举为空，已复核原焦点");
         }
-        let single = edits.len() == 1;
+        let mut preceding = Vec::new();
+        let readonly_account = if self.docs.len() == 1
+            && let Some((account, value)) = self.readonly_login(uia).ok()?
+        {
+            // 即使只读账号位于 form 外，其上方的邮箱标签仍属于账号，不是验证码提示。
+            preceding.push(unsafe { account.CurrentBoundingRectangle().ok()? });
+            edits.retain(|e| !same(uia, e, &account));
+            Some(value)
+        } else { None };
+        let field_count = edits.len();
+        let single = field_count == 1;
+        if challenge_route(self.input_page.path()) == Hint::Excluded {
+            return reject("非登录验证流程");
+        }
         let walker = unsafe { uia.RawViewWalker().ok()? };
         let parent = unsafe { walker.GetParentElement(&self.field).ok()? };
         let mut items = Vec::new();
@@ -492,7 +566,7 @@ impl Target {
             return reject("分组提示为其他验证方式");
         }
         let mut strong = hint(&group) == Hint::Authenticator;
-        let mut contextual = false;
+        let mut explicit_code = false;
         let mut digit = false;
         let mut unnamed = false;
         for e in edits {
@@ -509,12 +583,17 @@ impl Target {
             match role {
                 Hint::Excluded => return reject("字段属于其他验证方式"),
                 Hint::Other if candidate == Ok(Field::Totp) => unnamed = true,
-                Hint::Other => continue,
+                Hint::Other => {
+                    if matches!(candidate, Ok(Field::Username | Field::Password)) {
+                        preceding.push(unsafe { e.CurrentBoundingRectangle().ok()? });
+                    }
+                    continue;
+                }
                 Hint::Authenticator => strong = true,
                 Hint::Digit => {
                     digit = true;
                 }
-                Hint::Manual => (),
+                Hint::Manual => explicit_code = true,
             }
             if candidate.ok()? != Field::Totp || (require_empty && !empty(&e)) {
                 return reject("候选类型变化或已有内容");
@@ -526,7 +605,9 @@ impl Target {
             return reject("原焦点不在可写候选组");
         }
         // 逐格核对同组关系、尺寸和位置。
-        if items.len() == 6 {
+        let segmented = items.len() == 6;
+        let mut needs_label = false;
+        if segmented {
             // 部分组件给每一个格子单独包一层容器。仍要求同一表单、共同分组和完整的一行。
             let mut wrapped = false;
             let mut last: Option<RECT> = None;
@@ -553,39 +634,33 @@ impl Target {
                 }
                 last = Some(r);
             }
-            let needs_label = wrapped
+            needs_label = wrapped
                 || ((unnamed || digit)
                     && !matches!(hint(&group), Hint::Manual | Hint::Authenticator));
-            if needs_label || !strong {
-                let first = unsafe { items[0].CurrentBoundingRectangle().ok()? };
-                match self.heading(uia, first, last?).map(|pair| pair.0) {
-                    Some(Hint::Authenticator) => strong = true,
-                    Some(Hint::Manual) => strong = false,
-                    Some(Hint::Excluded) => return reject("邻近说明为其他验证方式"),
-                    _ if needs_label => return reject("分格缺少验证说明"),
-                    _ => (),
-                }
-            }
         } else if items.len() != 1 || digit {
             return reject("分格数量不完整");
-        } else {
-            let r = unsafe { self.field.CurrentBoundingRectangle().ok()? };
-            let evidence = self.heading(uia, r, r);
-            contextual = single && !strong && evidence.is_some_and(|(_, context)| context);
-            match evidence.map(|pair| pair.0) {
-                Some(Hint::Excluded) => return reject("邻近说明为其他验证方式"),
-                Some(Hint::Authenticator) if single => strong = true,
-                Some(Hint::Authenticator) if unnamed => strong = false,
-                Some(Hint::Manual) if unnamed => strong = false,
-                Some(Hint::Other) if single && hint(&group) == Hint::Manual => strong = false,
-                _ if unnamed && !(strong && single) => return reject("单框缺少验证器说明"),
-                _ => (),
-            }
         }
         let rects = items
             .iter()
             .map(|e| unsafe { e.CurrentBoundingRectangle().ok() })
             .collect::<Option<Vec<_>>>()?;
+        // 单框与六格统一评估，写入前的重新扫描也走同一条路径。
+        let isolated = field_count == items.len();
+        let structured = isolated && (segmented || explicit_code);
+        let evidence = self.heading(uia, *rects.first()?, *rects.last()?, structured, &preceding);
+        let linked = evidence.is_some_and(|(_, linked)| linked);
+        match evidence.map(|pair| pair.0) {
+            Some(Hint::Excluded) => return reject("邻近说明为其他验证方式"),
+            Some(Hint::Authenticator) if single || segmented => strong = true,
+            Some(Hint::Manual) if (segmented && needs_label) || (!segmented && unnamed) => strong = false,
+            Some(Hint::Manual) => (),
+            Some(Hint::Other) if single && hint(&group) == Hint::Manual => strong = false,
+            _ if needs_label => return reject("分格缺少验证说明"),
+            _ if !segmented && unnamed && !(strong && single) => return reject("单框缺少验证器说明"),
+            _ => (),
+        }
+        let contextual = isolated && !strong && (linked ||
+            (structured && readonly_account.is_some() && evidence.is_some()));
         if require_empty {
             crate::diag_log::debug(
                 "browser-popup",
@@ -600,6 +675,7 @@ impl Target {
             items,
             automatic: strong,
             contextual,
+            readonly_account,
         })
     }
 
@@ -623,6 +699,9 @@ impl Target {
         let mut fresh = self.clone();
         fresh.field = focus;
         let actual = fresh.scan_codes(uia, false).ok_or("重绘后无法确认控件组")?;
+        if automatic && actual.readonly_account != expected.readonly_account {
+            return Err("验证页面账号已变化");
+        }
         if actual.rects != expected.rects || (automatic && !actual.automatic && !(expected.contextual && actual.contextual)) {
             return Err("重绘后布局或验证方式变化");
         }
@@ -1031,6 +1110,54 @@ mod tests {
     }
 
     #[test]
+    fn localized_second_step_needs_a_title_and_nearby_login_instruction() {
+        for (title, instruction) in [
+            ("兩步驗證", "請完成第二重驗證以繼續登入。"),
+            ("两步验证", "请完成第二重验证以继续登录。"),
+            ("雙重驗證", "請完成第二步驗證以登入"),
+        ] {
+            let mut labels = ChallengeText::default();
+            labels.observe(instruction, true);
+            assert_eq!(labels.classify(Some(Hint::Manual)), (Hint::Manual, false));
+            let mut labels = ChallengeText::default();
+            labels.observe(title, false);
+            labels.observe(instruction, false);
+            assert_eq!(labels.classify(None), (Hint::Manual, false));
+            for part in instruction.chars() { labels.observe(&part.to_string(), true); }
+            assert_eq!(labels.classify(None), (Hint::Manual, true));
+            for channel in ["簡訊", "短信", "電子郵件", "邮箱", "備用碼", "恢复码", "重置"] {
+                let mut other = ChallengeText::default();
+                other.observe(title, false);
+                other.observe(instruction, true);
+                other.observe(channel, true);
+                assert_eq!(other.classify(None), (Hint::Excluded, false));
+            }
+        }
+    }
+
+    #[test]
+    fn structural_challenge_requires_independent_evidence_and_respects_exclusions() {
+        let mut text = ChallengeText::default();
+        let route = challenge_route("/session/mfa-challenge/123");
+        assert_eq!(text.form_evidence(None, route, true), (Hint::Manual, true));
+        assert_eq!(text.form_evidence(None, route, false), (Hint::Other, false));
+        for path in ["/", "/login", "/profile/2fa-settings", "/not-mfa"] {
+            assert_eq!(text.form_evidence(None, challenge_route(path), true), (Hint::Other, false));
+        }
+        text.observe("兩步驗證", false);
+        assert_eq!(text.form_evidence(None, Hint::Other, true), (Hint::Manual, true));
+        assert_eq!(text.form_evidence(None, Hint::Other, false), (Hint::Manual, false));
+        for path in ["/mfa/setup", "/checkout/2fa", "/reset-password", "/signup/mfa"] {
+            assert_eq!(text.form_evidence(None, challenge_route(path), true), (Hint::Excluded, false));
+        }
+        for other in ["SMS", "电子邮件", "備用碼", "支付", "註冊", "修改密码", "重置"] {
+            let mut mixed = ChallengeText::default();
+            mixed.observe(other, true);
+            assert_eq!(mixed.form_evidence(None, route, true), (Hint::Excluded, false));
+        }
+    }
+
+    #[test]
     fn ambiguous_codes_never_trigger_automatic_fill() {
         for s in [
             "OTP",
@@ -1077,6 +1204,31 @@ fn inspect_single_authenticator() {
     inspect_authenticator(1);
 }
 
+#[test]
+#[ignore = "仅在独立 Chrome 的虚构测试域名写入固定测试数字并回读"]
+fn chrome_linked_code_write() {
+    use windows::Win32::System::Com::*;
+    let raw: isize = std::env::var("LW_TEST_HWND").unwrap().parse().unwrap();
+    let hwnd = HWND(raw as _);
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        assert_eq!(GetForegroundWindow(), hwnd);
+        assert!(get_window_title(hwnd).starts_with("LW-OTP-1816"));
+        let uia = crate::platform::windows::browser_url::automation().unwrap();
+        let pid = uia.ElementFromHandle(hwnd).unwrap().CurrentProcessId().unwrap() as u32;
+        let target = Target::capture(&uia, hwnd, pid, &mut Default::default(), std::iter::empty(), None, None).unwrap();
+        assert!(matches!(target.page.as_str(), "https://lw-otp.test/login" | "https://lw-otp.test/mfa"));
+        assert_eq!(target.input_page, target.page);
+        assert!(target.codes.as_ref().is_some_and(|c| c.contextual && !c.automatic));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        target.write_code(&uia, "123456", true, 0, deadline).unwrap();
+        let fields = &target.codes.as_ref().unwrap().items;
+        for (i, field) in fields.iter().enumerate() {
+            assert!(value_is(field, part("123456", fields.len(), i).unwrap()));
+        }
+    }
+}
+
 #[cfg(test)]
 fn inspect_authenticator(expected: usize) {
     use windows::Win32::System::Com::*;
@@ -1119,6 +1271,43 @@ fn inspect_authenticator(expected: usize) {
             } else {
                 assert!(codes.automatic);
             }
+        }
+    }
+}
+
+// 只在公开练习站的隔离浏览器中使用站点公布的测试数据，不读取密码库。
+#[test]
+#[ignore = "独立 Chrome 公开练习站，要求 LW_TEST_HWND 和站点提供的演示数据"]
+fn public_mfa_form() {
+    use windows::Win32::System::Com::*;
+    let hwnd = HWND(std::env::var("LW_TEST_HWND").unwrap().parse::<isize>().unwrap() as _);
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        assert_eq!(GetForegroundWindow(), hwnd);
+        let uia = crate::platform::windows::browser_url::automation().unwrap();
+        let pid = uia.ElementFromHandle(hwnd).unwrap().CurrentProcessId().unwrap() as u32;
+        let target = Target::capture(&uia, hwnd, pid, &mut Default::default(), std::iter::empty(), None, None).unwrap();
+        assert_eq!(target.input_page, target.page);
+        let user = match target.page.as_str() {
+            "https://authenticationtest.com/totpChallenge/" => "totp@authenticationtest.com",
+            "https://seleniumbase.io/realworld/login" => "demo_user",
+            _ => panic!("非测试页面"),
+        };
+        match target.kind {
+            Field::Username => {
+                let password = std::env::var("LW_DEMO_PASSWORD").unwrap();
+                target.checked_login_input(&uia, Field::Username, None).unwrap().write(user).unwrap();
+                target.checked_login_input(&uia, Field::Password, None).unwrap().write(&password).unwrap();
+            }
+            Field::Totp => {
+                let seed = std::env::var("LW_DEMO_SEED").unwrap();
+                let otp = litewarden_core::totp::generate_totp_now(&seed).unwrap();
+                assert!(otp.remaining_secs > 3);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                target.write_code(&uia, &otp.code, false, 0, deadline).unwrap();
+                assert!(value_is(&target.field, &otp.code));
+            }
+            _ => panic!("请聚焦测试账号框或动态码框"),
         }
     }
 }

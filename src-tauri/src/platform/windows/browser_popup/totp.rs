@@ -248,7 +248,11 @@ fn unique_direct(all: &[VaultCipher], page: &tauri::Url, input: &tauri::Url, id:
     if id.is_empty() || username.trim().is_empty() {
         return false;
     }
-    let mut matches = all.iter().filter(|c| code_match(c, page, input) == Some(Match::Direct));
+    // 只核对本次登录账号。其他用户名不构成冲突，同名重复条目仍须点选。
+    let mut matches = all.iter().filter(|c| {
+        c.username.as_deref().is_some_and(|u| u.trim().eq_ignore_ascii_case(username.trim()))
+            && code_match(c, page, input) == Some(Match::Direct)
+    });
     matches.next().is_some_and(|c| c.id == id && c.username.as_deref() == Some(username))
         && matches.next().is_none()
 }
@@ -784,7 +788,7 @@ impl Paused {
         if self.target.codes.as_ref().is_some_and(|c| c.contextual && !c.automatic)
             && !unique_direct(all, &self.target.page, &self.target.input_page, &self.cipher, &self.username)
         {
-            return Err("单框动态码目标已变化");
+            return Err("动态码目标已变化");
         }
         if let Some((key, login)) = &self.binding {
             if binding_key(session, login, &self.target.input_page).as_ref() != Some(key) {
@@ -976,6 +980,9 @@ impl Popup {
                 "预期步骤不是动态码"
             } else if f.session != session.session_id {
                 "密码库会话已变化"
+            } else if self.target.codes.as_ref().and_then(|c| c.readonly_account.as_deref())
+                .is_some_and(|value| value.trim() != f.username.trim()) {
+                "验证页面账号与本次登录不一致"
             } else if !f.applies(&self.target, session) {
                 "已超时或页面来源不同"
             } else {
@@ -1118,9 +1125,9 @@ impl Popup {
         } else if !self.settings.auto_totp {
             self.data.code_hint = Some("自动填充已关闭");
         } else if self.target.codes.as_ref().is_some_and(|c| c.contextual) {
-            self.data.code_hint = Some("无法唯一确认本次登录，请手动选择");
+            self.data.code_hint = Some("未能确认本次登录账号，点击账号填入");
         } else if !self.target.codes.as_ref().is_some_and(|c| c.automatic) {
-            self.data.code_hint = Some("缺少验证器标识，请手动选择");
+            self.data.code_hint = Some("未确认网页需要验证器动态码，点击账号填入");
         }
         let direct = self
             .data
@@ -1649,7 +1656,12 @@ mod tests {
         assert!(!unique_direct(one, &page, &tauri::Url::parse("https://other.example.org").unwrap(), "id", "test"));
         let mut other = c.clone();
         other.id = "second".into();
-        assert!(!unique_direct(&[c.clone(), other], &page, &page, "id", "test"));
+        assert!(!unique_direct(&[c.clone(), other.clone()], &page, &page, "id", "test"));
+        other.username = Some(" TEST ".into());
+        assert!(!unique_direct(&[c.clone(), other.clone()], &page, &page, "id", "test"));
+        other.username = Some("different".into());
+        assert!(unique_direct(&[c.clone(), other.clone()], &page, &page, "id", "test"));
+        assert!(!unique_direct(&[c.clone(), other], &page, &page, "second", "test"));
         assert!(manual_login(&[c.clone()], &page, "test").is_some());
         assert!(manual_login(&[c.clone()], &page, "other").is_none());
         assert!(manual_login(&[c.clone(), c.clone()], &page, "test").is_none());
@@ -2024,3 +2036,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "split_login_test.rs"]
+mod split_login_test;

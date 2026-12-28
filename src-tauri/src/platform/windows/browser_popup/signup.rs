@@ -258,6 +258,7 @@ impl Popup {
             && let Some(f) = session.signup_flow.as_mut().filter(|f| f.matches(&self.target) && f.primary() == draft.username) {
             f.draft = Some(draft.id.clone());
         }
+        session.record_drafts(state);
         drop(guard);
         state.touch_activity();
         crate::diag_log::info(

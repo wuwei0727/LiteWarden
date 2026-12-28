@@ -5,6 +5,7 @@ mod diag_log;
 mod platform;
 #[cfg(windows)]
 mod quick_hotkey;
+mod drafts;
 mod state;
 mod sync_recovery;
 
@@ -2729,7 +2730,7 @@ async fn registration_draft(
         return Ok(None);
     };
     if remove {
-        session.remove_registration(&id);
+        session.discard_drafts(&state, &[id], false)?;
         return Ok(None);
     }
     let draft = &session.registrations[index];

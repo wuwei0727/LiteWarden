@@ -32,7 +32,7 @@ interface Suggestions {
   remember_code: boolean;
   login_account: string | null;
   field_label: string | null;
-  mode: "login-entry" | "desktop" | "identity" | "old" | "locked" | "totp" | Mode | "register" | "registered" | "resume" | "partial" | "refused";
+  mode: "mask-required" | "login-entry" | "desktop" | "identity" | "old" | "locked" | "totp" | Mode | "register" | "registered" | "resume" | "partial" | "refused";
   generation: number;
   paired: boolean;
   expanded: boolean;
@@ -372,7 +372,16 @@ function LoginEntry({ data }: { data: Suggestions }) {
 }
 
 function Compact({ data }: { data: Suggestions }) {
+  if (data.mode === "mask-required") return <div role="status" className="flex h-full items-center gap-2 px-3">
+    <EyeOff className="size-5 shrink-0 text-primary-hover" />
+    <div className="min-w-0 flex-1">
+      <strong className="text-[13px]">未能确认登录密码框</strong>
+      <p className="mt-1 text-fg-muted">请检查当前页面和输入框，再重新选择。</p>
+    </div>
+    <Close id={data.id} />
+  </div>;
   const locked = data.mode === "locked";
+  const hint = data.mode === "username" && data.field_label;
   const index = data.selected ?? 0;
   const row = data.rows[index];
   const expand = () => action(data.id, "expand");
@@ -395,18 +404,19 @@ function Compact({ data }: { data: Suggestions }) {
         {locked || !row ? <>
           {locked ? <LockKeyhole className="size-5 shrink-0 text-primary-hover" /> : <Search className="size-5 shrink-0 text-primary-hover" />}
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-[13px] font-medium">{locked ? "打开 LiteWarden 解锁" : "查找登录信息"}</span>
+            <span className="block truncate text-[13px] font-medium">{locked ? "打开 LiteWarden 解锁" : hint || "查找登录信息"}</span>
             <bdi className="block truncate text-fg-muted">{data.destination || data.site}</bdi>
           </span>
         </> : <>
           <Account row={row} host={inlineHost} />
           {row.related && <span className="shrink-0 text-[11px] text-fg-muted">相关</span>}
-          <span className="shrink-0 font-semibold text-primary-hover">填充</span>
+          <span className="shrink-0 font-semibold text-primary-hover">{data.mode === "username" ? labels.username : "填充"}</span>
         </>}
       </button>
       <Close id={data.id} />
     </div>
     {data.destination && !inlineHost && row && <Destination data={data} />}
+    {hint && row && <p role="status" className="shrink-0 bg-primary-soft px-3 py-1.5 text-[11px] text-fg">{hint}</p>}
     {!locked && <div className="flex h-7 shrink-0 border-t bg-surface-muted/60 text-[11px] text-fg-muted">
       <button
         onPointerDown={(event) => {
@@ -530,6 +540,7 @@ function SearchPanel({ data }: { data: Suggestions }) {
       <Close id={data.id} />
     </div>
     <Destination data={data} />
+    {data.mode === "username" && data.field_label && <p role="status" className="shrink-0 bg-primary-soft px-3 py-1.5 text-[11px] text-fg">{data.field_label}</p>}
     <div ref={list} role="listbox" aria-label="登录条目" className="lw-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain border-t px-1.5 py-1">
       {results.map((item, pos) => {
         const available = modes(data, item.row).length > 0;
@@ -550,7 +561,7 @@ function SearchPanel({ data }: { data: Suggestions }) {
         {choices.length > 1 && "‹  "}{desktop ? data.field_label || labels.both : mode ? labels[mode] : cursor < 0 ? "请选择账号" : "不可填"}{choices.length > 1 && "  ›"}
       </button>
       <button disabled={!mode} onClick={(e) => choose(current, e.detail > 0)} className="flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-primary-fg disabled:opacity-40">
-        <CornerDownLeft className="size-3" />填充
+        <CornerDownLeft className="size-3" />{mode === "username" ? labels.username : "填充"}
       </button>
     </footer>
     {waiting && <div className="fixed inset-0 z-10 cursor-wait" onPointerDown={(e) => {

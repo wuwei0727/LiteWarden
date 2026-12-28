@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 #[cfg(windows)]
 use crate::platform::windows::{dpapi, win_hello};
 
-#[derive(Clone, Copy, serde::Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DraftSource {
     Registration,
@@ -46,13 +46,15 @@ pub enum DraftSource {
     Manual,
 }
 
-// 只属于当前解锁会话，不进快照、数据库、生成历史或诊断日志。
+// 仅用于本机加密存储，不进同步快照、生成历史或诊断日志。
+#[derive(Serialize, Deserialize)]
 pub struct RegistrationDraft {
     pub source: DraftSource,
     pub alternate: Option<String>,
     pub id: String,
     pub site: String,
     pub username: String,
+    #[serde(serialize_with = "serialize_secret", deserialize_with = "deserialize_secret")]
     pub password: zeroize::Zeroizing<String>,
     pub partial: bool,
     pub manual_change: bool,
@@ -76,7 +78,16 @@ impl Drop for RegistrationEdit {
     }
 }
 
+fn serialize_secret<S: serde::Serializer>(secret: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(secret)
+}
+
+fn deserialize_secret<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(reader).map(Zeroizing::new)
+}
+
 pub struct UnlockedSession {
+    pub draft_status: crate::drafts::DraftStatus,
     pub signup_prefs: std::sync::OnceLock<SignupPrefs>,
     pub signup_flow: Option<SignupFlow>,
     pub session_id: Uuid,
@@ -868,11 +879,12 @@ pub async fn perform_login(
                 signup_prefs: Default::default(),
                 signup_flow: None,
                 registrations: Vec::new(),
+                draft_status: Default::default(),
                 meta,
                 user_key,
                 access_token: Some(token.access_token),
                 snapshot: snapshot.clone(),
-            });
+            }.restore_drafts(state));
 
             Ok(LoginResultDto::Unlocked { snapshot })
         }
@@ -975,11 +987,12 @@ pub async fn perform_login_api_key(
         signup_prefs: Default::default(),
         signup_flow: None,
         registrations: Vec::new(),
+        draft_status: Default::default(),
         meta,
         user_key,
         access_token: Some(token.access_token),
         snapshot: snapshot.clone(),
-    });
+    }.restore_drafts(state));
 
     Ok(snapshot)
 }
@@ -1037,11 +1050,12 @@ pub async fn perform_unlock(
         signup_prefs: Default::default(),
         signup_flow: None,
         registrations: Vec::new(),
+        draft_status: Default::default(),
         meta,
         user_key,
         access_token: None,
         snapshot: snapshot.clone(),
-    });
+    }.restore_drafts(state));
     drop(guard);
 
     // 用主密码解锁成功后，自动重置 PIN 错误次数计数
@@ -1181,11 +1195,12 @@ pub async fn perform_unlock_with_pin(
         signup_prefs: Default::default(),
         signup_flow: None,
         registrations: Vec::new(),
+        draft_status: Default::default(),
         meta,
         user_key,
         access_token: None,
         snapshot: snapshot.clone(),
-    });
+    }.restore_drafts(state));
 
     Ok(snapshot)
 }
@@ -1319,11 +1334,12 @@ pub async fn perform_unlock_with_winhello(
             signup_prefs: Default::default(),
             signup_flow: None,
             registrations: Vec::new(),
+            draft_status: Default::default(),
             meta,
             user_key,
             access_token: None,
             snapshot: snapshot.clone(),
-        });
+        }.restore_drafts(state));
         drop(guard);
 
         if let Some(mut pin_payload) = state.load_pin_payload() {

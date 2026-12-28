@@ -1070,7 +1070,7 @@ export function QuickAccessWindow() {
         <div className="pointer-events-none flex min-w-0 items-center gap-2">
           <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-subtle/75" />
           {draft ? (
-            <span className="truncate text-fg-muted">临时草稿 · 隐藏后保留，锁库后清除</span>
+            <span className="truncate text-fg-muted">{draft.registrationId ? "待保存草稿 · 确认后写入密码库" : "临时编辑 · 锁库后清除"}</span>
           ) : renderTargetPill(winWidth < 700)}
         </div>
         {renderWindowControls()}
@@ -1297,7 +1297,7 @@ export function QuickAccessWindow() {
             <div className="shrink-0 space-y-1 border-b bg-primary-soft px-3 py-1.5 text-xs">
               <div className="flex justify-between">
                 <strong>待保存草稿 · {ctx.registrations.length}</strong>
-                <span className="text-fg-muted">锁库后清除</span>
+                <span className="text-fg-muted">本机草稿</span>
               </div>
               <div className="lw-scroll grid max-h-32 grid-cols-1 gap-1 overflow-y-auto">
                 {ctx.registrations.map(([id, site], index) => (

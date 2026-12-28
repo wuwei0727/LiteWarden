@@ -362,6 +362,10 @@ struct Suggestions {
 }
 
 impl Suggestions {
+    fn needs_mask(&self) -> bool {
+        self.mode == "mask-required" || (self.mode == "username" && self.field_label.is_some())
+    }
+
     // 点击指定条目，或方向键选中后按回车。焦点变化本身不产生填充请求。
     fn chosen_index(&self, clicked: Option<usize>) -> Option<usize> {
         let index = clicked.or(self.selected)?;
@@ -380,6 +384,7 @@ struct Popup {
     pending_search: bool,
     focus_gap: Option<Instant>,
     rect_gap: Option<Instant>,
+    mask_check: Option<Instant>,
     profile: Option<target::ProfilePlan>,
 }
 
@@ -414,7 +419,10 @@ impl Popup {
         }
         let history = previous.iter().rev().map(|(target, _)| target).chain(masked);
         let known = known_logins.iter().rev().map(|(_, target)| target).chain(tracked_login);
-        let mut target = Target::capture(uia, hwnd, pid, trace, history, known, cache.map(|c| &c.target))?;
+        let (mut target, blocked) = match Target::capture(uia, hwnd, pid, trace, history, known, cache.map(|c| &c.target)) {
+            Ok(target) => (target, false),
+            Err(reason) => (trace.blocked_login.take().ok_or(reason)?, true),
+        };
         trace.stage("候选匹配")?;
         let host = target.page.host_str().ok_or("网页缺少域名")?;
         let input_host = target.input_page.host_str().ok_or("嵌入页缺少域名")?;
@@ -439,13 +447,14 @@ impl Popup {
             }
             return Err(reason);
         }
-        if target.kind == Field::Password
+        if !blocked && target.kind == Field::Password
             && target.registration.is_none()
             && settings.username
             && let Err(reason) = target.pair_username(uia)
         {
             trace.pair_reason = Some(reason);
         }
+        target.remember_masked_pair();
         let mut pending_login = Some(on_login);
         if target.kind == Field::Password && target.paired() && target.registration.is_none()
             && let Some(track) = pending_login.take()
@@ -465,7 +474,10 @@ impl Popup {
         let paired_account = if target.kind == Field::Password && target.login_pair().is_some() {
             target.paired_username.as_deref().filter(|v| !v.trim().is_empty())
         } else { None };
-        let mode = if let Some(session) = guard.as_ref() {
+        let mode = if blocked && guard.is_some() {
+            trace.pair_reason = Some(target::REVEAL_UNVERIFIED);
+            "mask-required"
+        } else if let Some(session) = guard.as_ref() {
             let fallback = crate::state::SignupPrefs::default();
             let prefs = session.signup_preferences(&state).unwrap_or(&fallback);
             matched_only = prefs.matched_only;
@@ -686,17 +698,20 @@ impl Popup {
             codes: vec![],
             waiting: None,
             reused: false,
-            accounts,
             paired: target.registration_pair(),
             changing: target.changing(),
             code_hint: None,
             remember_code: false,
             login_account,
-            field_label: if let Field::Identity(k) = target.kind {
+            field_label: if mode == "username" && accounts.is_none() && settings.password
+                && trace.pair_reason == Some(target::REVEAL_UNVERIFIED) {
+                Some("仅填账号 · 未能确认登录密码框")
+            } else if let Field::Identity(k) = target.kind {
                 Some(k.label())
             } else {
                 None
             },
+            accounts,
             rows,
             selected: None,
         };
@@ -711,6 +726,7 @@ impl Popup {
             pending_search: false,
             focus_gap: None,
             rect_gap: None,
+            mask_check: None,
             profile,
         })
     }
@@ -1014,7 +1030,8 @@ fn show_panel(
     } else {
         88
     };
-    let height = scale(base + extra).min(work.bottom - work.top);
+    let hint_height = if data.mode == "username" && data.needs_mask() && (!data.rows.is_empty() || expanded) { 28 } else { 0 };
+    let height = scale(base + extra + hint_height).min(work.bottom - work.top);
     let min_height = if expanded && data.mode != "login-entry" { scale(150 + extra) } else { height };
     let gap = scale(if login { 16 } else { 8 });
     let place = |w, h| layout.position(work, w, h, gap, scale(if login { 264 } else { 224 }));
@@ -1185,6 +1202,7 @@ struct Attempt {
     site: Option<String>,
     frame: Option<String>,
     kind: Option<Field>,
+    blocked_login: Option<Target>,
     pair_reason: Option<&'static str>,
     matches: Option<usize>,
     smart: usize,
@@ -1532,7 +1550,7 @@ fn listen(
             continue;
         }
         // 展开在 expand 内实时复核焦点，避免按过时的失焦状态恢复。
-        if let Ok(Message::LoginEntry(id) | Message::Choose(id, Some(_), _, _)) = &message
+        if let Ok(Message::LoginEntry(id)) = &message
             && current == Some(*id)
             && let Some(p) = active.as_ref()
             && let Err(reason) = p.prepare_click(&state, &uia)
@@ -1758,7 +1776,7 @@ fn listen(
                 let Some(p) = active.as_ref() else { continue };
                 if matches!(p.target.kind, Field::Totp | Field::Identity(_))
                     || p.data.mode == "old"
-                    || p.data.mode == "locked"
+                    || matches!(p.data.mode, "locked" | "mask-required")
                     || p.validate(&state, &uia).is_err()
                 {
                     continue;
@@ -1793,6 +1811,7 @@ fn listen(
                     login::log(p.data.id, "手动保存未关联显式输入，需补充密码");
                     id
                 };
+                session.record_drafts(&state);
                 manual = None;
                 drop(guard);
                 if let Some(p) = close(&window, &mut active) {
@@ -1830,7 +1849,7 @@ fn listen(
                 if matches!(p.target.kind, Field::Totp | Field::Identity(_))
                     || p.data.mode == "old"
                     || p.data.expanded
-                    || p.data.mode == "locked"
+                    || matches!(p.data.mode, "locked" | "mask-required")
                     || p.target.registration.is_some()
                 {
                     continue;
@@ -2030,6 +2049,7 @@ fn listen(
                         {
                             draft.username = username;
                             draft.alternate = alternate;
+                            session.record_drafts(&state);
                         }
                     }
                     state.touch_activity();
@@ -2128,6 +2148,11 @@ fn listen(
                         );
                         continue;
                     }
+                    // 点击可能早于失焦通知，隐藏浮窗本身也可能改变焦点。键盘选择仍要求原焦点。
+                    if index.is_some() && let Err(reason) = p.prepare_click(&state, &uia) {
+                        crate::diag_log::warn("browser-popup", &format!("#{id} 点击取消：{reason}"));
+                        continue;
+                    }
                     if let Err(reason) = p.choose(&app, &uia, i, mode, clicked, &mut receipt) {
                         crate::diag_log::warn(
                             "browser-popup",
@@ -2157,9 +2182,11 @@ fn listen(
                             {
                                 let _ = qa.emit_to("quick-access", "quick-access-target-changed", ());
                             }
-                            follow = totp::Follow::after_fill(&p, i, mode, &state);
+                            // 明确提示仅填账号时，不把这次操作当成分步登录授权。
+                            follow = if p.data.needs_mask() { None } else { totp::Follow::after_fill(&p, i, mode, &state) };
                         }
-                        crate::diag_log::info("browser-popup", &format!("#{id} 填充请求已处理"));
+                        let result = if p.data.needs_mask() { "仅填入账号，密码框尚未核验" } else { "填充请求已处理" };
+                        crate::diag_log::info("browser-popup", &format!("#{id} {result}"));
                         recent = Some((
                             Instant::now(),
                             p.target.into_filled_inputs(
@@ -2282,7 +2309,7 @@ fn listen(
                         }
                     };
                     if probe_next && follow.as_ref().is_some_and(|f| f.password_pending())
-                        && classification.usual != Ok(Field::Password)
+                        && classification.resolved != Ok(Field::Password)
                     {
                         continue;
                     }
@@ -2354,7 +2381,7 @@ fn listen(
                             if started.elapsed() > Duration::from_millis(1500) {
                                 return Err("识别超时，已丢弃过期建议");
                             }
-                            if p.target.kind == Field::Password
+                            if p.data.mode == "password" && p.target.kind == Field::Password
                                 && let Some(mut pending) = follow.take_if(|f| f.password_pending())
                             {
                                 match pending.fill_password(&p, &state, &uia) {
@@ -2441,7 +2468,7 @@ fn listen(
                             serial = serial.wrapping_add(1);
                             if p.switch_login(&state, &uia, &window, serial).is_some() { continue; }
                         }
-                        if (p.data.expanded || matches!(reason, "已切换到其他编辑框" | "原登录框失焦超时")
+                        if (p.data.expanded || matches!(reason, "已切换到其他编辑框" | "原登录框失焦超时" | "密码已隐藏，重新识别")
                             || p.target.registration.is_some() && probe_retry(reason,0).is_some())
                             && unsafe { GetForegroundWindow() } == p.target.hwnd
                         {

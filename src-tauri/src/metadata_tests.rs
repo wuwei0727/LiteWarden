@@ -86,6 +86,7 @@ fn metadata_batch_persists_verified_favorites_and_folders() {
             signup_prefs: Default::default(),
             signup_flow: None,
             registrations: vec![],
+            draft_status: Default::default(),
             meta,
             user_key,
             access_token: Some("fixture".into()),

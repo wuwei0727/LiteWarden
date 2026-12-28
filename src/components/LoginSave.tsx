@@ -18,7 +18,7 @@ export function draftRequest<T = void>(op: string, id: string, extra = {}) {
 export default function LoginSave() {
   const [queue, setQueue] = useState<string[]>([]);
   const id = queue[0];
-  // 仅保留最近一次暂停的界面状态，密码始终由后端内存草稿管理。
+  // 仅保留最近一次暂停的界面状态，密码始终由后端草稿管理。
   const paused = useRef<PanelState & { id: string } | null>(null);
   useEffect(() => {
     const receive = async () => {
@@ -284,7 +284,7 @@ export function ReviewPanel({ id, done, resume = null, pause, embedded = false }
       {error && <p role="alert" className="break-all text-xs text-red-500">{error}</p>}
       <footer className="flex gap-2 text-[11px] text-fg-muted">
         <span className="min-w-0 flex-1 truncate" title={review.account}>{review.account}</span>
-        <span>{target ? "将更新所选条目" : "待保存草稿 · 锁库后清除"}</span>
+        <span>{target ? "将更新所选条目" : "确认后才写入密码库"}</span>
       </footer>
     </form>
   </div>;

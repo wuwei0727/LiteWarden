@@ -12,7 +12,10 @@ export async function listen(){return ()=>{}}
 export async function invoke(_, {request:r}){
  if(r.op==='pending')return 'fixture';
  if(r.op==='load')return {loginReminder:true,users:[],folders:[],originalOrigin:'https://fixture.test',account:'demo',edit:{username:'demo',name:'sample',uri:'https://fixture.test',password:'fixture'}};
- if(r.op==='lookup')return [{id:'existing',name:'sample',folderId:null,revision:'v1'}];
+ if(r.op==='lookup')return [
+   {id:'existing',name:'sample',folderId:null,revision:'v1'},
+   {id:'another',name:'second match',folderId:null,revision:'v2'}
+ ];
  if(r.op==='save')window.writes.push(r.update);
 }
 `,

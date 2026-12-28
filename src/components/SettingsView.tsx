@@ -823,6 +823,7 @@ export function SettingsView({ snapshot, onLock, onLogout, onBack, sidebarCollap
           </div>
 
           <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-3">
+            <span className="mr-auto self-center text-xs text-fg-muted">退出账号不会删除已加密保存的本机草稿。</span>
             <Button variant="outline" size="sm" onClick={() => void onLock()}>
               <Lock className="h-3.5 w-3.5" />
               立即锁定
