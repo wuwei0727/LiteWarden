@@ -123,6 +123,7 @@ enum Message {
     Review(u32),
     ManualSave(u32),
     DismissSave,
+    ResumeReview(save::PausedReview),
     PickCode(u32, usize, bool),
     Expand(u32),
     Collapse(u32),
@@ -393,7 +394,8 @@ impl Popup {
         previous: &[(Target, String)],
         cache: Option<&FormCache>,
         masked: Option<&Target>,
-        known_login: Option<&Target>,
+        known_logins: &[(Instant, Target)],
+        tracked_login: Option<&Target>,
         on_login: impl FnOnce(&Target),
     ) -> Result<Self, &'static str> {
         let state = app.state::<AppState>();
@@ -411,7 +413,8 @@ impl Popup {
             return Err("密码库已锁定且未开启锁定提示");
         }
         let history = previous.iter().rev().map(|(target, _)| target).chain(masked);
-        let mut target = Target::capture(uia, hwnd, pid, trace, history, known_login, cache.map(|c| &c.target))?;
+        let known = known_logins.iter().rev().map(|(_, target)| target).chain(tracked_login);
+        let mut target = Target::capture(uia, hwnd, pid, trace, history, known, cache.map(|c| &c.target))?;
         trace.stage("候选匹配")?;
         let host = target.page.host_str().ok_or("网页缺少域名")?;
         let input_host = target.input_page.host_str().ok_or("嵌入页缺少域名")?;
@@ -601,7 +604,7 @@ impl Popup {
                     .count();
                 candidates.sort_by_key(|(c, kind)| {
                     let depth = usize::from(*kind == Match::Manual);
-                    ((target.kind == Field::Totp || target.cross_origin_login()) && *kind != Match::Direct, usage.rank(&c.id), search::search_rank(*kind, depth, c.favorite))
+                    (*kind != Match::Direct, usage.rank(&c.id), search::search_rank(*kind, depth, c.favorite))
                 });
                 rows.extend(
                     candidates
@@ -1277,6 +1280,7 @@ fn probe_retry(reason: &str, attempts: u8) -> Option<Duration> {
         return [80, 250, 650, 1200, 2200].get(attempts as usize).copied().map(Duration::from_millis);
     }
     if matches!(reason, probe::STALE | probe::TIMEOUT | "页面或嵌入页来源暂不可读"
+        | "明文密码框缺少原登录控件配对或明确注册信息"
         | "登录框未关联到前台浏览器文档" | "无法检查注册表单" | "未识别到浏览器地址栏") {
         return [60, 180, 420].get(attempts as usize).copied().map(Duration::from_millis);
     }
@@ -1332,13 +1336,14 @@ fn listen(
     let mut recent_codes = totp::RecentCodes::default();
     let mut paused: Option<totp::Paused> = None;
     let mut watch: Option<save::Watch> = None;
+    let mut paused_review: Option<save::PausedReview> = None;
     let mut parked = Vec::new();
     let mut save_was_active = false;
     let mut manual: Option<save::ManualReminder> = None;
     let mut change_source: Option<(Target, String, uuid::Uuid, Instant)> = None;
     let mut previous: Vec<(Target, String)> = Vec::new();
     // 显隐切换可能发生在生成草稿之前，只短暂保留最近一个已识别的单格注册控件。
-    let mut masked_login: Option<(Instant, Target)> = None;
+    let mut masked_logins: Vec<(Instant, Target)> = Vec::new();
     let mut form_cache: Option<FormCache> = None;
     let mut masked_signup: Option<(Instant, Target)> = None;
     let mut recent: Option<(Instant, FilledInputs)> = None;
@@ -1368,12 +1373,8 @@ fn listen(
         }
         let settings = state.browser_popup();
         let browser_enabled = ready && settings.enabled;
-        if masked_login.as_ref().is_some_and(|(at, t)| {
-            !browser_enabled || at.elapsed() > Duration::from_secs(180)
-                || unsafe { GetForegroundWindow() } != t.hwnd
-        }) {
-            masked_login = None;
-        }
+        // 截图、保存窗口和短暂切窗不改变原控件身份。恢复时仍逐一核对窗口、文档、账号框和密码框。
+        masked_logins.retain(|(at, _)| browser_enabled && at.elapsed() < Duration::from_secs(180));
         if form_cache.as_ref().is_some_and(|c| !browser_enabled || c.at.elapsed() > group_lifetime(c.target.changing())
             || unsafe { GetForegroundWindow() } != c.target.hwnd) {
             form_cache = None;
@@ -1413,6 +1414,11 @@ fn listen(
         if settings.auto_totp && follow.is_none() && !save::active()
             && let Some(m) = manual.as_mut() {
             follow = totp::Follow::from_manual(m, &state, false);
+        }
+        if paused_review.as_mut().is_some_and(|r| {
+            !browser_enabled || save::active() || (!reading && r.poll(&app, &state, &uia))
+        }) {
+            paused_review = None;
         }
         if let Some(w) = watch.as_mut() {
             if !browser_enabled || !previous.iter().any(|(_, id)| id == &w.id) {
@@ -1481,7 +1487,7 @@ fn listen(
                     .map(|start| search::PAGE_BLUR.saturating_sub(start.elapsed()))
                     .filter(|remaining| !remaining.is_zero())
                     .unwrap_or(Duration::from_millis(180))
-            } else if !parked.is_empty() || manual.is_some() || watch.is_some() || follow.is_some() {
+            } else if !parked.is_empty() || manual.is_some() || watch.is_some() || paused_review.is_some() || follow.is_some() {
                 Duration::from_millis(450)
             } else {
                 Duration::from_secs(3)
@@ -1551,6 +1557,7 @@ fn listen(
                     login.key(id, &m.target);
                 }
             }
+            Ok(Message::ResumeReview(review)) => paused_review = Some(review),
             Ok(Message::DismissSave) => save::check_foreground(&app, true),
             Ok(Message::QuickStep(step)) => {
                 retry = None;
@@ -1615,8 +1622,9 @@ fn listen(
                     crate::diag_log::info("browser-popup", "登录续填取消：设置已变化");
                 }
                 previous.clear();
+                paused_review = None;
                 masked_signup = None;
-                masked_login = None;
+                masked_logins.clear();
                 change_source = None;
                 parked.clear();
                 manual = None;
@@ -1765,20 +1773,27 @@ fn listen(
                     continue;
                 };
                 let username = p.resolve_username(&uia, session, change_source.as_ref(), username);
-                let draft = uuid::Uuid::new_v4().to_string();
+                let pending = manual.as_mut().and_then(|m| m.manual_draft(&p.target, &uia, session.session_id));
+                let draft = if let Some((id, partial)) = pending {
+                    let Some(d) = session.registrations.iter_mut().find(|d| d.id == id && d.site == site)
+                    else { continue };
+                    d.partial |= partial;
+                    d.login_reminder = false;
+                    login::log(p.data.id, "手动保存复用本次显式输入草稿");
+                    id
+                } else {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let alternate = signup::alternate_account(session, &p.target, &username, alias);
+                    session.registrations.push(crate::state::RegistrationDraft {
+                        source: crate::state::DraftSource::Manual,
+                        alternate, id: id.clone(), site, username,
+                        password: Default::default(), partial: false,
+                        manual_change: p.target.changing(), login_reminder: false, edit: None,
+                    });
+                    login::log(p.data.id, "手动保存未关联显式输入，需补充密码");
+                    id
+                };
                 manual = None;
-                let alternate = signup::alternate_account(session, &p.target, &username, alias);
-                session.registrations.push(crate::state::RegistrationDraft {
-                    alternate,
-                    id: draft.clone(),
-                    site,
-                    username,
-                    password: Default::default(),
-                    partial: false,
-                    manual_change: p.target.changing(),
-                    login_reminder: false,
-                    edit: None,
-                });
                 drop(guard);
                 if let Some(p) = close(&window, &mut active) {
                     recent = Some((Instant::now(), p.target.into_filled_inputs(false)));
@@ -2241,10 +2256,9 @@ fn listen(
                     // 仅重新探测，不重放用户点击、密码续填或动态码写入。
                     let masked = masked_signup.as_ref().map(|(_, t)| t);
                     // 锁库时也能识别同一登录表单。只记控件，不缓存账号内容。
-                    let known_login = masked_login.as_ref().map(|(_, t)| t)
-                        .or_else(|| manual.as_ref()
-                            .filter(|m| m.login.is_some() && Instant::now() < m.expires)
-                            .map(|m| &m.target)).cloned();
+                    let tracked_login = manual.as_ref()
+                        .filter(|m| m.login.is_some() && Instant::now() < m.expires)
+                        .map(|m| m.target.clone());
                     // 等待期间继续接收关闭、设置和新焦点事件，不阻塞监听线程。
                     let Some(result) = reader.poll(hwnd, pid) else {
                         // 快速 UIA 查询提前收取，慢调用保持 16ms 轮询，避免长时间忙等。
@@ -2280,7 +2294,7 @@ fn listen(
                     probe::track(hwnd, &field);
                     trace.focused = Some((field, classification));
                     let budget = probe::Budget::begin(&uia, started);
-                    let detected = Popup::new(&app, &uia, serial, hwnd, pid, &mut trace, &previous, form_cache.as_ref(), masked, known_login.as_ref(), |target| {
+                    let detected = Popup::new(&app, &uia, serial, hwnd, pid, &mut trace, &previous, form_cache.as_ref(), masked, &masked_logins, tracked_login.as_ref(), |target| {
                         if probe::check().is_ok() {
                             save::track_login(&mut manual, &mut parked, serial, target, &uia, &state);
                         }
@@ -2400,7 +2414,9 @@ fn listen(
                             );
                             if let Some(mut login) = p.target.login_pair() {
                                 login.paired_username = None;
-                                masked_login = Some((Instant::now(), login));
+                                masked_logins.retain(|(_, old)| !login.same_login(&uia, old));
+                                if masked_logins.len() >= 6 { masked_logins.remove(0); }
+                                masked_logins.push((Instant::now(), login));
                             }
                             if p.target.registration_pair() && !trace.reused_group {
                                 form_cache = Some(FormCache {at:Instant::now(),target:p.target.clone(),layout:p.layout.clone()});

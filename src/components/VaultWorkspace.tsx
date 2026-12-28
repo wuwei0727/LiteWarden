@@ -1,7 +1,7 @@
 import { useVaultActions } from "./VaultActions";
 import { titleScore, usePronunciation } from "@/lib/vaultSearch";
 import { invoke } from "@tauri-apps/api/core";
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { subscribe } from "@/lib/events";
 import {
   AlertCircle,
@@ -36,6 +36,7 @@ import type { GeneratorHistoryItem } from "@/components/GeneratorView";
 const CipherEditor = lazy(() =>
   import("@/components/CipherEditor").then((m) => ({ default: m.CipherEditor })),
 );
+const DraftsView = lazy(() => import("./DraftsView"));
 const SecurityCenter = lazy(() => import("./SecurityCenter"));
 const GeneratorView = lazy(() =>
   import("@/components/GeneratorView").then((m) => ({ default: m.GeneratorView })),
@@ -59,7 +60,7 @@ import {
   type VaultUri,
 } from "@/lib/tauri";
 
-type NavSection = "tools" | "vault" | "generator" | "settings";
+type NavSection = "drafts" | "tools" | "vault" | "generator" | "settings";
 type VaultFilter =
   | { kind: "all" }
   | { kind: "favorites" }
@@ -165,6 +166,17 @@ export function VaultWorkspace({
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [toast, setToast] = useState<{ message: string; favoriteId?: string } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const settingsScroll = useRef<number | null>(null);
+  function openSettings() {
+    settingsScroll.current = listRef.current?.scrollTop ?? 0;
+    setSection("settings");
+  }
+  useLayoutEffect(() => {
+    if (section === "vault" && listRef.current && settingsScroll.current !== null) {
+      listRef.current.scrollTop = settingsScroll.current;
+      settingsScroll.current = null;
+    }
+  }, [section]);
   const [editorState, setEditorState] = useState<
     | null
     | { mode: "create"; initialUsername?: string; initialPassword?: string }
@@ -563,11 +575,59 @@ export function VaultWorkspace({
     ? folderMap.get(filter.folderId)
     : categories.find(({ f }) => f.kind === filter.kind)?.label;
 
+  const syncStatus = (
+    <div className="pt-1">
+      <button
+        type="button"
+        disabled={syncing}
+        onClick={() => void handleSync()}
+        title={
+          syncError
+            ? `同步失败：${syncError}\n账号：${snapshot.profile.email}\n点击重试同步`
+            : `${
+                snapshot.syncedAt
+                  ? `已是最新（${formatRelativeSyncTime(snapshot.syncedAt, nowTick)}）\n上次同步：${new Date(snapshot.syncedAt).toLocaleString("zh-CN")}`
+                  : "尚未同步"
+              }\n账号：${snapshot.profile.email}\n点击立即同步`
+        }
+        className={`flex w-full items-center rounded-lg border border-border/70 bg-surface-muted/50 transition-colors hover:bg-surface-muted disabled:opacity-75 cursor-pointer ${
+          sidebarCollapsed ? "justify-center py-2 px-0" : "gap-2 px-2.5 py-1.5 text-left"
+        }`}
+      >
+        {syncing ? (
+          <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-primary" />
+        ) : syncError ? (
+          <AlertCircle className="h-4 w-4 shrink-0 text-amber" />
+        ) : (
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />
+        )}
+        {!sidebarCollapsed && (
+          <div className="min-w-0 flex-1 leading-tight">
+            <div
+              className={`truncate text-[11px] font-medium ${
+                syncing ? "text-primary" : syncError ? "text-amber" : "text-success"
+              }`}
+            >
+              {syncing ? "正在同步..." : syncError ? "同步失败" : snapshot.syncedAt ? "已同步" : "等待同步"}
+            </div>
+            <div className="truncate text-[11px] text-fg-subtle">
+              {syncing
+                ? "连接云端..."
+                : syncError
+                  ? "点击重试"
+                  : formatRelativeSyncTime(snapshot.syncedAt, nowTick)}
+            </div>
+          </div>
+        )}
+      </button>
+    </div>
+  );
+
   return (
     <div className="flex h-full flex-col bg-bg text-fg md:flex-row">
       {/* 左侧导航栏 */}
       <aside
-        className={`hidden shrink-0 flex-col border-r border-border bg-surface-muted/60 transition-[width] duration-150 md:flex ${
+        className={`hidden shrink-0 flex-col border-r border-border bg-surface-muted/60 transition-[width] duration-150 ${section === "settings" ? "" : "md:flex"} ${
           sidebarCollapsed ? "w-14" : "w-40 lg:w-46"
         }`}
       >
@@ -760,6 +820,18 @@ export function VaultWorkspace({
 
         {/* 沉底区：工具入口 + 紧凑同步状态（消除中间大片空白，去掉冗余邮箱行） */}
         <div className="border-t border-border/80 p-2 space-y-1 text-[13px]">
+          {navigator.platform.startsWith("Win") && <button
+            type="button"
+            title="待保存草稿"
+            aria-current={section === "drafts" ? "page" : undefined}
+            onClick={() => setSection("drafts")}
+            className={`flex w-full items-center rounded-lg py-2 font-medium transition-colors ${sidebarCollapsed ? "justify-center" : "gap-2 px-2"} ${section === "drafts"
+              ? "bg-primary-soft text-primary ring-1 ring-inset ring-primary/15"
+              : "text-fg-muted hover:bg-surface-muted hover:text-fg"}`}
+          >
+            <FileText className="size-4 shrink-0" />
+            {!sidebarCollapsed && "待保存草稿"}
+          </button>}
           <button
             type="button"
             title="安全中心"
@@ -793,7 +865,7 @@ export function VaultWorkspace({
           <button
             type="button"
             title="设置与安全"
-            onClick={() => setSection("settings")}
+            onClick={openSettings}
             className={`flex w-full items-center rounded-lg py-2 font-medium transition-colors cursor-pointer ${
               sidebarCollapsed ? "justify-center px-0" : "gap-2 px-2"
             } ${
@@ -806,51 +878,7 @@ export function VaultWorkspace({
             {!sidebarCollapsed && <span className="truncate">设置与安全</span>}
           </button>
 
-          <div className="pt-1">
-            <button
-              type="button"
-              disabled={syncing}
-              onClick={() => void handleSync()}
-              title={
-                syncError
-                  ? `同步失败：${syncError}\n账号：${snapshot.profile.email}\n点击重试同步`
-                  : `${
-                      snapshot.syncedAt
-                        ? `已是最新（${formatRelativeSyncTime(snapshot.syncedAt, nowTick)}）\n上次同步：${new Date(snapshot.syncedAt).toLocaleString("zh-CN")}`
-                        : "尚未同步"
-                    }\n账号：${snapshot.profile.email}\n点击立即同步`
-              }
-              className={`flex w-full items-center rounded-lg border border-border/70 bg-surface-muted/50 transition-colors hover:bg-surface-muted disabled:opacity-75 cursor-pointer ${
-                sidebarCollapsed ? "justify-center py-2 px-0" : "gap-2 px-2.5 py-1.5 text-left"
-              }`}
-            >
-              {syncing ? (
-                <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-primary" />
-              ) : syncError ? (
-                <AlertCircle className="h-4 w-4 shrink-0 text-amber" />
-              ) : (
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />
-              )}
-              {!sidebarCollapsed && (
-                <div className="min-w-0 flex-1 leading-tight">
-                  <div
-                    className={`truncate text-[11px] font-medium ${
-                      syncing ? "text-primary" : syncError ? "text-amber" : "text-success"
-                    }`}
-                  >
-                    {syncing ? "正在同步..." : syncError ? "同步失败" : snapshot.syncedAt ? "已同步" : "等待同步"}
-                  </div>
-                  <div className="truncate text-[11px] text-fg-subtle">
-                    {syncing
-                      ? "连接云端..."
-                      : syncError
-                        ? "点击重试"
-                        : formatRelativeSyncTime(snapshot.syncedAt, nowTick)}
-                  </div>
-                </div>
-              )}
-            </button>
-          </div>
+          {syncStatus}
         </div>
       </aside>
 
@@ -1204,6 +1232,10 @@ export function VaultWorkspace({
               )}
             </main>
           </>
+        ) : section === "drafts" ? (
+          <Suspense fallback={<SectionLoadingFallback />}>
+            <DraftsView key={snapshot.profile.id + snapshot.profile.serverUrl} />
+          </Suspense>
         ) : section === "tools" ? null : section === "generator" ? (
           <main className="@container/tools min-w-0 flex-1 bg-bg">
             <Suspense fallback={<SectionLoadingFallback />}>
@@ -1228,7 +1260,8 @@ export function VaultWorkspace({
         ) : (
           <main className="@container/tools min-w-0 flex-1 bg-bg">
             <Suspense fallback={<SectionLoadingFallback />}>
-              <SettingsView snapshot={snapshot} onLock={handleLock} onLogout={handleLogout} />
+              <SettingsView snapshot={snapshot} onLock={handleLock} onLogout={handleLogout}
+                onBack={() => setSection("vault")} sidebarCollapsed={sidebarCollapsed} syncStatus={syncStatus} />
             </Suspense>
           </main>
         )}
@@ -1251,7 +1284,8 @@ export function VaultWorkspace({
               key={tab.id}
               type="button"
               onClick={() => {
-                setSection(tab.id);
+                if (tab.id === "settings") openSettings();
+                else setSection(tab.id);
                 setMobileDetailOpen(false);
               }}
               className={`flex flex-col items-center gap-0.5 rounded-lg px-4 py-1 text-[11px] font-medium cursor-pointer ${

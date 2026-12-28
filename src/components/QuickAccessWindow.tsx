@@ -1294,13 +1294,16 @@ export function QuickAccessWindow() {
           )}
 
           {!draft && !editingCipher && !!ctx.registrations?.length && (
-            <div className="flex shrink-0 items-center gap-2 border-b bg-primary-soft px-3 py-1.5 text-xs">
-              <span className="shrink-0">注册草稿 · 锁库后清除</span>
-              <div className="lw-scroll flex min-w-0 gap-2 overflow-x-auto">
-                {ctx.registrations.map(([id, site]) => (
-                  <div key={id} className="flex shrink-0 rounded-md bg-surface">
-                    <button className="px-2 py-1 hover:underline" onClick={() => void invoke("login_save", { request: { id, op: "open" } }).catch(() => setReviewId(id))}>保存 {site}</button>
-                    <button className="border-l px-2 hover:underline" onClick={() => setReviewId(id)}>详情</button>
+            <div className="shrink-0 space-y-1 border-b bg-primary-soft px-3 py-1.5 text-xs">
+              <div className="flex justify-between">
+                <strong>待保存草稿 · {ctx.registrations.length}</strong>
+                <span className="text-fg-muted">锁库后清除</span>
+              </div>
+              <div className="lw-scroll grid max-h-32 grid-cols-1 gap-1 overflow-y-auto">
+                {ctx.registrations.map(([id, site], index) => (
+                  <div key={id} className="flex min-w-0 rounded-md bg-surface">
+                    <button className="min-w-0 flex-1 truncate px-2 py-1.5 text-left hover:underline" onClick={() => void invoke("login_save", { request: { id, op: "open" } }).catch(() => setReviewId(id))}>{index === 0 ? "最新 · " : ""}{site} · 继续保存</button>
+                    <button className="shrink-0 border-l px-2 hover:underline" onClick={() => setReviewId(id)}>详情</button>
                   </div>
                 ))}
               </div>

@@ -44,7 +44,8 @@ pub(super) fn keyboard_hint(key: u16) {
 // 可能只是延迟的自身写入、显隐切换或表单卸载，不能单凭它丢弃草稿。
 #[derive(Default)]
 struct FilledDraft {
-    secret: Option<zeroize::Zeroizing<String>>,
+    // 密码只存于解锁会话。监听器只持有本次填充对应的草稿 ID。
+    draft_id: Option<String>,
     review: bool,
 }
 
@@ -57,7 +58,7 @@ impl FilledDraft {
         expected: &str,
     ) -> Option<&'static str> {
         use LoginStatus::*;
-        self.secret.as_ref()?;
+        self.draft_id.as_ref()?;
         let reason = match status {
             Invalid => "草稿失效：网页标记密码无效",
             OtherOrigin => "草稿失效：登录来源已变化",
@@ -87,13 +88,13 @@ impl FilledDraft {
     }
 
     fn discard_edit(&mut self) -> bool {
-        std::mem::take(self).secret.is_some()
+        std::mem::take(self).draft_id.is_some()
     }
 
-    fn take(&mut self, event: bool) -> (zeroize::Zeroizing<String>, bool) {
+    fn take(&mut self, event: bool) -> (String, bool) {
         let draft = std::mem::take(self);
-        let review = draft.secret.is_some() && (event || draft.review);
-        (draft.secret.unwrap_or_default(), review)
+        let review = draft.draft_id.is_some() && (event || draft.review);
+        (draft.draft_id.unwrap_or_default(), review)
     }
 }
 
@@ -156,9 +157,6 @@ pub(super) struct Login {
 
 impl Drop for Login {
     fn drop(&mut self) {
-        if self.draft.secret.is_some() {
-            log(self.id, "跟踪结束，清除未移交的密码草稿");
-        }
         if let Some(handler) = &self.handler {
             unsafe {
                 let _ = self.uia.RemoveAutomationEventHandler(
@@ -229,14 +227,18 @@ impl Login {
         self.step.take(username, Instant::now())
     }
 
-    pub(super) fn filled(&mut self, password: zeroize::Zeroizing<String>, username: &str) {
+    pub(super) fn filled(&mut self, id: String, username: &str) {
         self.step.observe(LoginStatus::Present, Some(username), true, Instant::now());
-        self.draft.secret = Some(password);
+        self.draft.draft_id = Some(id);
         self.edited = true;
         log(self.id, "已创建显式输入草稿，等待登录后核对");
     }
 
-    pub(super) fn take_password(&mut self) -> (zeroize::Zeroizing<String>, bool) {
+    pub(super) fn draft_id(&self) -> Option<&str> {
+        self.draft.draft_id.as_deref()
+    }
+
+    pub(super) fn take_draft(&mut self) -> (String, bool) {
         let result = self.draft.take(self.changed.load(Ordering::Acquire));
         log(
             self.id,
@@ -252,7 +254,7 @@ impl Login {
     }
 
     pub(super) fn inherit_draft(&mut self, old: &mut Self, target: &Target) {
-        if old.draft.secret.is_some() {
+        if old.draft.draft_id.is_some() {
             self.draft = std::mem::take(&mut old.draft);
             self.draft.review = true;
             self.reactivate(target);
@@ -261,7 +263,7 @@ impl Login {
     }
 
     pub(super) fn reactivate(&self, target: &Target) {
-        if !self.has_edit() || self.draft.secret.is_some() {
+        if !self.has_edit() || self.draft.draft_id.is_some() {
             SERIAL.store(self.id, Ordering::Relaxed);
             OWNER.store(target.hwnd.0 as isize, Ordering::Release);
         }
@@ -310,7 +312,7 @@ impl Login {
     }
 
     pub(super) fn key(&mut self, id: u32, target: &Target) {
-        if self.id != id || (self.edited && self.draft.secret.is_none()) {
+        if self.id != id || (self.edited && self.draft.draft_id.is_none()) {
             return;
         }
         if unsafe { self.uia.GetFocusedElement() }
@@ -364,13 +366,13 @@ impl Login {
         } else if let Some(status) = self.background_status(target) {
             status
         } else { return false };
-        let account = (status == LoginStatus::Present && (new_edit || self.step.0.is_some() || self.draft.secret.is_some()))
+        let account = (status == LoginStatus::Present && (new_edit || self.step.0.is_some() || self.draft.draft_id.is_some()))
             .then(|| target.login_account()).flatten();
         self.step.observe(status, account.as_deref(), new_edit, Instant::now());
         if new_edit && let Some(a) = &account {
             username.clone_from(a);
         }
-        if self.draft.secret.is_some() {
+        if self.draft.draft_id.is_some() {
             if let Some(reason) = self.draft.observe(
                 status,
                 self.changed.load(Ordering::Acquire),
@@ -471,7 +473,7 @@ mod tests {
 
     fn filled() -> FilledDraft {
         FilledDraft {
-            secret: Some(zeroize::Zeroizing::new("fixture".into())),
+            draft_id: Some("fixture".into()),
             review: false,
         }
     }
@@ -503,8 +505,8 @@ mod tests {
         for status in [Present, Pending, Replacement, Verification, Gone] {
             draft.observe(status, true, None, "demo");
         }
-        let (password, review) = draft.take(true);
-        assert_eq!(password.as_str(), "fixture");
+        let (id, review) = draft.take(true);
+        assert_eq!(id, "fixture");
         assert!(review);
         assert!(draft.take(false).0.is_empty());
         assert!(filled().take(true).1);

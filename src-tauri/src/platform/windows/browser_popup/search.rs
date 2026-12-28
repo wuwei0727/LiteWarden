@@ -397,6 +397,7 @@ impl Popup {
                 (
                     (
                         disabled,
+                        kind != Match::Direct,
                         usage.rank(&c.id),
                         search_rank(kind, depth, c.favorite),
                     ),

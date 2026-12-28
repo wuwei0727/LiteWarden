@@ -21,6 +21,8 @@ pub(super) fn hint(text: &str) -> Hint {
         "authenticator",
         "authenticationapp",
         "验证器",
+        "驗證器",
+        "身分驗證應用",
         "身份验证应用",
         "动态口令",
         "动态验证码",
@@ -35,6 +37,7 @@ pub(super) fn hint(text: &str) -> Hint {
         "secondfactor",
         "mfacode",
         "验证码",
+        "驗證碼",
         "动态码",
         "双重验证",
         "双因素认证",
@@ -75,6 +78,9 @@ pub(super) fn hint(text: &str) -> Hint {
             "mobile",
             "textmessage",
             "邮箱",
+            "郵箱",
+            "郵件",
+            "手機",
             "邮件",
             "手机",
             "短讯",
@@ -116,10 +122,18 @@ pub(in super::super) struct Codes {
 }
 
 pub(super) fn empty(e: &IUIAutomationElement) -> bool {
-    !protected_field(e)
-        && unsafe {
-            value_pattern(e).is_some_and(|v| v.CurrentValue().is_ok_and(|text| text.is_empty()))
+    // Chrome 切换焦点时可能暂时拿不到 ValuePattern。仅在读取失败时重查一次，
+    // 已有输入、受保护字段和仍无法确认空值的控件一律停止。
+    let read_empty = || {
+        if protected_field(e) {
+            return Some(false);
         }
+        unsafe { value_pattern(e)?.CurrentValue().ok().map(|s| s.is_empty()) }
+    };
+    read_empty().or_else(|| {
+        probe::check().ok()?;
+        read_empty()
+    }) == Some(true)
 }
 
 // 无标签分格只能作为候选，必须再核对整行和上方的验证器说明。
@@ -192,6 +206,39 @@ fn label_gap(first: RECT, last: RECT, r: RECT) -> Option<i32> {
     }
 }
 
+// UIA 可能拆分说明中的数字、粗体或链接。按语义顺序核对近处的输入指令，
+// 允许“生成的当前 6 位验证码”等修饰语，不能仅凭标题和通用标签判断。
+fn authenticator_instruction(text: &str) -> bool {
+    if hint(text) != Hint::Authenticator {
+        return false;
+    }
+    let has = |terms: &[&str]| terms.iter().any(|word| text.contains(word));
+    if has(&["无法使用", "無法使用", "改用", "切换", "instead", "switchto", "cantuse", "cannotuse"]) {
+        return false;
+    }
+    let ordered = |parts: &[&[&str]]| {
+        let mut rest = text;
+        for part in parts {
+            let Some(end) = part.iter().filter_map(|word| {
+                rest.find(word).map(|start| start + word.len())
+            }).min() else {
+                return false;
+            };
+            rest = &rest[end..];
+        }
+        true
+    };
+    let app = &["authenticator", "authenticationapp", "totp"][..];
+    let action = &["enter", "type", "provide"][..];
+    ordered(&[
+        &["输入", "輸入"],
+        &["验证器", "驗證器", "身份验证应用", "身分驗證應用"],
+        &["生成", "產生", "显示", "顯示"],
+        &["代码", "代碼", "验证码", "驗證碼", "动态码", "動態碼"],
+    ]) || ordered(&[action, &["code"], &["from", "generatedby", "generatedfor", "inyour", "inthe"], app])
+        || ordered(&[action, app, &["generated", "generates", "shows"], &["code"]])
+}
+
 // 单框可能没有 autocomplete。只有同时具备双因素标题和登录挑战说明才提升置信度。
 #[derive(Default)]
 struct ChallengeText {
@@ -227,15 +274,7 @@ impl ChallengeText {
         if self.excluded || nearby == Some(Hint::Excluded) {
             return (Hint::Excluded, false);
         }
-        // 单框上方的验证器指令常被紧贴输入框的通用“验证码”标签遮蔽。
-        // 仅采信近处明确要求输入应用生成代码的说明，不能靠远处标题或切换入口升级。
-        let instruction = nearby == Some(Hint::Manual)
-            && hint(&self.nearby) == Hint::Authenticator
-            && ["输入", "輸入", "enter", "type", "provide"].iter().any(|s| self.nearby.contains(s))
-            && ["生成的代码", "生成的验证码", "生成的代碼", "generatedby", "codefromyourauthenticator",
-                "codefromtheauthenticator", "codeinyourauthenticator"]
-                .iter().any(|s| self.nearby.contains(s));
-        if nearby == Some(Hint::Authenticator) || instruction {
+        if nearby == Some(Hint::Authenticator) || authenticator_instruction(&self.nearby) {
             return (Hint::Authenticator, false);
         }
         // 通用双因素说明仅可在核对本次登录及唯一候选后升级。
@@ -345,14 +384,14 @@ impl Target {
     fn heading(&self, uia: &IUIAutomation, first: RECT, last: RECT) -> Option<(Hint, bool)> {
         unsafe {
             let height = first.bottom - first.top;
-            let wide = first == last && first.right - first.left > 2 * height;
+            let scan_prompt = first != last || first.right - first.left > 2 * height;
             let mut text = uia
                 .CreatePropertyCondition(
                     UIA_ControlTypePropertyId,
                     &VARIANT::from(UIA_TextControlTypeId.0),
                 )
                 .ok()?;
-            if wide {
+            if scan_prompt {
                 let group = uia.CreatePropertyCondition(
                     UIA_ControlTypePropertyId, &VARIANT::from(UIA_GroupControlTypeId.0)
                 ).ok()?;
@@ -375,8 +414,8 @@ impl Target {
                 let bounds = e.CachedBoundingRectangle().ok()?;
                 let gap = label_gap(first, last, bounds);
                 let above = first.top - bounds.bottom;
-                if gap.is_none() && !(wide && (0..=6 * height).contains(&above)
-                    && bounds.right > first.left && bounds.left < first.right) {
+                if gap.is_none() && !(scan_prompt && (0..=6 * height).contains(&above)
+                    && bounds.right > first.left && bounds.left < last.right) {
                     continue;
                 }
                 if e.CachedIsOffscreen().ok()?.as_bool() || bounds.bottom <= bounds.top {
@@ -400,7 +439,7 @@ impl Target {
                 {
                     continue;
                 }
-                if wide {
+                if scan_prompt {
                     challenge.observe(&name, (0..=3 * height).contains(&above));
                 }
                 let Some(gap) = gap else { continue };
@@ -412,7 +451,7 @@ impl Target {
                 nearby.push((gap, h));
             }
             let hint = nearby_hint(nearby.into_iter());
-            Some(if wide { challenge.classify(hint) } else { (hint.unwrap_or(Hint::Other), false) })
+            Some(if scan_prompt { challenge.classify(hint) } else { (hint.unwrap_or(Hint::Other), false) })
         }
     }
 
@@ -916,6 +955,9 @@ mod tests {
         let gap = |top, bottom| label_gap(field, field, RECT { top, bottom, ..field }).unwrap();
         for (prompt, label) in [
             ("输入由您的身份验证器应用生成的代码。", "验证码"),
+            ("输入身份验证器应用中为你的账户生成的当前 6 位验证码。", "验证码"),
+            ("請輸入驗證器應用程式產生的 6 位驗證碼", "驗證碼"),
+            ("Enter the current 6-digit code generated for your account in the authenticator app", "Verification code"),
             ("Enter the code from your authenticator app", "Verification code"),
         ] {
             let nearest = nearby_hint([(gap(87, 105), hint(prompt)), (gap(151, 167), hint(label))].into_iter());
@@ -948,6 +990,27 @@ mod tests {
         assert!(labels.qualifies());
         labels.observe("Sent by SMS", true);
         assert!(!labels.qualifies());
+    }
+
+    #[test]
+    fn split_authenticator_prompt_must_describe_the_code_source() {
+        let mut text = ChallengeText::default();
+        for part in ["输入身份", "验证器应用中为你的账户生成的当前", "6", "位验证码"] {
+            text.observe(part, true);
+        }
+        assert_eq!(text.classify(None), (Hint::Authenticator, false));
+        for other in ["短信", "郵件", "backup code", "重置密码", "captcha", "SMS"] {
+            let mut mixed = ChallengeText::default();
+            mixed.observe(&text.nearby, true);
+            mixed.observe(other, true);
+            assert_eq!(mixed.classify(Some(Hint::Manual)), (Hint::Excluded, false));
+        }
+        for prompt in ["查看你的身份验证器应用。输入验证码", "输入验证码。无法使用验证器？",
+            "Enter verification code. Switch to authenticator app", "输入当前 6 位验证码"] {
+            let mut ambiguous = ChallengeText::default();
+            ambiguous.observe(prompt, true);
+            assert_eq!(ambiguous.classify(Some(Hint::Manual)), (Hint::Manual, false));
+        }
     }
 
     #[test]

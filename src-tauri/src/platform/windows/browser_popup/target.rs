@@ -399,7 +399,7 @@ pub(super) fn classify_focus(field: &IUIAutomationElement) -> Classification {
             }
         })
         .or_else(|error| {
-            if (protected_field(field) || registration::revealed_candidate(field))
+            if error != RESET_CODE && (protected_field(field) || registration::revealed_candidate(field))
                 && otp::hint(&input_hint(field)) == otp::Hint::Other
                 && registration::eligible(field)
             {
@@ -426,6 +426,7 @@ fn probe_with_kind(e: &IUIAutomationElement, result: Result<Field, &'static str>
         }
         if protected_field(e) || registration::revealed_candidate(e) { return result; }
         let label = input_hint(e);
+        if registration::reset_code(&label) { return Err(RESET_CODE); }
         if unrelated_input(&label) { return result; }
         let Ok(rect) = e.CurrentBoundingRectangle() else { return result };
         if otp::wide_candidate(rect, &label)
@@ -435,6 +436,8 @@ fn probe_with_kind(e: &IUIAutomationElement, result: Result<Field, &'static str>
     }
     result
 }
+
+const RESET_CODE: &str = "重置代码不参与自动填充";
 
 pub(super) fn field_kind(element: &IUIAutomationElement) -> Result<Field, &'static str> {
     field_with_hint(element, None)
@@ -455,6 +458,9 @@ fn field_with_hint(element: &IUIAutomationElement, known: Option<String>) -> Res
         }
         WritableInput::for_element(element).ok_or("输入框只读或不支持写入")?;
         let hint = known.unwrap_or_else(|| input_hint(element));
+        if registration::reset_code(&hint) {
+            return Err(RESET_CODE);
+        }
         if !protected_field(element) && unrelated_input(&hint) {
             return Err("搜索、筛选或非登录用途输入框");
         }
@@ -875,7 +881,9 @@ fn challenge_prompt(label: &str) -> bool {
             "approvethesignin", "approvethislogin", "verifyyouridentity", "confirmonyourphone"])
 }
 
-fn visible_challenge(uia: &IUIAutomation, doc: &IUIAutomationElement) -> windows::core::Result<bool> {
+fn visible_text_matches(
+    uia: &IUIAutomation, doc: &IUIAutomationElement, matches: impl Fn(&str) -> bool,
+) -> windows::core::Result<bool> {
     unsafe {
         let text = uia.CreatePropertyCondition(UIA_ControlTypePropertyId,
             &VARIANT::from(UIA_TextControlTypeId.0))?;
@@ -885,7 +893,7 @@ fn visible_challenge(uia: &IUIAutomation, doc: &IUIAutomationElement) -> windows
         let items = doc.FindAllBuildCache(TreeScope_Descendants, &text, &cache)?;
         for i in 0..items.Length()?.min(64) {
             let item = items.GetElement(i)?;
-            if !item.CachedIsOffscreen()?.as_bool() && challenge_prompt(&item.CachedName()?.to_string()) {
+            if !item.CachedIsOffscreen()?.as_bool() && matches(&item.CachedName()?.to_string()) {
                 return Ok(true);
             }
         }
@@ -1323,7 +1331,7 @@ impl Target {
         pid: u32,
         trace: &mut super::Attempt,
         mut previous: impl Iterator<Item = &'a Target>,
-        known_login: Option<&Target>,
+        known_logins: impl IntoIterator<Item = &'a Target>,
         cached: Option<&Target>,
     ) -> Result<Self, &'static str> {
         trace.stage("焦点复核")?;
@@ -1392,10 +1400,11 @@ impl Target {
                 paired_username: None,
                 verified_pair: None,
             };
-            if matches!(kind, Field::Username | Field::Password)
-                && let Some(old) = known_login
-            {
-                target.remember_login_pair(uia, old);
+            if matches!(kind, Field::Username | Field::Password) {
+                for old in known_logins {
+                    target.remember_login_pair(uia, old);
+                    if target.verified_pair.is_some() { break; }
+                }
             }
             if kind == Field::Totp {
                 probe::begin_code_stage()?;
@@ -1840,7 +1849,7 @@ impl Target {
             {
                 return Verification;
             }
-            match visible_challenge(uia, &doc) {
+            match visible_text_matches(uia, &doc, challenge_prompt) {
                 Ok(true) => return Verification,
                 Err(_) => return Pending,
                 Ok(false) => {}
@@ -2757,11 +2766,19 @@ fn isolated_browser_form() {
         assert_eq!(GetForegroundWindow(), hwnd);
         let uia = crate::platform::windows::browser_url::automation().unwrap();
         let pid = uia.ElementFromHandle(hwnd).unwrap().CurrentProcessId().unwrap() as u32;
-        let mut target = Target::capture(
+        let captured = Target::capture(
             &uia, hwnd, pid, &mut Default::default(), std::iter::empty(), None, None,
-        ).unwrap();
-        assert_eq!(target.docs.len(), 1);
+        );
         let expected = std::env::var("LW_TEST_URL").unwrap();
+        if expected == "https://autofill.me/form/reset-password" {
+            match std::env::var("LW_RESET_CASE").as_deref() {
+                Ok("code") => return assert!(matches!(captured, Err(RESET_CODE))),
+                Ok("ambiguous") => return assert!(matches!(captured, Err("重置页面只允许明确的新密码框和确认框"))),
+                _ => {}
+            }
+        }
+        let mut target = captured.unwrap();
+        assert_eq!(target.docs.len(), 1);
         assert_eq!(target.page.as_str(), expected);
         if expected.starts_with("https://lw-") {
             // 在同一组虚构表单上单独测试无原生地址栏时的文档读取和换站保护。
@@ -2812,6 +2829,31 @@ fn isolated_browser_form() {
                 let labels = plan.labels(&profile);
                 assert_eq!(labels.len(), 4);
                 target.fill_profile(&uia, &plan, &profile, &labels).unwrap();
+                return;
+            }
+            "https://lw-regression.test/create-account" => {
+                assert_eq!(target.kind, Field::Username);
+                let expected_kind = match std::env::var("LW_ACCOUNT_CASE").unwrap().as_str() {
+                    "combined" => None,
+                    "signup" => Some("email"),
+                    _ => panic!("unknown account case"),
+                };
+                assert_eq!(target.signup_account(&uia), expected_kind);
+                return;
+            }
+            "https://autofill.me/form/change-password" | "https://autofill.me/form/reset-password" => {
+                assert!(target.changing() && !target.old_field(&uia));
+                assert!(target.old_input(&uia).is_none());
+                assert!(target.checked_login_input(&uia, Field::Password, None).is_err());
+                assert!(target.checked_login_input(&uia, Field::Password, Some("demo")).is_err());
+                if expected.ends_with("reset-password") {
+                    assert_eq!(target.registration_accounts(&uia), (String::new(), None));
+                }
+                let value = "Fixture-Only-42!";
+                target.registration_input(&uia, false).unwrap().write(value).unwrap();
+                if target.registration_pair() {
+                    target.complete_pair(&uia, value).unwrap();
+                }
                 return;
             }
             "https://lw-regression.test/changepassword-old" => {

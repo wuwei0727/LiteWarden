@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Eye, EyeOff, ShieldCheck, ChevronDown, ChevronUp, LoaderCircle, MailPlus, RefreshCw, CornerDownLeft, KeyRound, LockKeyhole, Search, X } from "lucide-react";
@@ -361,7 +361,7 @@ function LoginEntry({ data }: { data: Suggestions }) {
       onClick={() => action(data.id, "login-entry")}>在 LiteWarden 输入登录密码</button>}
     <footer className="mt-auto flex items-center justify-between gap-1 text-[11px]">
       {editing ? <>
-        <span className="text-fg-muted">{failed ? "请重新输入" : "登录后确认保存"}</span>
+        <span className="text-fg-muted">{failed ? "请重新输入" : "填充后暂存为草稿"}</span>
         <button disabled={busy} className="rounded-lg bg-primary px-3 py-1.5 font-medium text-primary-fg">{busy ? "正在填入…" : "填充 ↵"}</button>
       </> : <>
         <button type="button" className="py-1.5 text-primary-hover" onClick={() => action(data.id, "expand")}>其他登录信息</button>
@@ -492,14 +492,27 @@ function SearchPanel({ data }: { data: Suggestions }) {
     window.addEventListener("focus", focus);
     return () => window.removeEventListener("focus", focus);
   }, []);
-  useEffect(() => {
-    list.current?.children[cursor]?.scrollIntoView({ block: "nearest" });
+  // 鼠标只改变高亮，滚动只由键盘导航和搜索触发，避免悬停时把列表拉回去。
+  const pointerCursor = useRef(false);
+  useLayoutEffect(() => {
+    if (list.current) list.current.scrollTop = 0;
+    pointerCursor.current = false;
+  }, [results]);
+  useLayoutEffect(() => {
+    const viewport = list.current;
+    const row = viewport?.children[cursor];
+    if (!viewport || !row || pointerCursor.current) return;
+    const bounds = viewport.getBoundingClientRect();
+    const item = row.getBoundingClientRect();
+    if (item.top < bounds.top) viewport.scrollTop += item.top - bounds.top;
+    else if (item.bottom > bounds.bottom) viewport.scrollTop += item.bottom - bounds.bottom;
   }, [cursor, results]);
   return <section className="flex min-h-0 flex-1 flex-col" onKeyDown={(e) => {
     if (e.nativeEvent.isComposing || (e.target instanceof HTMLButtonElement && e.key === "Enter")) return;
     if (e.key === "Escape") { cancelPending(); action(data.id, "close"); }
     else if (e.key === "Enter") choose(current);
     else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      pointerCursor.current = false;
       const count = results.length;
       if (count) setCursor(e.key === "ArrowDown" ? (cursor + 1) % count : cursor <= 0 ? count - 1 : cursor - 1);
     } else if ((e.altKey || !query) && (e.key === "ArrowLeft" || e.key === "ArrowRight") && choices.length) {
@@ -517,11 +530,11 @@ function SearchPanel({ data }: { data: Suggestions }) {
       <Close id={data.id} />
     </div>
     <Destination data={data} />
-    <div ref={list} role="listbox" aria-label="登录条目" className="lw-scroll min-h-0 flex-1 overflow-y-auto border-t px-1.5 py-1">
+    <div ref={list} role="listbox" aria-label="登录条目" className="lw-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain border-t px-1.5 py-1">
       {results.map((item, pos) => {
         const available = modes(data, item.row).length > 0;
         return <button type="button" role="option" key={item.index} aria-selected={pos === cursor}
-          disabled={!available} onMouseMove={(event) => { if (event.movementX || event.movementY) setCursor(pos); }} onClick={(e) => choose(item, e.detail > 0)}
+          disabled={!available} onMouseMove={(event) => { if (event.movementX || event.movementY) { pointerCursor.current = true; setCursor(pos); } }} onClick={(e) => choose(item, e.detail > 0)}
           className="flex h-[52px] w-full items-center gap-2.5 rounded-xl px-2 hover:bg-surface-hover disabled:opacity-50 aria-selected:bg-primary aria-selected:text-primary-fg">
           <Account row={item.row} />
           {!available ? <span className="text-[11px]">不可填</span> : item.row.related ? <span className="shrink-0 text-[11px]">相关</span> : item.row.manual ? <KeyRound className="size-4 shrink-0" /> : <span className="text-[11px]">{item.row.smart || item.row.otherPort ? "" : "匹配"}</span>}
@@ -563,7 +576,7 @@ export default function AutofillPopup() {
     };
   }, []);
   if (!data) return null;
-  return <main className="flex h-screen select-none flex-col overflow-hidden rounded-xl border border-border bg-surface text-xs text-fg [--primary-hover:light-dark(#1d4ed8,#93c5fd)]"
+  return <main className="fixed inset-0 flex select-none flex-col overflow-hidden rounded-xl border border-border bg-surface text-xs text-fg [--primary-hover:light-dark(#1d4ed8,#93c5fd)]"
     onMouseDown={(e) => { if (!(e.target instanceof HTMLInputElement)) e.preventDefault(); }}
     onContextMenu={(e) => e.preventDefault()}>
     {data.mode === "desktop" ? <SearchPanel key={data.id} data={data} /> : data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? (data.expanded ? <CodeSearch key={data.id} data={data} /> : <CodePanel data={data} />) : ["register", "registered", "resume", "partial", "refused"].includes(data.mode) ?

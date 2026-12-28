@@ -36,8 +36,19 @@ use zeroize::Zeroizing;
 #[cfg(windows)]
 use crate::platform::windows::{dpapi, win_hello};
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DraftSource {
+    Registration,
+    PasswordChange,
+    LoginEntry,
+    LoginReminder,
+    Manual,
+}
+
 // 只属于当前解锁会话，不进快照、数据库、生成历史或诊断日志。
 pub struct RegistrationDraft {
+    pub source: DraftSource,
     pub alternate: Option<String>,
     pub id: String,
     pub site: String,

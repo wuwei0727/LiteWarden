@@ -178,6 +178,14 @@ setTimeout(()=>process.exit(),90000);
      el.setAttribute('aria-label','Authentication code from authenticator app');
      el.maxLength = 6/n; el.style.cssText = 'height:40px;margin:4px;width:' + 240/n + 'px';
    });
+   if ('$site' === 'lw-second.test') {
+     doc.body.style.cssText = 'margin:80px auto;width:380px;text-align:center;font:18px Arial';
+     doc.querySelector('h1').textContent = '查看你的身份验证器应用';
+     doc.querySelector('p').innerHTML = '输入身份验证器应用中为你的账户生成的当前 <b>6</b> 位验证码。';
+     doc.querySelector('input').insertAdjacentHTML('beforebegin','<div>验证码：</div>');
+     doc.querySelectorAll('input').forEach((el,i) =>
+       el.setAttribute('aria-label', n === 1 ? '验证码' : 'Digit ' + (i+1) + ' of 6'));
+   }
    doc.querySelector('input').focus();
  }
   if (doc.activeElement !== (doc.querySelector('#pwd') || doc.querySelector('input'))) throw Error('fixture focus failed');
@@ -193,7 +201,8 @@ setTimeout(()=>process.exit(),90000);
             if ($windows.Count -ne 1) { throw 'Cannot identify isolated window' }
             $env:LW_TEST_HWND = $windows[0].MainWindowHandle.ToString()
             $root = [Windows.Automation.AutomationElement]::FromHandle($windows[0].MainWindowHandle)
-            $label = if ($login) {'Password'} else {'Authentication code from authenticator app'}
+            $label = if ($login) {'Password'} elseif ($site -ne 'lw-second.test') {'Authentication code from authenticator app'}
+                     elseif ($kind -eq 'six') {'Digit 1 of 6'} else {'验证码'}
             $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$label)
             $focused = $false
             for ($i = 0; $i -lt 20; $i++) {
@@ -203,6 +212,10 @@ setTimeout(()=>process.exit(),90000);
                 if ($field -and $field.Current.HasKeyboardFocus) { $focused = $true; break }
             }
             if (!$focused) { throw "Fixture input lost foreground focus: $kind" }
+            if (!$login) {
+                & $test "inspect_$(if ($kind -eq 'six') {'segmented'} else {'single'})_authenticator" --ignored
+                if ($LASTEXITCODE) { throw "Authenticator prompt not recognized $site $kind" }
+            }
             $case = if ($login) {'chrome_password_first'} else {'isolated_browser_form'}
             & $test $case --ignored
             if ($LASTEXITCODE) { throw "UIA failure $site $kind" }

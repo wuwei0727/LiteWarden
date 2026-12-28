@@ -8,7 +8,6 @@ import {
   Lock,
   LogOut,
   Server,
-  ShieldCheck,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -210,9 +209,7 @@ export function AuthView({
     <div className="lw-scroll flex h-full w-full justify-center overflow-y-auto bg-bg p-4 sm:p-6">
       <div className="my-auto min-w-0 w-full max-w-md rounded-2xl border border-border bg-surface p-5 shadow-sm sm:p-8">
         <div className="mb-5 flex items-center gap-3">
-          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-fg shadow-xs">
-            <ShieldCheck className="h-6 w-6" />
-          </div>
+          <img src="/litewarden.png" alt="" draggable={false} className="size-11 shrink-0" />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="text-lg font-semibold tracking-tight text-fg">LiteWarden</h1>

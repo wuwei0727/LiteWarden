@@ -1,4 +1,4 @@
-import { NetworkPanel } from "./NetworkPanel";
+import { NetworkPanel, NetworkRecords, useNetworkSettings } from "./NetworkPanel";
 import { BackupPanel } from "./BackupPanel";
 import { SignupPreferences } from "./SignupPreferences";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -68,6 +68,9 @@ import {
 } from "@/lib/theme";
 
 interface SettingsViewProps {
+  onBack: () => void;
+  sidebarCollapsed: boolean;
+  syncStatus: React.ReactNode;
   snapshot: VaultSnapshot;
   onLock: () => Promise<void>;
   onLogout: () => Promise<void>;
@@ -98,7 +101,7 @@ const settingsGroups = [
 const settingsNav = settingsGroups.flatMap(group => [...group.tabs]);
 type SettingsTab = typeof settingsNav[number]["id"];
 
-export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) {
+export function SettingsView({ snapshot, onLock, onLogout, onBack, sidebarCollapsed, syncStatus }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>("general");
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
   const [systemScheme, setSystemScheme] = useState<"light" | "dark">(() =>
@@ -220,7 +223,8 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
   const [pendingConflictTarget, setPendingConflictTarget] =
     useState<TargetDataDirInspectDto | null>(null);
   const [diagStatus, setDiagStatus] = useState<DiagnosticLogStatusDto | null>(null);
-  const [showHistory, setShowHistory] = useState(false);
+  const [showHistory, setShowHistory] = useState<"autofill" | "network" | null>(null);
+  const network = useNetworkSettings(activeTab === "about");
   const historyTrigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!showHistory) historyTrigger.current?.focus({ preventScroll: true });
@@ -520,34 +524,66 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
     if (settingsBody.current) settingsBody.current.scrollTop = 0;
   }, [activeTab]);
 
+  useEffect(() => {
+    function back(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || recordingHotkey || document.querySelector("dialog[open]")) return;
+      if (showHistory) setShowHistory(null);
+      else onBack();
+    }
+    window.addEventListener("keydown", back);
+    return () => window.removeEventListener("keydown", back);
+  }, [onBack, showHistory, recordingHotkey]);
+
   const currentNav = settingsNav.find((n) => n.id === activeTab) ?? settingsNav[0];
 
   return (
     <>
-    {showHistory && <AutofillHistory onBack={() => setShowHistory(false)} onStatus={setDiagStatus} />}
+    {showHistory === "autofill" && <AutofillHistory onBack={() => setShowHistory(null)} onStatus={setDiagStatus} />}
+    {showHistory === "network" && (
+      <HistoryPage title="本机联网记录" backLabel="返回关于与更新" onBack={() => setShowHistory(null)}
+        subtitle="最近 100 次请求尝试 · 已放行不代表请求成功"
+        busy={network.busy} count={network.data?.events.length} onRefresh={() => void network.load()}
+        action={<button type="button" disabled={network.busy || !network.data?.events.length}
+          className="flex items-center gap-1 text-danger disabled:opacity-50" onClick={() => void network.load(null, true)}>
+          <Trash2 size={14} />清空记录
+        </button>}>
+        <p className="border-t border-border px-4 py-2 text-xs leading-5 text-fg-muted">
+          记录仅保存在内存中，关闭记录、退出账号或结束进程时清空。分享截图前请遮挡自建服务器域名。
+        </p>
+        <NetworkRecords network={network} />
+      </HistoryPage>
+    )}
     <div className={showHistory ? "hidden" : "flex h-full min-w-0 flex-col overflow-hidden @min-[760px]/tools:flex-row"}>
-      <aside className="lw-scroll hidden w-44 shrink-0 overflow-y-auto border-r border-border bg-surface/50 p-3 @min-[760px]/tools:block">
-        <nav aria-label="设置分类" className="space-y-3">
+      <aside className={`hidden shrink-0 flex-col border-r border-border bg-surface-muted/60 @min-[760px]/tools:flex ${sidebarCollapsed ? "w-14" : "w-40 lg:w-46"}`}>
+        <div className="border-b border-border p-2">
+          <button type="button" onClick={onBack} title="返回密码库 (Esc)" aria-label="返回密码库"
+            className={`flex w-full items-center gap-2 rounded-lg py-2 text-[13px] font-medium hover:bg-surface-muted ${sidebarCollapsed ? "justify-center" : "px-2"}`}>
+            <ArrowLeft size={16} />{!sidebarCollapsed && "返回密码库"}
+          </button>
+        </div>
+        <nav aria-label="设置分类" className="lw-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-2 py-3">
           {settingsGroups.map(group => (
             <div key={group.label} className="space-y-0.5">
-              <h3 className="px-3 pb-1 pt-1 text-xs font-medium text-fg-subtle">{group.label}</h3>
+              <h3 className={sidebarCollapsed ? "sr-only" : "px-2 pb-1 text-xs font-semibold text-fg-subtle"}>{group.label}</h3>
               {group.tabs.map(({ id, label, icon: Icon }) => (
                 <button
                   key={id}
                   type="button"
                   onClick={() => setActiveTab(id)}
                   aria-current={activeTab === id ? "page" : undefined}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-[13px] text-fg-muted transition-colors hover:bg-surface-muted hover:text-fg aria-[current=page]:bg-primary-soft aria-[current=page]:font-semibold aria-[current=page]:text-primary"
+                  title={label} aria-label={label}
+                  className={`flex w-full items-center gap-2 rounded-lg py-2 text-[13px] font-medium transition-colors hover:bg-surface-muted aria-[current=page]:bg-primary-soft aria-[current=page]:font-semibold aria-[current=page]:text-primary ${sidebarCollapsed ? "justify-center" : "px-2"}`}
                 >
-                  <Icon size={16} />{label}
+                  <Icon size={16} />{!sidebarCollapsed && label}
                 </button>
               ))}
             </div>
           ))}
         </nav>
+        <div className="border-t border-border p-2">{syncStatus}</div>
       </aside>
-      <label className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-4 py-2 text-sm @min-[760px]/tools:hidden">
-        设置
+      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-4 py-2 text-sm @min-[760px]/tools:hidden">
+        <button type="button" onClick={onBack} className="flex items-center gap-1 text-xs"><ArrowLeft size={16} />返回密码库</button>
         <select className="rounded-lg border border-border bg-surface-muted px-3 py-1.5" aria-label="设置分类"
           value={activeTab} onChange={e => setActiveTab(e.target.value as SettingsTab)}>
           {settingsGroups.map(group => (
@@ -556,7 +592,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
             </optgroup>
           ))}
         </select>
-      </label>
+      </div>
       <div ref={settingsBody} className="lw-settings @container/settings lw-scroll min-h-0 min-w-0 flex-1 overflow-y-auto p-3 @min-[620px]/tools:p-5 @min-[1080px]/tools:px-8">
         <div className="mx-auto max-w-4xl space-y-3.5">
           <header>
@@ -2312,7 +2348,7 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
         {activeTab === "diagnostics" && (
           <div className="space-y-3">
             <AutofillDiagnostics status={diagStatus}>
-              <button type="button" ref={historyTrigger} onClick={() => setShowHistory(true)}
+              <button type="button" onClick={e => { historyTrigger.current = e.currentTarget; setShowHistory("autofill"); }}
                 className="shrink-0 rounded-lg bg-primary/10 px-3 py-1.5 text-primary hover:bg-primary/20">
                 查看自动填充记录
               </button>
@@ -2565,23 +2601,30 @@ export function SettingsView({ snapshot, onLock, onLogout }: SettingsViewProps) 
                   <span className="break-all font-mono text-fg">{snapshot.profile.serverUrl}</span>
                 </div>
               </div>
-              <NetworkPanel />
-              <dl className="divide-y divide-border border-t border-border px-4">
-                {[
-                  ["登录与同步", "登录会发送设备标识。邮箱登录发送邮箱和密码验证值，API Key 登录发送 Client ID 和 Client Secret。后台同步频率可在「账号与同步」调整。"],
-                  ["泄露检查", "不会自动运行。手动检查时，仅将密码 SHA-1 哈希的前 5 位发给 Have I Been Pwned，完整比对在本机完成。"],
-                  ["邮箱别名", "使用 DuckDuckGo 邮箱别名时，会按操作向该服务发送别名账号、验证码或令牌。"],
-                  ["版本更新", "点击检查更新或下载时会连接 GitHub，无需发送密码库内容。"],
-                  ["本机保护", "本地缓存保留加密条目，锁定时清除解锁密钥。安全复制会排除 Windows 剪贴板历史和云同步，清理时间可在「安全与解锁」设置。"],
-                  ["自动填充", "桌面填充前会复核目标窗口。填入后，目标网页或应用可以读取密码，填充前请核对网址和窗口。"],
-                  ["诊断与反馈", "导出诊断报告会在本机生成文件，不会自动提交给开发者。分享前请检查文件和截图。"],
-                ].map(([title, description]) => (
-                  <div key={title} className="flex flex-wrap gap-x-3 gap-y-1 py-2.5">
-                    <dt className="w-24 font-medium text-fg">{title}</dt>
-                    <dd className="min-w-[min(100%,14rem)] flex-1">{description}</dd>
-                  </div>
-                ))}
-              </dl>
+              <NetworkPanel network={network} onOpen={trigger => {
+                historyTrigger.current = trigger;
+                setShowHistory("network");
+                void network.load();
+              }} />
+              <details className="border-t border-border px-4">
+                <summary className="cursor-pointer py-3 font-medium text-fg">查看数据使用说明</summary>
+                <dl className="divide-y divide-border">
+                  {[
+                    ["登录与同步", "登录会发送设备标识。邮箱登录发送邮箱和密码验证值，API Key 登录发送 Client ID 和 Client Secret。后台同步频率可在「账号与同步」调整。"],
+                    ["泄露检查", "不会自动运行。手动检查时，仅将密码 SHA-1 哈希的前 5 位发给 Have I Been Pwned，完整比对在本机完成。"],
+                    ["邮箱别名", "使用 DuckDuckGo 邮箱别名时，会按操作向该服务发送别名账号、验证码或令牌。"],
+                    ["版本更新", "点击检查更新或下载时会连接 GitHub，无需发送密码库内容。"],
+                    ["本机保护", "本地缓存保留加密条目，锁定时清除解锁密钥。安全复制会排除 Windows 剪贴板历史和云同步，清理时间可在「安全与解锁」设置。"],
+                    ["自动填充", "桌面填充前会复核目标窗口。填入后，目标网页或应用可以读取密码，填充前请核对网址和窗口。"],
+                    ["诊断与反馈", "导出诊断报告会在本机生成文件，不会自动提交给开发者。分享前请检查文件和截图。"],
+                  ].map(([title, description]) => (
+                    <div key={title} className="flex flex-wrap gap-x-3 gap-y-1 py-2.5">
+                      <dt className="w-24 font-medium text-fg">{title}</dt>
+                      <dd className="min-w-[min(100%,14rem)] flex-1">{description}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </details>
             </section>
         {/* 卸载程序与清理证书 */}
         <section className="rounded-xl border border-danger/30 bg-surface p-4 text-xs space-y-2.5">
@@ -2703,7 +2746,38 @@ function AutofillHistory({ onBack, onStatus }: {
   }, [revision, onStatus]);
 
   return (
-    <section aria-labelledby="autofill-history-title"
+    <HistoryPage title="自动填充记录" backLabel="返回诊断与反馈" onBack={onBack}
+      subtitle="最近 20 条 · 相邻重复提示已合并" busy={busy} count={rows?.length}
+      onRefresh={() => setRevision(n => n + 1)}>
+      {error && <p role="alert" className="px-4 py-3 text-danger">读取失败，请点击刷新重试。</p>}
+      {!busy && !error && !rows?.length && (
+        <p className="px-4 py-8 text-center text-fg-muted">暂无记录，尝试自动填充后再刷新。</p>
+      )}
+      {rows?.map(([time, result, tip], i) => (
+        <div key={time + result + i}
+          className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1 border-t border-border px-4 py-3 @min-[600px]/history:grid-cols-[10rem_1fr_auto]">
+          <span className="font-medium">{result}</span>
+          <span className="col-span-2 row-start-2 text-xs leading-5 text-fg-muted @min-[600px]/history:col-span-1 @min-[600px]/history:row-start-auto">{tip}</span>
+          <time className="text-xs tabular-nums text-fg-muted">{time}</time>
+        </div>
+      ))}
+    </HistoryPage>
+  );
+}
+
+function HistoryPage({ title, backLabel, subtitle, onBack, onRefresh, busy, count, action, children }: {
+  title: string;
+  backLabel: string;
+  subtitle: string;
+  onBack: () => void;
+  onRefresh: () => void;
+  busy: boolean;
+  count?: number;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <section aria-labelledby="settings-history-title"
       className="lw-scroll h-full overflow-y-auto bg-bg p-4 text-fg md:p-6"
       onKeyDown={event => {
         if (event.key === "Escape" && !event.nativeEvent.isComposing) {
@@ -2713,15 +2787,15 @@ function AutofillHistory({ onBack, onStatus }: {
       }}>
       <div className="mx-auto max-w-5xl space-y-5">
         <header className="flex items-center gap-3">
-          <button type="button" autoFocus aria-label="返回诊断与反馈" onClick={onBack}
+          <button type="button" autoFocus aria-label={backLabel} onClick={onBack}
             className="rounded-lg border border-border px-3 py-2 hover:bg-primary-soft">
             <ArrowLeft size={18} />
           </button>
           <div className="min-w-0 flex-1">
-            <h2 id="autofill-history-title" className="text-lg font-semibold">自动填充记录</h2>
-            <p className="mt-1 text-xs text-fg-muted">最近 20 条 · 相邻重复提示已合并</p>
+            <h2 id="settings-history-title" className="text-lg font-semibold">{title}</h2>
+            <p className="mt-1 text-xs text-fg-muted">{subtitle}</p>
           </div>
-          <button type="button" disabled={busy} onClick={() => setRevision(n => n + 1)}
+          <button type="button" disabled={busy} onClick={onRefresh}
             className="flex shrink-0 items-center gap-1.5 rounded-lg border border-border px-3 py-2 text-xs font-medium hover:bg-primary-soft disabled:opacity-60">
             <RefreshCw className={busy ? "size-4 animate-spin" : "size-4"} />
             刷新
@@ -2729,20 +2803,10 @@ function AutofillHistory({ onBack, onStatus }: {
         </header>
         <div className="@container/history overflow-hidden rounded-xl border border-border bg-surface text-sm" aria-busy={busy}>
           <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-muted px-4 py-3 text-xs text-fg-muted">
-            <span role="status">{busy ? "正在读取记录…" : rows ? rows.length + " 条记录" : "读取失败"}</span>
+            <span role="status">{busy ? "正在读取记录…" : count != null ? count + " 条记录" : "读取失败"}</span>
+            {action}
           </div>
-          {error && <p role="alert" className="px-4 py-3 text-danger">读取失败，请点击刷新重试。</p>}
-          {!busy && !error && !rows?.length && (
-            <p className="px-4 py-8 text-center text-fg-muted">暂无记录，尝试自动填充后再刷新。</p>
-          )}
-          {rows?.map(([time, result, tip], i) => (
-            <div key={time + result + i}
-              className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1 border-t border-border px-4 py-3 @min-[600px]/history:grid-cols-[10rem_1fr_auto]">
-              <span className="font-medium">{result}</span>
-              <span className="col-span-2 row-start-2 text-xs leading-5 text-fg-muted @min-[600px]/history:col-span-1 @min-[600px]/history:row-start-auto">{tip}</span>
-              <time className="text-xs tabular-nums text-fg-muted">{time}</time>
-            </div>
-          ))}
+          {children}
         </div>
       </div>
     </section>

@@ -6,7 +6,6 @@ import {
   Minus,
   PanelLeftClose,
   PanelLeftOpen,
-  ShieldCheck,
   Square,
   X,
 } from "lucide-react";
@@ -52,9 +51,7 @@ export function TitleBar({ onLock, sidebarCollapsed, onToggleSidebar }: TitleBar
       {/* 左侧品牌标识与侧边栏折叠按钮 */}
       <div className="flex h-full items-center gap-1.5 pl-3">
         <div className="pointer-events-none flex items-center gap-2">
-          <div className="flex h-5 w-5 items-center justify-center rounded-md bg-primary text-primary-fg">
-            <ShieldCheck className="h-3.5 w-3.5" />
-          </div>
+          <img src="/litewarden.png" alt="" draggable={false} className="size-5 shrink-0" />
           <span className="text-xs font-semibold tracking-tight text-fg">LiteWarden</span>
         </div>
         {onToggleSidebar && (

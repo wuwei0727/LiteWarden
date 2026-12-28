@@ -100,6 +100,7 @@ impl Signup {
         }
         let id = uuid::Uuid::new_v4().to_string();
         drafts.push(RegistrationDraft {
+            source: crate::state::DraftSource::Registration,
             alternate: None,
             id: id.clone(),
             site,
@@ -223,6 +224,7 @@ impl Popup {
             site_label(&self.target.input_page),
             username,
         )?;
+        if self.target.changing() { draft.source = crate::state::DraftSource::PasswordChange; }
         if alternate.is_some() { draft.alternate = alternate; }
         self.signup.settings_open = false;
         let replacing = renew.is_some();

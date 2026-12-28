@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone)]
 pub(in super::super) struct Registration {
     split_new: bool,
+    reset: bool,
     old: Option<IUIAutomationElement>,
     first: IUIAutomationElement,
     confirm: Option<IUIAutomationElement>,
@@ -35,6 +36,16 @@ fn signup(text: &str) -> bool {
     )
 }
 
+// 只识别明确的共用入口，避免把注册页的“已有账号？登录”链接算成登录表单。
+fn shared_entry(text: &str) -> bool {
+    has(&compact(text), &[
+        "登录或注册", "注册或登录", "登入或註冊", "註冊或登入",
+        "loginorsignup", "signuporlogin", "signinorsignup", "signuporsignin",
+        "loginorregister", "signinorregister", "registerorlogin", "registerorsignin",
+        "signinorcreateanaccount", "loginorcreateanaccount",
+    ])
+}
+
 fn change(text: &str) -> bool {
     has(
         text,
@@ -58,7 +69,25 @@ fn current(text: &str) -> bool {
 }
 
 fn recovery(text: &str) -> bool {
-    has(text, &["forgotpassword", "找回密码", "忘记密码"])
+    has(text, &["forgotpassword", "passwordrecovery", "找回密码", "忘记密码"])
+}
+
+fn reset_page(context: &str) -> bool {
+    recovery(context) || has(context, &["resetpassword", "passwordreset", "recoverpassword", "重置密码"])
+}
+
+pub(super) fn reset_code(hint: &str) -> bool {
+    has(&compact(hint), &["resetcode", "resettoken", "recoverycode", "重置代码", "重置码", "恢复代码"])
+}
+
+// 重置页只允许生成新密码。账号、重置码、旧密码和角色不明的输入框都不能作为目标。
+fn reset_fields(first: &str, second: Option<&str>) -> bool {
+    let safe = |s: &str| !current(s) && !reset_code(s)
+        && !has(s, &["oldpassword", "existingpassword", "原密码", "旧密码", "现有密码",
+            "验证码", "verificationcode", "onetimecode", "otp"]);
+    safe(first) && !confirm(first)
+        && has(first, &["newpassword", "createpassword", "新密码", "设置密码"])
+        && second.is_none_or(|s| safe(s) && confirm(s))
 }
 
 fn confirm(text: &str) -> bool {
@@ -329,7 +358,7 @@ fn form(uia: &IUIAutomation, field: &IUIAutomationElement) -> Option<IUIAutomati
 
 impl Registration {
     fn same_old(&self, uia: &IUIAutomation, other: &Self) -> bool {
-        if self.split_new != other.split_new { return false; }
+        if self.reset != other.reset || self.split_new != other.split_new { return false; }
         match (&self.old, &other.old) {
             (None, None) => true,
             (Some(a), Some(b)) => same(uia, a, b),
@@ -419,6 +448,13 @@ impl Target {
             return None;
         }
         if signup(&context) {
+            // 标题或路径可能只有注册字样。仅调整独立账号步骤，密码写入保护沿用原判定。
+            let shared = shared_entry(&context) || self.docs.first().is_some_and(|doc| {
+                visible_text_matches(uia, doc, shared_entry).unwrap_or(false)
+            });
+            if shared && !self.form_edits(uia)?.iter().any(protected_field) {
+                return None;
+            }
             return Some(kind);
         }
         // 有些单页应用的地址和标题不含注册标记，检查同表单的新密码或确认框。
@@ -553,7 +589,7 @@ impl Target {
     }
 
     pub(in super::super) fn changing(&self) -> bool {
-        self.registration.as_ref().is_some_and(|r| r.old.is_some() || r.split_new)
+        self.registration.as_ref().is_some_and(|r| r.reset || r.old.is_some() || r.split_new)
     }
 
     pub(in super::super) fn old_field(&self, uia: &IUIAutomation) -> bool {
@@ -668,13 +704,20 @@ impl Target {
         let account = edits
             .windows(2)
             .any(|pair| same(uia, &pair[1], first) && field_kind(&pair[0]) == Ok(Field::Username));
-        let step = if old.is_none() && !revealed && !account && self.page.origin() == self.input_page.origin()
-            && self.page.scheme() == "https" {
+        let reset = reset_page(&context);
+        if reset && (old.is_some() || revealed || self.page.scheme() != "https"
+            || self.page.origin() != self.input_page.origin()
+            || !reset_fields(&a, b.as_deref()))
+        {
+            return Err("重置页面只允许明确的新密码框和确认框");
+        }
+        let step = if !reset && old.is_none() && !revealed && !account
+            && self.page.origin() == self.input_page.origin() && self.page.scheme() == "https" {
             split_change(&context, &a, b.as_deref())
         } else { None };
         if step == Some(false) {
             if !eligible(first) { return Err("旧密码框不可写"); }
-            return Ok(Some(Registration { split_new: false, old: Some((*first).clone()), first: (*first).clone(), confirm: None }));
+            return Ok(Some(Registration { split_new: false, reset: false, old: Some((*first).clone()), first: (*first).clone(), confirm: None }));
         }
         if revealed && old.is_none() && second.is_none() {
             if !single_revealed_signup(&context, &a, known && !self.changing()) {
@@ -685,7 +728,7 @@ impl Target {
                 return Err("明文密码框缺少原登录控件配对或明确注册信息");
             }
         } else if old.is_none()
-            && step.is_none() && purpose(&context, &a, b.as_deref(), account, known)? == Purpose::Login
+            && !reset && step.is_none() && purpose(&context, &a, b.as_deref(), account, known)? == Purpose::Login
         {
             return Ok(None);
         }
@@ -710,6 +753,7 @@ impl Target {
         }
         Ok(Some(Registration {
             split_new: step == Some(true),
+            reset,
             old,
             first: (*first).clone(),
             confirm: second.cloned(),
@@ -733,6 +777,9 @@ impl Target {
     }
 
     pub(in super::super) fn registration_accounts(&self, uia: &IUIAutomation) -> (String, Option<String>) {
+        if self.registration.as_ref().is_some_and(|r| r.reset) {
+            return (String::new(), None);
+        }
         let mut best = None;
         let mut names = std::collections::BTreeSet::new();
         for input in self.form_edits(uia).unwrap_or_default() {
@@ -903,6 +950,16 @@ mod tests {
     }
 
     #[test]
+    fn combined_account_step_requires_explicit_shared_heading() {
+        for label in ["登录或注册", "Sign in or sign up", "Log in or register", "註冊或登入"] {
+            assert!(shared_entry(label));
+        }
+        for label in ["创建账号", "Already registered? Sign in", "注册已有账号登录", "Sign up", "Login"] {
+            assert!(!shared_entry(label));
+        }
+    }
+
+    #[test]
     fn login_labels_do_not_turn_a_single_password_into_a_change_form() {
         for label in [
             "current-password",
@@ -944,6 +1001,25 @@ mod tests {
         }
         assert!(purpose("", "currentpassword", Some("newpassword"), true, false).is_err());
         assert!(purpose("", "password", Some("password"), true, false).is_err());
+    }
+
+    #[test]
+    fn reset_is_generator_only() {
+        for page in ["resetpassword", "passwordreset", "forgotpassword", "passwordrecovery", "重置密码", "找回密码"] {
+            assert!(reset_page(page));
+            for field in ["password", "currentpassword", "newpassword", "新密码"] {
+                assert!(purpose(page, field, None, true, true).is_err());
+            }
+        }
+        assert!(reset_fields("新密码", None));
+        assert!(reset_fields("newpassword", Some("confirmnewpassword")));
+        for field in ["password", "oldpassword", "currentpasswordnewpassword", "旧密码新密码",
+            "confirmnewpassword", "重置代码", "newpasswordresetcode", "onetimecode"] {
+            assert!(!reset_fields(field, None));
+        }
+        for other in ["password", "oldpassword", "confirmcurrentpassword", "重置代码"] {
+            assert!(!reset_fields("新密码", Some(other)));
+        }
     }
 
     #[test]
