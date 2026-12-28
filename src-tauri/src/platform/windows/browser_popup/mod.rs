@@ -107,6 +107,7 @@ enum Message {
     Settings,
     Ready,
     Step(u32, bool),
+    PreviewGenerated(u32),
     Generate(u32, litewarden_core::password_gen::PasswordOptions, bool),
     CustomPassword(u32),
     LoginEntry(u32),
@@ -173,6 +174,7 @@ pub fn popup_action(
     match action.as_str() {
         "ready" => post(Message::Ready),
         "close" => post(Message::Close(id)),
+        "preview-generated" => post(Message::PreviewGenerated(id)),
         "generate" => {
             options.is_some_and(|opts| post(Message::Generate(id, opts, index == Some(1))))
         }
@@ -457,6 +459,9 @@ impl Popup {
         let guard = state.session.try_lock().map_err(|_| "密码库正在使用")?;
         let mut signup = signup::Signup::default();
         let mut matched_only = false;
+        let paired_account = if target.kind == Field::Password && target.login_pair().is_some() {
+            target.paired_username.as_deref().filter(|v| !v.trim().is_empty())
+        } else { None };
         let mode = if let Some(session) = guard.as_ref() {
             let fallback = crate::state::SignupPrefs::default();
             let prefs = session.signup_preferences(&state).unwrap_or(&fallback);
@@ -585,6 +590,10 @@ impl Popup {
                         Some((c, kind))
                     })
                     .collect();
+                // 在截断候选之前核对网页账号。其他账号仍可通过展开搜索选择。
+                if let Some(account) = paired_account {
+                    search::retain_login_account(&mut candidates, account);
+                }
                 trace.matches = Some(candidates.len());
                 trace.smart = candidates
                     .iter()
@@ -651,7 +660,9 @@ impl Popup {
         if matches!(mode, "both" | "password") && let Some(track) = pending_login {
             track(&target);
         }
+        let login_account = if mode == "password" { paired_account.map(str::to_owned) } else { None };
         if matches!(mode, "both" | "password" | "username") && accounts.is_none()
+            && !(login_account.is_some() && rows.is_empty())
             && !rows.iter().any(|r| r.kind == Match::Direct || (target.cross_origin_login() && r.kind == Match::OuterPage))
             && matched_only {
             return Err("仅显示匹配账号");
@@ -677,9 +688,7 @@ impl Popup {
             changing: target.changing(),
             code_hint: None,
             remember_code: false,
-            login_account: if mode == "password" && target.login_pair().is_some() {
-                target.paired_username.clone().filter(|v| !v.trim().is_empty())
-            } else { None },
+            login_account,
             field_label: if let Field::Identity(k) = target.kind {
                 Some(k.label())
             } else {
@@ -710,6 +719,10 @@ impl Popup {
         }
         self.check_session(state).ok()?;
         let next = self.target.switched_login(uia)?;
+        // 有账号时重新匹配完整候选并绑定本次登录的保存提醒。
+        if next.paired_username.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+            return None;
+        }
         let password = next.kind == Field::Password;
         self.layout = next.layout(uia);
         next.validate(uia).ok()?;
@@ -828,14 +841,6 @@ impl Popup {
             state.touch_activity();
             return Ok(());
         }
-        // 嵌入登录列表的“切换并填充”按回车和点击时应执行相同操作。
-        let mode = if self.target.cross_origin_login() && !self.data.expanded
-            && self.data.mode == "password" && row.account_action == Some("switch") && mode.is_none()
-        {
-            Some(FillMode::Both)
-        } else {
-            mode
-        };
         let (first, both) = if self.data.mode == "old" {
             (Field::Password, false)
         } else {
@@ -968,22 +973,22 @@ fn show_panel(
     }
     let work = info.rcWork;
     let scale = |n: i32| (n as f64 * dpi as f64 / 96.0).round() as i32;
-    let width = layout
-        .width()
-        .clamp(scale(264), scale(320))
-        .min(work.right - work.left);
     let expanded = data.expanded || data.mode == "desktop";
+    let login = matches!(data.mode, "username" | "password" | "both" | "locked")
+        && data.accounts.is_none();
+    let width = if login { scale(320) } else { layout.width().clamp(scale(264), scale(320)) }
+        .min(work.right - work.left);
     let rows = max_rows.min(data.rows.len().max(1)) as i32;
     let host = data.destination.as_ref().unwrap_or(&data.site);
-    let extra = if registration && !expanded {
+    // 与 Compact 的账号标题同步。短域名直接放在账号行，长域名单独换行显示。
+    let inline_host = login && !expanded && (data.rows.is_empty() || (host != &data.site && host.len() <= 16));
+    let extra = if (registration && !expanded) || inline_host {
         0
     } else if expanded || data.destination.is_some() {
         12 + 16 * host.len().div_ceil(16) as i32
     } else {
         0
     };
-    let embedded_list = !expanded && matches!(data.mode, "username" | "password" | "both")
-        && data.destination.as_ref().is_some_and(|dest| dest != &data.site) && !data.rows.is_empty();
     let base = if matches!(data.mode, "identity" | "old") {
         48 + 46 * rows.min(5)
     } else if let Some(accounts) = data.accounts.as_ref().filter(|_| !expanded) {
@@ -991,8 +996,9 @@ fn show_panel(
             + if accounts.combo.is_some() { 76 } else { 0 }
     } else if data.mode == "totp" {
         if expanded { 430 } else { 80 + rows.min(4) * 54 + if data.code_hint.is_some() { 36 } else { 0 } }
-    } else if data.mode == "login-entry" || (!expanded && data.login_account.is_some() && data.rows.is_empty()) {
-        166
+    } else if data.mode == "login-entry" || (!expanded && data.mode == "password"
+        && data.login_account.is_some() && data.rows.is_empty()) {
+        144
     } else if data.mode == "register" && expanded {
         164
     } else if data.mode == "register" || draft {
@@ -1002,21 +1008,13 @@ fn show_panel(
         98 + rows * 52
     } else if data.mode == "locked" {
         62
-    } else if embedded_list {
-        36 + 48 * rows
     } else {
         88
     };
     let height = scale(base + extra).min(work.bottom - work.top);
-    let min_height = if expanded {
-        scale(150 + extra)
-    } else if embedded_list {
-        scale(36 + 48 + extra).min(height)
-    } else {
-        height
-    };
-    let gap = scale(8);
-    let place = |w, h| layout.position(work, w, h, gap, scale(224));
+    let min_height = if expanded && data.mode != "login-entry" { scale(150 + extra) } else { height };
+    let gap = scale(if login { 16 } else { 8 });
+    let place = |w, h| layout.position(work, w, h, gap, scale(if login { 264 } else { 224 }));
     let hwnd = HWND(window.hwnd().ok()?.0);
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         super::webview_memory::wake(window);
@@ -1625,13 +1623,25 @@ fn listen(
                 recent = None;
                 due = None;
             }
+            Ok(Message::PreviewGenerated(id)) if current == Some(id) => {
+                if let Some(p) = active.as_ref()
+                    && p.data.mode == "register" && !p.data.expanded
+                    && p.validate(&state, &uia).is_ok()
+                    && let Some(password) = &p.signup.password
+                {
+                    let _ = window.emit_to(LABEL, "signup-preview", (id, p.data.generation, password.as_str()));
+                }
+            }
             Ok(Message::Generate(id, options, settings_open)) if current == Some(id) => {
                 let Some(p) = active.as_mut() else { continue };
                 if p.data.expanded || p.data.mode != "register" || p.check_session(&state).is_err() {
                     continue;
                 }
-                p.signup.generate(options);
-                p.data.generation = p.data.generation.wrapping_add(1);
+                // 展开或收起选项不应替换刚核对过的密码。
+                if p.signup.password.is_none() || p.signup.settings_open == settings_open {
+                    p.signup.generate(options);
+                    p.data.generation = p.data.generation.wrapping_add(1);
+                }
                 if p.signup.settings_open != settings_open {
                     p.signup.settings_open = settings_open;
                     if present(&window, p).is_none() {

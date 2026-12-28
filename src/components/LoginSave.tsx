@@ -170,12 +170,14 @@ function ReviewPanel({ id, done, resume, pause }: {
   const ready = !!(matches && choice && name.trim() && edit.username.trim() && edit.password && !busy);
   const letter = (host.replace(/^www\./, "") || name).slice(0, 1).toUpperCase();
   const hue = Array.from(host).reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 216);
-  let heading = target ? "更新登录信息？" : users.length && !edit.username ? "更新或新建登录信息" : "保存登录信息？";
-  if (review.manualChange) heading = "密码修改成功了吗？";
-  if (review.loginReminder) {
-    heading = target ? "更新已保存的密码？" : matches?.length && !choice ? "请选择要更新的账号" : "保存这次登录？";
-  }
-  const label = target ? "更新" : "保存";
+  const heading = matches?.length && !choice ? "选择要更新的账号" : target ? "更新登录信息" : "保存登录信息";
+  const label = target ? "确认更新" : "确认保存";
+  const reminder = review.loginReminder
+    ? review.partial ? "网页中的密码可能已修改，请核对实际登录密码。"
+      : review.edit.password ? "请确认登录成功后再保存。" : "请在登录成功后补填本次密码。"
+    : review.manualChange ? "请确认网站改密成功，再核对新密码。"
+    : review.partial ? "密码未完整填入，请核对最终使用的密码。"
+    : review.edit.password ? "请确认注册或改密成功后再保存。" : "请核对网站、账号和密码。";
 
   return <div className="lw-scroll h-full overflow-y-auto [scrollbar-gutter:stable] bg-surface text-fg">
     <form ref={root} autoComplete="off" className="space-y-2.5 px-4 pt-4 pb-2 text-[13px]" onSubmit={async e => {
@@ -203,10 +205,7 @@ function ReviewPanel({ id, done, resume, pause }: {
         <strong className="flex-1 text-[15px]">{heading}</strong>
         <button type="button" disabled={busy} title={review.loginReminder ? "关闭本次提醒" : "暂不保存，保留草稿"} aria-label="关闭" onClick={() => void dismiss()} className="rounded-lg p-1 hover:bg-surface-hover"><X className="size-4" /></button>
       </header>
-      {review.loginReminder && <p className="text-xs leading-5 text-fg-muted">
-        {review.partial ? "已保留在 LiteWarden 输入的密码。若之后在网页改过，请改为实际登录密码。" : review.edit.password ? "请确认登录成功，核对网站和账号后再保存。" : "登录成功后，请核对网站和账号，再输入本次密码。"}{target ? "密码未变可直接关闭。" : "登录失败请关闭。"}
-      </p>}
-      {review.manualChange && <p className="text-xs leading-5 text-fg-muted">若网站已确认改密成功，请输入实际使用的新密码，核对账号后再保存。取消或失败请关闭。</p>}
+      <p className="text-xs leading-5 text-fg-muted">{reminder}</p>
       <div className="flex items-center gap-3 rounded-xl border bg-surface-muted/50 p-2.5">
         <div className="grid size-10 shrink-0 place-items-center rounded-xl text-lg font-semibold text-white" style={{ background: `linear-gradient(135deg, hsl(${hue} 55% 48%), hsl(${hue + 32} 55% 35%))` }}>{letter || "•"}</div>
         <div className="min-w-0 flex-1">
@@ -260,7 +259,7 @@ function ReviewPanel({ id, done, resume, pause }: {
       {error && <p role="alert" className="break-all text-xs text-red-500">{error}</p>}
       <footer className="flex gap-2 text-[11px] text-fg-muted">
         <span className="min-w-0 flex-1 truncate" title={review.account}>{review.account}</span>
-        <span>{review.partial ? (review.loginReminder ? "请核对本次登录密码" : "未完整填入，请核对密码") : target ? "将更新所选条目的密码" : "请核对后保存 · 锁库清除草稿"}</span>
+        <span>{target ? "将更新所选条目" : "锁库后清除草稿"}</span>
       </footer>
     </form>
   </div>;

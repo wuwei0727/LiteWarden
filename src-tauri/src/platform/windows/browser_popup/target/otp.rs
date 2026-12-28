@@ -227,7 +227,15 @@ impl ChallengeText {
         if self.excluded || nearby == Some(Hint::Excluded) {
             return (Hint::Excluded, false);
         }
-        if nearby == Some(Hint::Authenticator) {
+        // 单框上方的验证器指令常被紧贴输入框的通用“验证码”标签遮蔽。
+        // 仅采信近处明确要求输入应用生成代码的说明，不能靠远处标题或切换入口升级。
+        let instruction = nearby == Some(Hint::Manual)
+            && hint(&self.nearby) == Hint::Authenticator
+            && ["输入", "輸入", "enter", "type", "provide"].iter().any(|s| self.nearby.contains(s))
+            && ["生成的代码", "生成的验证码", "生成的代碼", "generatedby", "codefromyourauthenticator",
+                "codefromtheauthenticator", "codeinyourauthenticator"]
+                .iter().any(|s| self.nearby.contains(s));
+        if nearby == Some(Hint::Authenticator) || instruction {
             return (Hint::Authenticator, false);
         }
         // 通用双因素说明仅可在核对本次登录及唯一候选后升级。
@@ -899,6 +907,33 @@ mod tests {
             ] {
                 assert_eq!(nearby_hint([(gap, hint(label))].into_iter()), expected);
             }
+        }
+    }
+
+    #[test]
+    fn single_box_generic_label_does_not_hide_authenticator_instruction() {
+        let field = RECT { left: 134, top: 178, right: 698, bottom: 227 };
+        let gap = |top, bottom| label_gap(field, field, RECT { top, bottom, ..field }).unwrap();
+        for (prompt, label) in [
+            ("输入由您的身份验证器应用生成的代码。", "验证码"),
+            ("Enter the code from your authenticator app", "Verification code"),
+        ] {
+            let nearest = nearby_hint([(gap(87, 105), hint(prompt)), (gap(151, 167), hint(label))].into_iter());
+            assert_eq!(nearest, Some(Hint::Manual));
+            let mut text = ChallengeText::default();
+            text.observe(prompt, true);
+            text.observe(label, true);
+            assert_eq!(text.classify(nearest), (Hint::Authenticator, false));
+            for other in ["短信", "电子邮件", "恢复代码"] {
+                let mut mixed = ChallengeText::default();
+                mixed.observe(prompt, true);
+                mixed.observe(other, true);
+                assert_eq!(mixed.classify(nearest), (Hint::Excluded, false));
+            }
+            let mut distant = ChallengeText::default();
+            distant.observe(prompt, false);
+            distant.observe(label, true);
+            assert_eq!(distant.classify(nearest), (Hint::Manual, false));
         }
     }
 

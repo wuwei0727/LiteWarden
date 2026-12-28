@@ -391,6 +391,7 @@ impl Login {
                     LoginStatus::Present => "原密码框仍在",
                     LoginStatus::Replacement => "检测到重建的密码框，继续等待登录表单消失",
                     LoginStatus::Verification => "检测到二次验证，等待验证完成",
+                    LoginStatus::BrowserDialog => "浏览器提示暂时遮挡网页，等待关闭后复核",
                     LoginStatus::Pending if !self.edited => "等待编辑信号",
                     LoginStatus::Pending => "等待页面稳定或原账号框消失",
                     LoginStatus::OtherOrigin => "来源变化，停止提醒",
@@ -410,7 +411,8 @@ impl Login {
 enum Progress {
     Form,
     Rejected,
-    AwaitChallenge(Instant),
+    AwaitChallenge(Instant), // 最早可以提示的时间
+    Dialog(Instant),
     Verification,
     Ready,
     Cancelled,
@@ -419,7 +421,7 @@ enum Progress {
 impl Progress {
     // 离开期间无法验证当前标签页，返回后重新等待稳定，避免短暂切窗反复弹出。
     fn interrupt(&mut self) {
-        if matches!(self, Self::Ready | Self::AwaitChallenge(_)) {
+        if matches!(self, Self::Ready | Self::AwaitChallenge(_) | Self::Dialog(_)) {
             *self = Self::Form;
         }
     }
@@ -431,8 +433,17 @@ impl Progress {
         }
         *self = match status {
             OtherOrigin => Self::Cancelled,
+            BrowserDialog => {
+                // 只有已经确认表单消失才保留原期限。弹窗期间绝不提示。
+                *self = match *self {
+                    Self::AwaitChallenge(until) => Self::Dialog(until),
+                    Self::Ready => Self::Dialog(now),
+                    state => state,
+                };
+                return false;
+            }
             Pending => {
-                if matches!(self, Self::AwaitChallenge(_)) {
+                if matches!(self, Self::AwaitChallenge(_) | Self::Dialog(_)) {
                     *self = Self::Form;
                 }
                 return false;
@@ -442,10 +453,10 @@ impl Progress {
             Verification => Self::Verification,
             Gone => match *self {
                 Self::Rejected => return false,
-                Self::Form | Self::Verification => Self::AwaitChallenge(now),
-                Self::AwaitChallenge(at) if now.duration_since(at) < Duration::from_millis(1800) => {
-                    return false;
-                }
+                Self::Form | Self::Verification => Self::AwaitChallenge(now + Duration::from_millis(1800)),
+                // 弹窗关闭后仍需两次同源页面复核，至少间隔一个正常轮询周期。
+                Self::Dialog(until) => Self::AwaitChallenge(until.max(now + Duration::from_millis(450))),
+                Self::AwaitChallenge(until) if now < until => return false,
                 _ => Self::Ready,
             },
         };
@@ -606,9 +617,30 @@ mod tests {
     }
 
     #[test]
+    fn browser_dialog_preserves_deadline_but_requires_two_fresh_checks() {
+        let start = Instant::now();
+        let mut p = Progress::Form;
+        for (ms, status) in [(0, Gone), (931, BrowserDialog), (12000, BrowserDialog),
+            (13331, Gone), (13780, Gone)] {
+            assert!(!p.observe(status, start + Duration::from_millis(ms)));
+        }
+        assert!(p.observe(Gone, start + Duration::from_millis(13781)));
+        for status in [Pending, Verification, Present, Replacement, Invalid, OtherOrigin] {
+            let mut p = Progress::Dialog(start);
+            assert!(!p.observe(status, start));
+            assert!(!p.observe(Gone, start + Duration::from_secs(1)));
+            assert!(!p.observe(Gone, start + Duration::from_millis(1500)));
+        }
+        let mut p = Progress::Form;
+        for (ms, status) in [(0, Gone), (50, BrowserDialog), (100, Gone), (900, Gone)] {
+            assert!(!p.observe(status, start + Duration::from_millis(ms)));
+        }
+    }
+
+    #[test]
     fn switching_windows_restarts_the_stability_check() {
         let now = Instant::now();
-        for mut p in [Progress::Ready, Progress::AwaitChallenge(now)] {
+        for mut p in [Progress::Ready, Progress::AwaitChallenge(now), Progress::Dialog(now)] {
             p.interrupt();
             assert!(!p.observe(Gone, now + Duration::from_secs(5)));
             assert!(p.observe(Gone, now + Duration::from_secs(7)));

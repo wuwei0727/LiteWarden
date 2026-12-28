@@ -156,7 +156,7 @@ function modes(data: Suggestions, row?: Row): Mode[] {
   if (!row) return [];
   if (data.mode === "desktop") return ["both"];
   if (data.mode === "password" && row.hasPassword && row.accountAction) {
-    return row.accountAction === "fill" ? ["both", "password"] : ["password", "both"];
+    return ["both", "password"];
   }
   const name = !!row.username && data.mode !== "password";
   const password = row.hasPassword && data.mode !== "username";
@@ -174,12 +174,12 @@ function Avatar({ row }: { row: Row }) {
   </span>;
 }
 
-function Account({ row }: { row: Row }) {
+function Account({ row, host }: { row: Row; host?: string }) {
   const badge = row.smart ? "智能推荐" : row.otherPort ? "不同端口" : "";
   return <>
     <Avatar row={row} />
     <span className="min-w-0 flex-1 text-left">
-      <bdi className="block truncate text-[13px] font-semibold leading-5" title={row.name}>{row.name || row.username}</bdi>
+      <bdi className="block truncate text-[13px] font-semibold leading-5" title={row.name}>{host || row.name || row.username}</bdi>
       <span className="flex items-center gap-1 text-[11px] leading-4 opacity-80">
         {row.usage && <span className="shrink-0">{row.usage} ·</span>}
         {badge && <span className="shrink-0">{badge} ·</span>}
@@ -202,7 +202,7 @@ function embeddedLogin(data: Suggestions) {
 
 function Destination({ data }: { data: Suggestions }) {
   return <div className="flex shrink-0 items-start gap-1.5 border-t border-border/70 px-3 py-1 text-[11px] leading-4 text-fg-muted">
-    <span className="shrink-0">{data.mode === "desktop" ? "填入应用" : embeddedLogin(data) ? "嵌入登录 · 填入" : "填入网站"}</span>
+    <span className="shrink-0">{data.mode === "desktop" ? "填入应用" : "填入网站"}</span>
     <bdi dir="ltr" className="min-w-0 break-all font-mono font-medium text-fg">{data.destination || data.site}</bdi>
   </div>;
 }
@@ -343,71 +343,32 @@ function LoginEntry({ data }: { data: Suggestions }) {
         .catch(() => { setBusy(false); setFailed(true); });
       field.value = "";
     }}>
-    <header className="flex items-center gap-1.5">
-      <ShieldCheck className="size-4 shrink-0 text-primary-hover" />
-      <strong className="shrink-0">LiteWarden</strong>
-      <bdi className="min-w-0 flex-1 break-all text-fg-muted">{data.site}</bdi>
+    <header className="flex items-center gap-2">
+      <KeyRound className="size-4 shrink-0 text-primary-hover" />
+      <div className="min-w-0 flex-1">
+        <bdi className="block truncate text-[13px] font-semibold" title={data.site}>{data.site}</bdi>
+        <bdi className="block truncate text-fg-muted" title={data.login_account ?? ""}>{data.login_account}</bdi>
+      </div>
       <Close id={data.id} />
     </header>
-    <div className="flex gap-2"><span className="text-fg-muted">账号</span>
-      <bdi className="min-w-0 flex-1 truncate font-medium" title={data.login_account ?? ""}>{data.login_account}</bdi>
-    </div>
     {editing ? <div className="relative">
       <input autoFocus required ref={input} type={visible ? "text" : "password"} maxLength={1024} spellCheck={false}
-        autoComplete="off" aria-label="登录密码" placeholder="输入密码，按 Enter 填入网页"
-        className="h-9 w-full rounded-lg border bg-surface-muted pl-3 pr-10 outline-none focus:border-primary" />
+        autoComplete="off" aria-label="登录密码" placeholder="输入登录密码"
+        className="h-9 w-full rounded-lg border border-primary bg-surface-muted pl-3 pr-10 outline-none" />
       <button type="button" className="absolute inset-y-0 right-0 px-3" aria-label={visible ? "隐藏密码" : "显示密码"}
         onClick={() => { setVisible(!visible); input.current?.focus(); }}>{visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}</button>
-    </div> : <button type="button" className="flex h-9 shrink-0 items-center gap-2 rounded-lg border bg-surface-muted px-3 text-fg-muted hover:border-primary"
-      onClick={() => action(data.id, "login-entry")}><KeyRound className="size-4 text-primary-hover" />在 LiteWarden 输入密码</button>}
+    </div> : <button type="button" className="h-9 shrink-0 rounded-lg border bg-surface-muted px-3 text-left text-fg-muted hover:border-primary"
+      onClick={() => action(data.id, "login-entry")}>在 LiteWarden 输入登录密码</button>}
     <footer className="mt-auto flex items-center justify-between gap-1 text-[11px]">
       {editing ? <>
         <span className="text-fg-muted">{failed ? "请重新输入" : "登录后确认保存"}</span>
-        <button disabled={busy} className="rounded-lg bg-primary px-3 py-1.5 font-medium text-primary-fg">{busy ? "正在填入…" : "填入网页 ↵"}</button>
+        <button disabled={busy} className="rounded-lg bg-primary px-3 py-1.5 font-medium text-primary-fg">{busy ? "正在填入…" : "填充 ↵"}</button>
       </> : <>
-        <button type="button" className="text-primary-hover" onClick={() => action(data.id, "expand")}>搜索密码库</button>
-        <button type="button" className="text-primary-hover" onClick={() => action(data.id, "manual-save")}>手动保存</button>
+        <button type="button" className="py-1.5 text-primary-hover" onClick={() => action(data.id, "expand")}>其他登录信息</button>
+        <button type="button" className="py-1.5 text-primary-hover" onClick={() => action(data.id, "manual-save")}>保存登录信息</button>
       </>}
     </footer>
   </form>;
-}
-
-function EmbeddedAccounts({ data }: { data: Suggestions }) {
-  const list = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (data.selected != null) list.current?.children[data.selected]?.scrollIntoView({ block: "nearest" });
-  }, [data.selected]);
-  const expand = () => action(data.id, "expand");
-  return <>
-    <Destination data={data} />
-    <div ref={list} className="lw-scroll min-h-0 flex-1 overflow-y-auto px-1">
-      {data.rows.map((row, index) => {
-        const switchAccount = data.mode === "password" && row.accountAction === "switch";
-        return <button key={index} type="button"
-          className={"flex h-12 w-full items-center gap-2 rounded-lg px-2 hover:bg-surface-hover " + (data.selected === index ? "bg-primary-soft" : "")}
-          onClick={() => action(data.id, "choose", index, switchAccount ? "both" : undefined)}>
-          <Account row={row} />
-          <span className="shrink-0 text-[11px] font-medium text-primary-hover">
-            {switchAccount ? "切换并填充" : modes(data, row)[0] === "password" ? "填密码" : "填充"}
-          </span>
-        </button>;
-      })}
-      {!data.rows.length && <p className="px-2 py-3 text-fg-muted">暂无匹配账号</p>}
-    </div>
-    <div className="flex h-8 shrink-0 items-center border-t bg-surface-muted/60 px-1 text-[11px] text-fg-muted">
-      <button className="flex h-full flex-1 items-center justify-center gap-1 hover:text-fg"
-        onPointerDown={event => {
-          if (event.isPrimary && event.button === 0) {
-            event.preventDefault();
-            expand();
-          }
-        }}
-        onClick={event => { if (event.detail === 0) expand(); }}>
-        {data.rows.length ? "其他登录信息" : "搜索密码库"}<ChevronDown className="size-3.5" />
-      </button>
-      <Close id={data.id} />
-    </div>
-  </>;
 }
 
 function Compact({ data }: { data: Suggestions }) {
@@ -415,7 +376,8 @@ function Compact({ data }: { data: Suggestions }) {
   const index = data.selected ?? 0;
   const row = data.rows[index];
   const expand = () => action(data.id, "expand");
-  if (!locked && embeddedLogin(data)) return <EmbeddedAccounts data={data} />;
+
+  const inlineHost = embeddedLogin(data) && data.destination && data.destination.length <= 16 ? data.destination : undefined;
   return <>
     <div className="flex min-h-0 flex-1 items-center gap-1 px-2">
       <button className={"flex h-full min-w-0 flex-1 items-center gap-2 rounded-xl px-1.5 text-left hover:bg-surface-hover " + (data.selected !== null ? "bg-primary-soft" : "")}
@@ -437,14 +399,14 @@ function Compact({ data }: { data: Suggestions }) {
             <bdi className="block truncate text-fg-muted">{data.destination || data.site}</bdi>
           </span>
         </> : <>
-          <Account row={row} />
+          <Account row={row} host={inlineHost} />
           {row.related && <span className="shrink-0 text-[11px] text-fg-muted">相关</span>}
-          <span className="shrink-0 font-semibold text-primary-hover">{modes(data, row)[0] === "password" ? "填密码" : "填充"}</span>
+          <span className="shrink-0 font-semibold text-primary-hover">填充</span>
         </>}
       </button>
       <Close id={data.id} />
     </div>
-    {data.destination && row && <Destination data={data} />}
+    {data.destination && !inlineHost && row && <Destination data={data} />}
     {!locked && <div className="flex h-7 shrink-0 border-t bg-surface-muted/60 text-[11px] text-fg-muted">
       <button
         onPointerDown={(event) => {
@@ -456,13 +418,9 @@ function Compact({ data }: { data: Suggestions }) {
         }}
         onClick={(event) => { if (event.detail === 0) expand(); }}
         className="flex flex-1 items-center justify-center gap-1 hover:bg-surface-hover hover:text-fg">
-      {row ? "其他登录信息" : "搜索密码库"}<ChevronDown className="size-3.5" />
+      其他登录信息<ChevronDown className="size-3.5" />
       </button>
-      {row?.accountAction === "switch" && <button
-        className="shrink-0 border-l px-2 text-primary-hover hover:bg-surface-hover"
-        onClick={() => action(data.id, "choose", index, "both")}>切换并填充</button>}
-      {data.login_account && <button className="border-l px-2 text-primary-hover hover:bg-surface-hover" onClick={() => action(data.id, "login-entry")}>手输密码</button>}
-      <button className="border-l px-2 hover:bg-surface-hover hover:text-fg" onClick={() => action(data.id, "manual-save")}>{data.login_account ? "手动保存" : "保存登录信息"}</button>
+      <button className="shrink-0 border-l px-2 hover:bg-surface-hover hover:text-fg" onClick={() => action(data.id, "manual-save")}>保存登录信息</button>
     </div>}
   </>;
 }
@@ -576,7 +534,7 @@ function SearchPanel({ data }: { data: Suggestions }) {
       <button disabled={choices.length < 2} title="左右键切换填充方式，搜索中使用 Alt + 左右键"
         className="rounded px-1 py-1 text-fg enabled:hover:bg-surface-hover"
         onClick={() => setPreferred(choices[(choices.indexOf(mode) + 1) % choices.length])}>
-        {choices.length > 1 && "‹  "}{desktop ? data.field_label || labels.both : mode === "both" && current?.row.accountAction === "switch" ? "切换并填充" : mode ? labels[mode] : cursor < 0 ? "请选择账号" : "不可填"}{choices.length > 1 && "  ›"}
+        {choices.length > 1 && "‹  "}{desktop ? data.field_label || labels.both : mode ? labels[mode] : cursor < 0 ? "请选择账号" : "不可填"}{choices.length > 1 && "  ›"}
       </button>
       <button disabled={!mode} onClick={(e) => choose(current, e.detail > 0)} className="flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-primary-fg disabled:opacity-40">
         <CornerDownLeft className="size-3" />填充
@@ -610,7 +568,7 @@ export default function AutofillPopup() {
     onContextMenu={(e) => e.preventDefault()}>
     {data.mode === "desktop" ? <SearchPanel key={data.id} data={data} /> : data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? (data.expanded ? <CodeSearch key={data.id} data={data} /> : <CodePanel data={data} />) : ["register", "registered", "resume", "partial", "refused"].includes(data.mode) ?
       <RegistrationSuggestion key={data.id} {...data} site={data.destination || data.site} /> :
-      data.mode === "login-entry" || (!data.expanded && data.login_account && !data.rows.length) ? <LoginEntry key={data.id} data={data} /> :
+      data.mode === "login-entry" || (!data.expanded && data.mode === "password" && data.login_account && !data.rows.length) ? <LoginEntry key={data.id} data={data} /> :
       data.expanded ? <SearchPanel key={data.id} data={data} /> : <Compact data={data} />}
   </main>;
 }

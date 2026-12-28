@@ -10,7 +10,7 @@ const flags = {
   random: "推荐随机英文用户名",
   duck: "显示 DuckDuckGo 转发邮箱",
   strong: "建议注册密码和组合填充",
-  matchedOnly: "登录时仅在有直接匹配的账号时弹窗",
+  matchedOnly: "仅推荐直接匹配的账号，已输入新账号时仍可填入密码",
   uppercase: "大写字母", digits: "数字", underscore: "下划线",
 };
 type Prefs = Record<Field, string[]> & Record<keyof typeof flags, boolean> & { length: number };

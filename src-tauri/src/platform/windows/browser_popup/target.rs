@@ -536,6 +536,23 @@ pub(super) fn same(uia: &IUIAutomation, a: &IUIAutomationElement, b: &IUIAutomat
     unsafe { uia.CompareElements(a, b).is_ok_and(|v| v.as_bool()) }
 }
 
+fn browser_dialog(uia: &IUIAutomation, root: &IUIAutomationElement, focus: &IUIAutomationElement) -> bool {
+    unsafe {
+        let Ok(walker) = uia.RawViewWalker() else { return false };
+        let mut node = focus.clone();
+        let mut child_window = false;
+        for _ in 0..16 {
+            if same(uia, &node, root) { return child_window; }
+            let Ok(kind) = node.CurrentControlType() else { return false };
+            if kind == UIA_DocumentControlTypeId { return false; }
+            child_window |= kind == UIA_WindowControlTypeId;
+            let Ok(parent) = walker.GetParentElement(&node) else { return false };
+            node = parent;
+        }
+        false
+    }
+}
+
 // Chromium 可能将 iframe 容器和其内部网页分别暴露为 Document。
 // 从输入框向上收集，首尾必须是可验证的实际文档，不能用外层地址代替内层地址。
 fn documents(
@@ -1188,7 +1205,7 @@ fn native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAut
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LoginStatus { Present, Replacement, Invalid, Verification, Pending, OtherOrigin, Gone }
+pub(super) enum LoginStatus { Present, Replacement, Invalid, Verification, BrowserDialog, Pending, OtherOrigin, Gone }
 
 #[derive(Clone)]
 pub(super) struct Target {
@@ -1751,8 +1768,13 @@ impl Target {
             if !edited {
                 return Pending;
             }
-            let mut chain = uia.GetFocusedElement().ok()
-                .and_then(|focus| documents(uia, &root, &focus)).unwrap_or_default();
+            let focus = uia.GetFocusedElement().ok();
+            let mut chain = focus.as_ref()
+                .and_then(|field| documents(uia, &root, field)).unwrap_or_default();
+            // 浏览器原生提示可能遮住文档。只识别同一窗口内、网页文档之外的子窗口。
+            if chain.is_empty() && focus.as_ref().is_some_and(|field| browser_dialog(uia, &root, field)) {
+                return BrowserDialog;
+            }
             if chain.len() > 1 {
                 let Some(input) = chain.first().and_then(document_url) else { return Pending };
                 if input.origin() != self.input_page.origin() { return OtherOrigin; }

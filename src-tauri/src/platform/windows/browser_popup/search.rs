@@ -327,6 +327,14 @@ impl Row {
     }
 }
 
+pub(super) fn retain_login_account(candidates: &mut Vec<(&VaultCipher, Match)>, account: &str) {
+    let key = save::reminder_user(account);
+    candidates.retain(|(cipher, kind)| {
+        !matches!(kind, Match::Smart(_) | Match::Manual)
+            && cipher.username.as_deref().is_some_and(|name| save::reminder_user(name) == key)
+    });
+}
+
 // 只能在已验证的输入框或同一表单中唯一的配对输入框内写入。
 pub(super) fn fill_plan(
     default: &str,
@@ -336,8 +344,8 @@ pub(super) fn fill_plan(
     let username = !row.username.is_empty() && matches!(default, "username" | "both");
     let password = row.has_password && matches!(default, "password" | "both");
     if default == "password" && password && !row.username.is_empty()
-        && (matches!(requested, Some(FillMode::Both)) && row.account_action.is_some()
-            || requested.is_none() && row.account_action == Some("fill"))
+        && row.account_action.is_some()
+        && matches!(requested, None | Some(FillMode::Both))
     {
         return Some((Field::Username, true));
     }
@@ -975,7 +983,24 @@ mod tests {
     }
 
     #[test]
-    fn password_focus_respects_the_existing_account() {
+    fn typed_account_is_matched_before_truncation_and_never_by_title_alone() {
+        let mut a = example();
+        a.username = Some("old@example.org".into());
+        let mut b = example();
+        b.username = Some("new@example.org".into());
+        let mut candidates = vec![(&a, Match::Direct), (&b, Match::Direct)];
+        retain_login_account(&mut candidates, "new@EXAMPLE.org");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0.username, b.username);
+        retain_login_account(&mut candidates, "another@example.org");
+        assert!(candidates.is_empty());
+        let mut related = vec![(&b, Match::Manual)];
+        retain_login_account(&mut related, "new@example.org");
+        assert!(related.is_empty());
+    }
+
+    #[test]
+    fn password_focus_replaces_a_different_account_unless_password_only() {
         let mut row = Row::from_cipher(&example(), Match::Direct, false);
         let name = row.username.clone();
         let both = Some((Field::Username, true));
@@ -989,7 +1014,8 @@ mod tests {
             assert_eq!(fill_plan("password", Some(FillMode::Both), &row), None);
         }
         row.set_account_action(Some("different@example.test"));
-        assert_eq!(fill_plan("password", None, &row), password);
+        assert_eq!(fill_plan("password", None, &row), both);
+        assert_eq!(fill_plan("password", Some(FillMode::Password), &row), password);
         assert_eq!(fill_plan("password", Some(FillMode::Both), &row), both);
         assert_eq!(fill_plan("password", Some(FillMode::Username), &row), None);
         assert!(!serde_json::to_string(&row).unwrap().contains("different@example.test"));

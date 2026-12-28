@@ -505,7 +505,7 @@ fn matches_login(c: &VaultCipher, site: &str, user: &str) -> bool {
 }
 
 // 邮箱域名大小写不影响提醒去重。保留本地部分大小写，绝不放宽更新目标匹配。
-fn reminder_user(user: &str) -> String {
+pub(super) fn reminder_user(user: &str) -> String {
     let user = user.trim();
     match user.split_once('@') {
         Some((local, domain)) if !local.is_empty() && domain.contains('.') && !domain.contains('@') =>
