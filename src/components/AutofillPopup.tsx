@@ -196,9 +196,13 @@ function Close({ id }: { id: number }) {
   </button>;
 }
 
+function embeddedLogin(data: Suggestions) {
+  return data.mode !== "desktop" && !!data.destination && data.destination !== data.site;
+}
+
 function Destination({ data }: { data: Suggestions }) {
   return <div className="flex shrink-0 items-start gap-1.5 border-t border-border/70 px-3 py-1 text-[11px] leading-4 text-fg-muted">
-    <span className="shrink-0">{data.mode === "desktop" ? "填入应用" : "填入网站"}</span>
+    <span className="shrink-0">{data.mode === "desktop" ? "填入应用" : embeddedLogin(data) ? "嵌入登录 · 填入" : "填入网站"}</span>
     <bdi dir="ltr" className="min-w-0 break-all font-mono font-medium text-fg">{data.destination || data.site}</bdi>
   </div>;
 }
@@ -368,11 +372,50 @@ function LoginEntry({ data }: { data: Suggestions }) {
   </form>;
 }
 
+function EmbeddedAccounts({ data }: { data: Suggestions }) {
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (data.selected != null) list.current?.children[data.selected]?.scrollIntoView({ block: "nearest" });
+  }, [data.selected]);
+  const expand = () => action(data.id, "expand");
+  return <>
+    <Destination data={data} />
+    <div ref={list} className="lw-scroll min-h-0 flex-1 overflow-y-auto px-1">
+      {data.rows.map((row, index) => {
+        const switchAccount = data.mode === "password" && row.accountAction === "switch";
+        return <button key={index} type="button"
+          className={"flex h-12 w-full items-center gap-2 rounded-lg px-2 hover:bg-surface-hover " + (data.selected === index ? "bg-primary-soft" : "")}
+          onClick={() => action(data.id, "choose", index, switchAccount ? "both" : undefined)}>
+          <Account row={row} />
+          <span className="shrink-0 text-[11px] font-medium text-primary-hover">
+            {switchAccount ? "切换并填充" : modes(data, row)[0] === "password" ? "填密码" : "填充"}
+          </span>
+        </button>;
+      })}
+      {!data.rows.length && <p className="px-2 py-3 text-fg-muted">暂无匹配账号</p>}
+    </div>
+    <div className="flex h-8 shrink-0 items-center border-t bg-surface-muted/60 px-1 text-[11px] text-fg-muted">
+      <button className="flex h-full flex-1 items-center justify-center gap-1 hover:text-fg"
+        onPointerDown={event => {
+          if (event.isPrimary && event.button === 0) {
+            event.preventDefault();
+            expand();
+          }
+        }}
+        onClick={event => { if (event.detail === 0) expand(); }}>
+        {data.rows.length ? "其他登录信息" : "搜索密码库"}<ChevronDown className="size-3.5" />
+      </button>
+      <Close id={data.id} />
+    </div>
+  </>;
+}
+
 function Compact({ data }: { data: Suggestions }) {
   const locked = data.mode === "locked";
   const index = data.selected ?? 0;
   const row = data.rows[index];
   const expand = () => action(data.id, "expand");
+  if (!locked && embeddedLogin(data)) return <EmbeddedAccounts data={data} />;
   return <>
     <div className="flex min-h-0 flex-1 items-center gap-1 px-2">
       <button className={"flex h-full min-w-0 flex-1 items-center gap-2 rounded-xl px-1.5 text-left hover:bg-surface-hover " + (data.selected !== null ? "bg-primary-soft" : "")}
@@ -428,7 +471,8 @@ function SearchPanel({ data }: { data: Suggestions }) {
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
-  const [cursor, setCursor] = useState(0);
+  const initialCursor = embeddedLogin(data) ? -1 : 0;
+  const [cursor, setCursor] = useState(initialCursor);
   const [preferred, setPreferred] = useState<Mode>();
   const entries = useMemo(() => data.rows.map((row, index) => ({
     row, index, words: [row.name, row.username, initials(row.name), initials(row.username), ...row.hosts],
@@ -499,7 +543,7 @@ function SearchPanel({ data }: { data: Suggestions }) {
     else if (e.key === "Enter") choose(current);
     else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       const count = results.length;
-      if (count) setCursor((cursor + (e.key === "ArrowDown" ? 1 : -1) + count) % count);
+      if (count) setCursor(e.key === "ArrowDown" ? (cursor + 1) % count : cursor <= 0 ? count - 1 : cursor - 1);
     } else if ((e.altKey || !query) && (e.key === "ArrowLeft" || e.key === "ArrowRight") && choices.length) {
       setPreferred(choices[(choices.indexOf(mode) + (e.key === "ArrowRight" ? 1 : -1) + choices.length) % choices.length]);
     } else return;
@@ -510,7 +554,7 @@ function SearchPanel({ data }: { data: Suggestions }) {
       <input ref={input} type="text" value={query} autoComplete="off" spellCheck={false}
         aria-label="搜索登录信息" placeholder={desktop ? "搜索此应用的账号、名称或简拼" : "搜索名称、账号、域名或简拼"}
         className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-fg-muted"
-        onChange={(e) => { setQuery(e.target.value); setCursor(0); }} />
+        onChange={(e) => { setQuery(e.target.value); setCursor(initialCursor); }} />
       {!desktop && <button title="收起搜索" aria-label="收起搜索" onClick={collapse} className="rounded p-1 text-fg-muted hover:bg-surface-hover"><ChevronUp className="size-4" /></button>}
       <Close id={data.id} />
     </div>
@@ -532,7 +576,7 @@ function SearchPanel({ data }: { data: Suggestions }) {
       <button disabled={choices.length < 2} title="左右键切换填充方式，搜索中使用 Alt + 左右键"
         className="rounded px-1 py-1 text-fg enabled:hover:bg-surface-hover"
         onClick={() => setPreferred(choices[(choices.indexOf(mode) + 1) % choices.length])}>
-        {choices.length > 1 && "‹  "}{desktop ? data.field_label || labels.both : mode === "both" && current?.row.accountAction === "switch" ? "切换并填充" : mode ? labels[mode] : "不可填"}{choices.length > 1 && "  ›"}
+        {choices.length > 1 && "‹  "}{desktop ? data.field_label || labels.both : mode === "both" && current?.row.accountAction === "switch" ? "切换并填充" : mode ? labels[mode] : cursor < 0 ? "请选择账号" : "不可填"}{choices.length > 1 && "  ›"}
       </button>
       <button disabled={!mode} onClick={(e) => choose(current, e.detail > 0)} className="flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-primary-fg disabled:opacity-40">
         <CornerDownLeft className="size-3" />填充

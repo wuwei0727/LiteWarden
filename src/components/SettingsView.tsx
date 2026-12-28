@@ -80,7 +80,7 @@ const settingsGroups = [
     { id: "security", label: "安全与解锁", desc: "管理解锁方式、自动锁定和剪贴板清理", icon: Shield },
   ] },
   { label: "登录与填充", tabs: [
-    { id: "autofill", label: "浏览器填充", desc: "支持 Chrome、Edge、Chromium 系浏览器和 Firefox（实验性）。点击 HTTPS 登录框时提供建议，选择后填入但不自动提交。默认和主域名规则允许同一主机的不同端口，优先匹配同端口。无法确认来源时，请用快捷键手动选择。", icon: Globe },
+    { id: "autofill", label: "浏览器填充", desc: "支持 Chrome、Edge、Chromium 系浏览器和 Firefox（实验性）。点击 HTTPS 登录框时提供建议，选择后填入但不自动提交。默认和主域名规则允许同一主机的不同端口，优先匹配同端口。同一主域名下的跨子域登录会直接列出匹配账号，仅支持标准 HTTPS 端口。请核对接收网站后点选填入。无法确认来源时请打开网站的独立登录页。", icon: Globe },
     { id: "desktop", label: "桌面填充", desc: "全局快捷键呼出浮窗，回车填入账号和密码，移动鼠标或按键可中止。完整填充后会记住选择，可在快捷浮窗中清除。视觉识别仅在本机运行，不保存或上传图像。排除应用后将停用建议和视觉识别。", icon: Keyboard },
     { id: "signup", label: "注册助手", desc: "常用信息仅在本机加密保存，每类最多 30 条。移除常用信息不会删除密码库条目。", icon: UserPlus },
     { id: "passkey", label: "通行密钥", desc: "管理 Windows 11 通行密钥提供程序", icon: Fingerprint },

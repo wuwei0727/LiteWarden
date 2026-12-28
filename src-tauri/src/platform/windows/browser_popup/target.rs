@@ -635,15 +635,132 @@ fn live_embedded_login() {
 }
 
 fn document_pair(docs: &[IUIAutomationElement]) -> Option<(Url, Url)> {
-    let page = document_url(docs.last()?)?;
-    let input = if docs.len() == 1 { page.clone() } else { document_url(docs.first()?)? };
-    trusted_frame_chain(&page, &input, docs.iter().skip(1).take(docs.len().saturating_sub(2)).map(document_url))
-        .then_some((page, input))
+    checked_document_pair(docs, false).ok()
+}
+
+#[test]
+#[ignore = "只读验证指定浏览器窗口中嵌入登录框的来源，不读取账号或密码"]
+fn live_browser_login_picker() {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let uia = crate::platform::windows::browser_url::automation().unwrap();
+        let hwnd = HWND(std::env::var("LW_TEST_HWND").unwrap().parse::<isize>().unwrap() as _);
+        let expected = std::env::var("LW_TEST_HOST").unwrap();
+        let receiver = std::env::var("LW_TEST_RECEIVER").unwrap();
+        let root = uia.ElementFromHandle(hwnd).unwrap();
+        let cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0)).unwrap();
+        let fields = root.FindAll(TreeScope_Descendants, &cond).unwrap();
+        let mut seen = Vec::new();
+        for i in 0..fields.Length().unwrap() {
+            let field = fields.GetElement(i).unwrap();
+            let Some(chain) = documents(&uia, &root, &field) else { continue };
+            if !chain.first().and_then(document_url).is_some_and(|url| url.host_str() == Some(&receiver)) { continue; }
+            let mut chain = chain;
+            normalize_login_chain(&uia, &mut chain);
+            let (page, input) = checked_document_pair(&chain, true).expect("picker rejected frame");
+            assert_eq!(page.host_str(), Some(expected.as_str()));
+            assert_eq!(input.host_str(), Some(receiver.as_str()));
+            assert!(document_pair(&chain).is_none());
+            let kind = classify_focus(&field).resolved.expect("login field");
+            let target = Target {
+                hwnd, page, input_page: input, kind, rect: field.CurrentBoundingRectangle().unwrap(),
+                root: root.clone(), docs: chain, bar: address_bar(&uia, &root).expect("browser address bar"),
+                field, registration: None, codes: None, pair: None, paired_username: None, verified_pair: None,
+            };
+            target.validate_page().expect("verify address bar and document origins");
+            assert!(target.same_documents(&uia, &target.field));
+            if kind == Field::Password {
+                assert!(target.detect_registration(&uia).unwrap().is_none());
+            }
+            let _ = target.layout(&uia);
+            eprintln!("verified {kind:?} field, address bar, document identity and popup layout");
+            seen.push(kind);
+        }
+        assert!(seen.contains(&Field::Username) && seen.contains(&Field::Password), "{seen:?}");
+    }
+}
+
+// Chromium exposes the iframe element and its actual document as two UIA Documents.
+// Only collapse a URL-less container with exactly one coextensive, verified document child.
+fn normalize_login_chain(uia: &IUIAutomation, docs: &mut Vec<IUIAutomationElement>) {
+    if docs.len() < 3 { return; }
+    unsafe {
+        let Ok(walker) = uia.RawViewWalker() else { return };
+        for i in (1..docs.len() - 1).rev() {
+            let wrapper = &docs[i];
+            let inner = &docs[i - 1];
+            if value_pattern(wrapper).is_some() || raw_document_url(wrapper).is_some() { continue; }
+            let Ok(framework) = wrapper.CurrentFrameworkId() else { continue };
+            if !matches!(framework.to_string().as_str(), "Chrome" | "Chromium" | "Edge")
+                || !inner.CurrentFrameworkId().is_ok_and(|id| id == framework)
+                || !wrapper.CurrentAriaRole().is_ok_and(|role| role.to_string() == "document")
+                || !wrapper.CurrentBoundingRectangle().is_ok_and(|r| {
+                    r.right > r.left && r.bottom > r.top && inner.CurrentBoundingRectangle().ok() == Some(r)
+                })
+                || !walker.GetFirstChildElement(wrapper).is_ok_and(|child| same(uia, &child, inner))
+                || !walker.GetLastChildElement(wrapper).is_ok_and(|child| same(uia, &child, inner))
+                || document_url(inner).is_none()
+            { continue; }
+            docs.remove(i);
+        }
+    }
+}
+
+fn checked_document_pair(docs: &[IUIAutomationElement], login_picker: bool) -> Result<(Url, Url), &'static str> {
+    let outer = docs.last().ok_or("无法读取页面来源")?;
+    let page = validate_document_url(raw_document_url(outer))?;
+    let input = if docs.len() == 1 { page.clone() } else {
+        validate_document_url(raw_document_url(&docs[0]))?
+    };
+    let parents = docs.iter().skip(1).take(docs.len().saturating_sub(2)).map(document_url);
+    let allowed = if login_picker && page.origin() != input.origin() {
+        login_frame_chain(&page, &input, parents)
+    } else {
+        trusted_frame_chain(&page, &input, parents)
+    };
+    allowed
+        .then_some((page, input)).ok_or("拒绝跨域或来源不明的嵌入登录页")
 }
 
 fn trusted_frame_chain(page: &Url, input: &Url, mut parents: impl Iterator<Item = Option<Url>>) -> bool {
     page.scheme() == "https" && page.origin() == input.origin()
         && parents.all(|parent| parent.is_some_and(|url| url.origin() == page.origin()))
+}
+
+// 仅允许浏览器登录框显示同站候选，仍需用户点选。
+fn login_frame_chain(page: &Url, input: &Url, mut parents: impl Iterator<Item = Option<Url>>) -> bool {
+    fn site(url: &Url) -> Option<&str> {
+        if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        let host = url.domain()?;
+        if !psl::suffix(host.as_bytes())?.is_known() { return None; }
+        psl::domain_str(host)
+    }
+    let Some(base) = site(page) else { return false };
+    site(input) == Some(base) && parents.all(|parent| {
+        parent.as_ref().and_then(site) == Some(base)
+    })
+}
+
+#[test]
+fn login_picker_only_accepts_verified_sibling_frames() {
+    let url = |s| Url::parse(s).unwrap();
+    let page = url("https://wx.mail.qq.com/login/loginpage");
+    let input = url("https://graph.qq.com/connect/");
+    assert!(login_frame_chain(&page, &input, std::iter::empty()));
+    assert!(!trusted_frame_chain(&page, &input, std::iter::empty()));
+    let page = url("https://portal.example.co.uk");
+    let input = url("https://auth.example.co.uk");
+    assert!(login_frame_chain(&page, &input, [Some(url("https://id.example.co.uk"))].into_iter()));
+    assert!(!login_frame_chain(&page, &input, [None].into_iter()));
+    for bad in ["https://evil.co.uk", "https://example.co.uk.evil.com", "http://auth.example.co.uk",
+        "https://auth.example.co.uk:8443", "https://user@auth.example.co.uk", "https://127.0.0.1"] {
+        assert!(!login_frame_chain(&page, &url(bad), std::iter::empty()));
+        assert!(!login_frame_chain(&page, &input, [Some(url(bad))].into_iter()));
+    }
+    assert!(!login_frame_chain(&url("https://a.github.io"), &url("https://b.github.io"), std::iter::empty()));
 }
 
 fn adjacent_login_fields(a: RECT, p: RECT) -> bool {
@@ -835,10 +952,24 @@ fn raw_document_url(doc: &IUIAutomationElement) -> Option<Url> {
 }
 
 fn document_url(doc: &IUIAutomationElement) -> Option<Url> {
-    raw_document_url(doc).filter(|url| {
-        url.scheme() == "https" && url.host().is_some()
-            && url.username().is_empty() && url.password().is_none()
-    })
+    validate_document_url(raw_document_url(doc)).ok()
+}
+
+fn validate_document_url(raw: Option<Url>) -> Result<Url, &'static str> {
+    let url = raw.ok_or("无法读取页面来源")?;
+    if url.scheme() == "http" { return Err("登录页使用 HTTP"); }
+    if url.scheme() != "https" || url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err("无法读取页面来源");
+    }
+    Ok(url)
+}
+
+#[test]
+fn document_source_diagnostics_keep_https_checks() {
+    assert_eq!(validate_document_url(None).unwrap_err(), "无法读取页面来源");
+    assert_eq!(validate_document_url(Url::parse("http://example.test").ok()).unwrap_err(), "登录页使用 HTTP");
+    assert!(validate_document_url(Url::parse("https://user@example.test").ok()).is_err());
+    assert!(validate_document_url(Url::parse("https://example.test").ok()).is_ok());
 }
 
 // 只接受焦点祖先链，不能用第一个文档、窗口标题或网页中的地址输入框推断。
@@ -1134,7 +1265,14 @@ impl Target {
         strip_browser_title_suffix(&get_window_title(hwnd)).to_ascii_lowercase()
     }
 
+    pub(super) fn cross_origin_login(&self) -> bool {
+        self.page.origin() != self.input_page.origin()
+    }
+
     pub fn match_kind(&self, cipher: &VaultCipher, title: &str) -> Option<Match> {
+        if self.cross_origin_login() {
+            return super::search::embedded_match(cipher, &self.input_page);
+        }
         match_site(&self.page, &self.input_page, |url| {
             browser_popup_match(cipher, url)
         })
@@ -1195,17 +1333,19 @@ impl Target {
             let root = uia
                 .ElementFromHandle(hwnd)
                 .map_err(|_| "无法读取浏览器窗口")?;
-            let docs = documents(uia, &root, &field).ok_or("登录框未关联到前台浏览器文档")?;
-            let (page, input_page) = document_pair(&docs)
-                .ok_or("拒绝跨域或来源不明的嵌入登录页")?;
+            let mut docs = documents(uia, &root, &field).ok_or("登录框未关联到前台浏览器文档")?;
+            let exe = query_process_image(pid).ok_or("无法确认窗口进程")?.0;
+            let browser = is_browser_executable(&exe);
+            let login_picker = browser && matches!(kind, Field::Username | Field::Password);
+            if login_picker { normalize_login_chain(uia, &mut docs); }
+            let (page, input_page) = checked_document_pair(&docs, login_picker)?;
             trace.record_site(&page, Some(&input_page));
             trace.stage("地址栏")?;
             // 只复用原生地址栏句柄；来源、地址值和表单仍按本次焦点重新校验。
             let same_document = cached.filter(|c| kind == Field::Password && c.hwnd == hwnd && c.page == page
                 && c.input_page == input_page && same(uia,&root,&c.root)
                 && c.docs.len() == docs.len() && c.docs.iter().zip(&docs).all(|(a,b)|same(uia,a,b)));
-            let exe = query_process_image(pid).ok_or("无法确认窗口进程")?.0;
-            let bar = if is_browser_executable(&exe) {
+            let bar = if browser {
                 same_document.filter(|c| c.bar.CurrentHasKeyboardFocus().is_ok_and(|v| !v.as_bool())
                     && c.bar.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()))
                     .map(|c| c.bar.clone()).or_else(|| address_bar(uia, &root))
@@ -1284,6 +1424,10 @@ impl Target {
                     usual_kind?;
                 }
             }
+            if target.cross_origin_login() && (target.registration.is_some()
+                || !matches!(target.kind, Field::Username | Field::Password)) {
+                return Err("跨子域仅支持手动选择登录信息");
+            }
             trace.kind = Some(target.kind);
             Ok(target)
         }
@@ -1330,7 +1474,10 @@ impl Target {
     }
 
     fn same_documents(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> bool {
-        documents(uia, &self.root, input).is_some_and(|chain| {
+        documents(uia, &self.root, input).is_some_and(|mut chain| {
+            if chain.len() > self.docs.len() && matches!(self.kind, Field::Username | Field::Password) {
+                normalize_login_chain(uia, &mut chain);
+            }
             chain.len() == self.docs.len()
                 && chain.iter().zip(&self.docs).all(|(a, b)| same(uia, a, b))
         })
@@ -1920,7 +2067,7 @@ impl Target {
     // 搜索窗口获得焦点后，网页可能重排或暂时不提供原控件的坐标。
     pub fn validate_source(&self) -> Result<(), &'static str> {
         unsafe {
-            let (page, input) = document_pair(&self.docs).ok_or("页面或嵌入页来源暂不可读")?;
+            let (page, input) = checked_document_pair(&self.docs, self.cross_origin_login())?;
             if page != self.page || input != self.input_page {
                 return Err("页面或嵌入页来源已变化");
             }

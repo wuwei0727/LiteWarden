@@ -461,7 +461,7 @@ impl Popup {
             let fallback = crate::state::SignupPrefs::default();
             let prefs = session.signup_preferences(&state).unwrap_or(&fallback);
             matched_only = prefs.matched_only;
-            if let Some(kind) = target.signup_account(uia) {
+            if !target.cross_origin_login() && let Some(kind) = target.signup_account(uia) {
                 let enabled = match kind {
                     "phone" => prefs.suggest_phone,
                     "email" => prefs.suggest_email,
@@ -592,7 +592,7 @@ impl Popup {
                     .count();
                 candidates.sort_by_key(|(c, kind)| {
                     let depth = usize::from(*kind == Match::Manual);
-                    (target.kind == Field::Totp && *kind != Match::Direct, usage.rank(&c.id), search::search_rank(*kind, depth, c.favorite))
+                    ((target.kind == Field::Totp || target.cross_origin_login()) && *kind != Match::Direct, usage.rank(&c.id), search::search_rank(*kind, depth, c.favorite))
                 });
                 rows.extend(
                     candidates
@@ -652,7 +652,7 @@ impl Popup {
             track(&target);
         }
         if matches!(mode, "both" | "password" | "username") && accounts.is_none()
-            && !rows.iter().any(|r| matches!(r.kind, Match::Direct))
+            && !rows.iter().any(|r| r.kind == Match::Direct || (target.cross_origin_login() && r.kind == Match::OuterPage))
             && matched_only {
             return Err("仅显示匹配账号");
         }
@@ -792,6 +792,10 @@ impl Popup {
         }
         self.validate(&state, uia)?;
         let row = self.data.rows.get(index).ok_or("条目索引无效")?;
+        if self.target.cross_origin_login() && !self.data.expanded
+            && !matches!(row.kind, Match::Direct | Match::OuterPage) {
+            return Err("嵌入页账号不匹配");
+        }
         if let Field::Identity(k) = self.target.kind {
             let input = self
                 .target
@@ -824,6 +828,14 @@ impl Popup {
             state.touch_activity();
             return Ok(());
         }
+        // 嵌入登录列表的“切换并填充”按回车和点击时应执行相同操作。
+        let mode = if self.target.cross_origin_login() && !self.data.expanded
+            && self.data.mode == "password" && row.account_action == Some("switch") && mode.is_none()
+        {
+            Some(FillMode::Both)
+        } else {
+            mode
+        };
         let (first, both) = if self.data.mode == "old" {
             (Field::Password, false)
         } else {
@@ -970,6 +982,8 @@ fn show_panel(
     } else {
         0
     };
+    let embedded_list = !expanded && matches!(data.mode, "username" | "password" | "both")
+        && data.destination.as_ref().is_some_and(|dest| dest != &data.site) && !data.rows.is_empty();
     let base = if matches!(data.mode, "identity" | "old") {
         48 + 46 * rows.min(5)
     } else if let Some(accounts) = data.accounts.as_ref().filter(|_| !expanded) {
@@ -988,11 +1002,19 @@ fn show_panel(
         98 + rows * 52
     } else if data.mode == "locked" {
         62
+    } else if embedded_list {
+        36 + 48 * rows
     } else {
         88
     };
     let height = scale(base + extra).min(work.bottom - work.top);
-    let min_height = if expanded { scale(150 + extra) } else { height };
+    let min_height = if expanded {
+        scale(150 + extra)
+    } else if embedded_list {
+        scale(36 + 48 + extra).min(height)
+    } else {
+        height
+    };
     let gap = scale(8);
     let place = |w, h| layout.position(work, w, h, gap, scale(224));
     let hwnd = HWND(window.hwnd().ok()?.0);
@@ -2755,6 +2777,11 @@ pub(crate) fn diagnostic_events(log: &str) -> Vec<(String, &'static str, &'stati
         ("等待换码", "等待下一轮动态码", "本周期已发送过，请等待换码。"),
         ("已自动填入动态码", "动态码已自动填入", "请在网页确认验证结果。"),
         ("已点选填入动态码", "动态码已手动填入", "请在网页确认验证结果。"),
+        ("未弹出，登录页使用 HTTP", "页面未使用 HTTPS", "请通过可信的 HTTPS 地址打开登录页。"),
+        ("未弹出，无法读取页面来源", "无法确认页面来源", "等待页面加载完成后重新点击登录框。"),
+        ("未弹出，跨子域仅支持手动选择登录信息", "仅支持登录", "请在网站自己的页面注册或修改密码。"),
+        ("未弹出，拒绝跨域或来源不明的嵌入登录页", "未通过页面来源校验", "登录框可能跨域或来源不明。请通过官方网站打开独立的 HTTPS 登录页。"),
+        ("未弹出，输入焦点已变化", "输入焦点已变化", "重新点击登录框，等待建议出现。"),
         ("未弹出，识别超时", "识别超时", "等待自动重试。若后续没有显示记录，请重新聚焦输入框。"),
         ("未弹出，检测期间焦点已更新", "焦点发生变化", "请让目标窗口保持在前台。"),
         ("未弹出，刚填充或关闭", "重复提示已抑制", "若需重新填入，请稍后重新聚焦。"),
@@ -2784,6 +2811,8 @@ fn diagnostics_only_returns_fixed_descriptions() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].1, "识别超时");
     assert!(!format!("{events:?}").contains("private"));
+    let blocked = diagnostic_events("[2026-12-25 10:10:00.000] [INFO] [browser-popup] 站点=未知 未弹出，拒绝跨域或来源不明的嵌入登录页");
+    assert_eq!(blocked[0].1, "未通过页面来源校验");
 }
 
 #[tauri::command]

@@ -239,6 +239,16 @@ pub(super) fn saved_domain(cipher: &VaultCipher, page: &tauri::Url, siblings: bo
     }
 }
 
+// 嵌入页已通过整条来源链校验。按实际接收页匹配，不能借用外层标题或放宽指定主机规则。
+pub(super) fn embedded_match(cipher: &VaultCipher, receiver: &tauri::Url) -> Option<Match> {
+    use litewarden_core::matcher::{browser_popup_match, PopupPortMatch};
+    if cipher.deleted || cipher.cipher_type != 1 { return None; }
+    if browser_popup_match(cipher, receiver) == Some(PopupPortMatch::Same) {
+        return Some(Match::Direct);
+    }
+    saved_domain(cipher, receiver, true).then_some(Match::OuterPage)
+}
+
 pub(super) fn suggest_related(target: &Target, cipher: &VaultCipher, used: bool) -> bool {
     target.page.origin() == target.input_page.origin()
         && (saved_parent(cipher, &target.input_page) || (used && related(&domains(target), cipher) > 0))
@@ -838,6 +848,33 @@ mod tests {
             "uris": ["https://login.example.org/path?code=secret", "https://login.example.org", "androidapp://example", "other.example.org"],
             "desktopRules": [], "passkeys": [], "fields": []
         })).unwrap()
+    }
+
+    #[test]
+    fn embedded_login_matches_receiver_and_default_domain_rules_only() {
+        let mut cipher = example();
+        let receiver = tauri::Url::parse("https://graph.qq.com/connect/").unwrap();
+        for (uri, rule, expected) in [
+            ("https://graph.qq.com/", Some(1), Some(Match::Direct)),
+            ("https://wx.mail.qq.com/", None, Some(Match::OuterPage)),
+            ("https://mail.qq.com", Some(0), Some(Match::OuterPage)),
+            ("qq.com", None, Some(Match::OuterPage)),
+            ("https://mail.qq.com", Some(1), None),
+            ("https://mail.qq.com", Some(3), None),
+            ("https://graph.qq.com/", Some(5), None),
+            ("https://qq.com.example.org", None, None),
+            ("http://mail.qq.com", None, None),
+            ("https://mail.qq.com:8443", None, None),
+        ] {
+            cipher.uri_entries = vec![litewarden_core::models::VaultUri { uri: uri.into(), match_type: rule }];
+            assert_eq!(embedded_match(&cipher, &receiver), expected, "{uri} {rule:?}");
+        }
+        cipher.uri_entries.clear();
+        cipher.uris = vec!["https://portal.example.co.uk".into()];
+        let receiver = tauri::Url::parse("https://id.example.co.uk/").unwrap();
+        assert_eq!(embedded_match(&cipher, &receiver), Some(Match::OuterPage));
+        cipher.uris = vec!["https://unrelated.co.uk".into()];
+        assert_eq!(embedded_match(&cipher, &receiver), None);
     }
 
     #[test]
