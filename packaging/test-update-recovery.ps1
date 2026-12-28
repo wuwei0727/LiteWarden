@@ -38,6 +38,32 @@ foreach ($scenario in 'deployment-error', 'cancelled', 'tampered', 'success') {
 
 # Exercise the installer's task repair block without accessing Task Scheduler.
 $source = Get-Content -Raw "$PSScriptRoot/win11-passkey/install-package.ps1"
+$probe = [regex]::Match($source, '(?s)function Get-LiteWardenPackage.*?(?=\$deployed = \$false)')
+if (!$probe.Success) { throw 'Package verification missing' }
+& {
+    . ([scriptblock]::Create($probe.Value))
+    $cert = @{ Subject='CN=Fixture' }
+    $state = @{ Reads=0; Sleeps=0 }
+    function Start-Sleep($Milliseconds) { $state.Sleeps++ }
+    function Get-AppxPackage($Name) {
+        $state.Reads++
+        if ($state.Reads -eq 1) { return }
+        [pscustomobject]@{
+            Publisher = $cert.Subject
+            Version = if ($state.Reads -eq 2) { '1.0.0.0' } else { '2.0.0.0' }
+            Status = if ($state.Reads -eq 3) { 'Modified' } else { 'Ok' }
+        }
+    }
+    $pkg = Wait-LiteWardenPackage '2.0.0.0'
+    if ($pkg.Status -ne 'Ok' -or $state.Reads -ne 4 -or $state.Sleeps -ne 3) { throw 'Invalid retry behavior' }
+    try {
+        Wait-LiteWardenPackage '3.0.0.0'
+        throw 'Accepted the wrong version'
+    } catch {
+        if ($_.Exception.Message -notlike 'Installed package verification failed*' -or $state.Sleeps -ne 23) { throw }
+    }
+    Write-Output 'Package state recovery and timeout passed'
+}
 $offset = $source.IndexOf('$existingTasks = Get-ScheduledTask')
 if ($offset -lt 0) { throw 'Task repair block missing' }
 $repair = [scriptblock]::Create($source.Substring($offset))

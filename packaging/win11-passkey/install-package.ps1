@@ -19,16 +19,44 @@ function Add-LiteWardenTrust([string]$Name) {
     $store = [Security.Cryptography.X509Certificates.X509Store]::new($Name, 'LocalMachine')
     try { $store.Open('ReadWrite'); $store.Add($cert) } finally { $store.Close() }
 }
+function Get-LiteWardenPackage {
+    Get-AppxPackage -Name 'com.litewarden.app' | Where-Object Publisher -eq $cert.Subject | Select-Object -First 1
+}
+function Wait-LiteWardenPackage([version]$Version) {
+    for ($i = 0; $i -lt 21; $i++) {
+        if ($i) { Start-Sleep -Milliseconds 250 }
+        $pkg = Get-LiteWardenPackage
+        if ($pkg -and $pkg.Status -eq 'Ok' -and [version]$pkg.Version -eq $Version) { return $pkg }
+    }
+    throw "Installed package verification failed (expected $Version, found $($pkg.Version), status $($pkg.Status))"
+}
 $deployed = $false
 try {
     if (!$alreadyTrusted) { Add-LiteWardenTrust 'TrustedPeople' }
     if (!(Test-Path -LiteralPath $people)) { throw 'TrustedPeople import failed' }
     Assert-LiteWardenSignature $PackagePath
     if ($SetupPath) { Assert-LiteWardenSignature $SetupPath }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($PackagePath)
+    try {
+        $manifest = [xml]::new()
+        $manifest.XmlResolver = $null
+        $manifest.Load($zip.GetEntry('AppxManifest.xml').Open())
+        $identity = $manifest.Package.Identity
+        if ($identity.Name -ne 'com.litewarden.app' -or $identity.Publisher -ne $cert.Subject) { throw 'Unexpected MSIX identity' }
+        $version = [version]$identity.Version
+    } finally { $zip.Dispose() }
+    # Standalone Setup only. The build script still needs task repair and migration.
+    if ($FromSetup) {
+        $current = Get-LiteWardenPackage
+        if ($current -and $current.Status -eq 'Ok' -and [version]$current.Version -eq $version) {
+            Assert-LiteWardenSignature (Join-Path $current.InstallLocation 'litewarden.exe')
+            exit 10 # Verified same version, skip forced shutdown and deployment.
+        }
+    }
     Add-AppxPackage -Path $PackagePath -ForceApplicationShutdown -ErrorAction Stop
     $deployed = $true
-    $pkg = Get-AppxPackage -Name 'com.litewarden.app' | Where-Object Publisher -eq $cert.Subject | Select-Object -First 1
-    if (!$pkg -or $pkg.Status -ne 'Ok') { throw 'Installed package verification failed' }
+    $pkg = Wait-LiteWardenPackage $version
     $exe = Join-Path $pkg.InstallLocation 'litewarden.exe'
     Assert-LiteWardenSignature $exe
     if ((Test-Path -LiteralPath $root) -and !(Get-Item -LiteralPath $root).HasPrivateKey) {

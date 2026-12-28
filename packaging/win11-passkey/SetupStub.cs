@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -63,6 +64,7 @@ internal sealed class SetupForm : Form
         Controls.Add(_statusLabel);
         Controls.Add(_progressBar);
 
+        ControlBox = false;
         Shown += async (_, __) => await RunInstallAsync();
     }
 
@@ -81,7 +83,7 @@ internal sealed class SetupForm : Form
         string tempDir = Path.Combine(Path.GetTempPath(), "LiteWardenSetup_" + Guid.NewGuid().ToString("N"));
         try
         {
-            await Task.Run(() =>
+            bool alreadyInstalled = await Task.Run(() =>
             {
                 Directory.CreateDirectory(tempDir);
                 string msixPath = Path.Combine(tempDir, "LiteWarden.msix");
@@ -102,27 +104,26 @@ internal sealed class SetupForm : Form
                 using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("LiteWarden.msix"))
                     hash = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
                 ExtractResource("LiteWarden.msix", msixPath);
-                string psScript = "$CertificateBase64='" + cert + "';$ExpectedHash='" + hash +
+                string psScript = "$FromSetup=$true;$CertificateBase64='" + cert + "';$ExpectedHash='" + hash +
                     "';$PackagePath='" + msixPath.Replace("'", "''") +
                     "';$SetupPath='" + Application.ExecutablePath.Replace("'", "''") +
                     "';try {\n" + script + "\nexit 0 } catch { $_.Exception.Message | Out-File -LiteralPath '" +
                     errLogPath.Replace("'", "''") + "' -Encoding utf8; exit 1 }";
                 string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
-                RunAndCheck(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+                return RunAndCheck(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
                     "-NoProfile -NonInteractive -InputFormat None -EncodedCommand " + encoded,
                     "安装 LiteWarden MSIX 失败", errLogPath);
-
-                SetStatus("安装完成！");
             });
 
-            Hide();
             if (Array.IndexOf(Environment.GetCommandLineArgs(), "--update") >= 0)
             {
                 Close();
                 return;
             }
-            MessageBox.Show(
-                "LiteWarden 安装完成！\n\n已自动完成证书信任与全功能安装（支持 Win11 通行密钥）。\n点击“确定”后将为您启动应用。",
+            SetStatus(alreadyInstalled ? "已安装当前版本。" : "安装完成！");
+            MessageBox.Show(this,
+                (alreadyInstalled ? "已安装相同版本的 LiteWarden，无需重复安装。" : "LiteWarden 安装完成！") +
+                "\n\n点击“确定”启动应用。",
                 "LiteWarden 安装程序",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information
@@ -142,8 +143,8 @@ internal sealed class SetupForm : Form
         }
         catch (Exception ex)
         {
-            Hide();
-            MessageBox.Show(
+            SetStatus("安装失败。");
+            MessageBox.Show(this,
                 "安装过程中发生错误：\n\n" + ex.Message,
                 "LiteWarden 安装失败",
                 MessageBoxButtons.OK,
@@ -184,7 +185,7 @@ internal sealed class SetupForm : Form
         }
     }
 
-    private static void RunAndCheck(string fileName, string arguments, string errorTitle, string errLogPath = null)
+    private static bool RunAndCheck(string fileName, string arguments, string errorTitle, string errLogPath = null)
     {
         var psi = new ProcessStartInfo
         {
@@ -193,6 +194,8 @@ internal sealed class SetupForm : Form
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        // A parent PowerShell 7 session may supply incompatible modules to Windows PowerShell.
+        psi.EnvironmentVariables["PSModulePath"] = Path.Combine(Path.GetDirectoryName(fileName), "Modules");
         using (Process proc = Process.Start(psi))
         {
             if (proc == null)
@@ -204,6 +207,7 @@ internal sealed class SetupForm : Form
                 try { proc.Kill(); } catch { }
                 throw new InvalidOperationException(errorTitle + "：执行超时（超过 180 秒）");
             }
+            if (proc.ExitCode == 10) return true; // Verified existing installation.
             if (proc.ExitCode != 0)
             {
                 string detail = "";
@@ -216,17 +220,51 @@ internal sealed class SetupForm : Form
                     (string.IsNullOrWhiteSpace(detail) ? "" : "：\n" + detail.Trim())
                 );
             }
+            return false;
         }
     }
 }
 
 internal static class SetupProgram
 {
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetLastActivePopup(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
+
     [STAThread]
     private static void Main()
     {
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new SetupForm());
+        const string key = @"Local\LiteWarden.Setup.";
+        using (var signal = new EventWaitHandle(false, EventResetMode.AutoReset, key + "Activate"))
+        using (var gate = new Mutex(false, key + "Install"))
+        {
+            bool acquired;
+            try { acquired = gate.WaitOne(0); }
+            catch (AbandonedMutexException) { acquired = true; }
+            if (!acquired)
+            {
+                signal.Set();
+                // The unattended updater must not report a deployment it did not perform.
+                if (Array.IndexOf(Environment.GetCommandLineArgs(), "--update") >= 0)
+                    Environment.ExitCode = 1618;
+                return;
+            }
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                using (var form = new SetupForm())
+                using (var timer = new System.Windows.Forms.Timer { Interval = 200 })
+                {
+                    timer.Tick += delegate {
+                        if (signal.WaitOne(0)) SetForegroundWindow(GetLastActivePopup(form.Handle));
+                    };
+                    timer.Start();
+                    Application.Run(form);
+                }
+            }
+            finally { gate.ReleaseMutex(); }
+        }
     }
 }
