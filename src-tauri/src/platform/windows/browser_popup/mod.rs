@@ -942,6 +942,26 @@ impl Popup {
             } else {
                 "浏览器拒绝写入密码"
             })?;
+            // 部分浏览器异步应用 SetValue。只回读同一账号框，绝不重发写入。
+            if both && kind == Field::Username {
+                drop(guard);
+                let target::WritableInput::Value(pattern) = &input else {
+                    return Err("无法核实账号，未填入密码");
+                };
+                let deadline = Instant::now() + Duration::from_millis(200);
+                loop {
+                    if unsafe { GetForegroundWindow() } != self.target.hwnd {
+                        return Err("账号写入后前台窗口已变化");
+                    }
+                    if unsafe { pattern.CurrentValue() }.is_ok_and(|v| v == row.username.as_str()) {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("账号写入未确认，未填入密码");
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
             if kind == Field::Password && self.data.mode != "old" {
                 let id = self.data.id;
                 crate::diag_log::debug("browser-popup", &format!(
