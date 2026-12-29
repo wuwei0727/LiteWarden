@@ -62,7 +62,7 @@ try {
         Write-Output "$Browser $agent"
     }
     $sites = 'lw-second.test','lw-regression.test'
-    $cases = 'login','frame','single','six'
+    $cases = 'enroll','reset-password','login','frame','single','six'
     if ($Extended -or $CrossOnly) {
         $sites = @('lw-regression.test')
         $cases = 'horizontal','dialog','switch','cross'
@@ -147,6 +147,19 @@ setTimeout(()=>process.exit(),90000);
  await new Promise(r => setTimeout(r, 80));
  if (kind !== 'six' && kind !== 'single') {
    doc.body.innerHTML = '<style>input{display:block;width:280px;height:36px;margin:10px}</style><form><div><input id=email aria-label=Username autocomplete=username></div><div><input type=password aria-label=Password id=pwd autocomplete=current-password></div></form><div>' + '<input>'.repeat(40) + '</div>';
+   if (kind === 'enroll') {
+     const prefix = '$site' === 'lw-second.test' ? 'Signup-' : 'create_account_';
+     if ('$site' === 'lw-regression.test') doc.querySelector('form').setAttribute('aria-label','Registration');
+     doc.querySelector('#email').setAttribute('aria-label','Email address');
+     doc.querySelector('#email').id = prefix + 'EmailField';
+     doc.querySelector('#pwd').autocomplete = 'new-password';
+     doc.querySelector('#pwd').id = prefix + 'PasswordField';
+   } else if (kind === 'reset-password') {
+     doc.querySelector('#email').setAttribute('aria-label','Reset code');
+     doc.querySelector('#email').id = 'resetCode';
+     doc.querySelector('#pwd').autocomplete = 'new-password';
+     doc.querySelector('#pwd').setAttribute('aria-label','New password');
+   }
    if (kind === 'horizontal') {
      const form = doc.querySelector('form');
      form.replaceChildren(...form.querySelectorAll('input'));
@@ -169,8 +182,14 @@ setTimeout(()=>process.exit(),90000);
      doc.body.innerHTML = markup;
    }
    const update = () => document.title = 'LiteWardenPair:' + doc.querySelector('#email').value.length + ':' + doc.querySelector('#pwd').value.length + ':' + doc.activeElement.id + ':$session';
-   doc.oninput = update;
-   doc.querySelector('#pwd').focus(); update();
+   if (kind === 'enroll') {
+     doc.querySelector('input').focus();
+   } else if (kind === 'reset-password') {
+     doc.querySelector('#pwd').focus();
+   } else {
+     doc.oninput = update;
+     doc.querySelector('#pwd').focus(); update();
+   }
  } else {
    const n = kind === 'six' ? 6 : 1;
    doc.body.innerHTML = '<h1>Two-factor authentication</h1><p>Enter the 6-digit code from your authenticator app</p>' + '<input autocomplete=one-time-code inputmode=numeric>'.repeat(n);
@@ -200,8 +219,14 @@ setTimeout(()=>process.exit(),90000);
             $windows = @(Get-Process -Name $processName | Where-Object MainWindowTitle -Like "*$session*")
             if ($windows.Count -ne 1) { throw 'Cannot identify isolated window' }
             $env:LW_TEST_HWND = $windows[0].MainWindowHandle.ToString()
+            if ($kind -in 'enroll','reset-password') {
+                $focusResult = slipwing desktop focus-window --headed --title $session
+                if ($LASTEXITCODE) { Write-Output ($focusResult | ConvertFrom-Json).error.code }
+                if ($LASTEXITCODE) { throw 'Cannot focus isolated registration window' }
+            }
             $root = [Windows.Automation.AutomationElement]::FromHandle($windows[0].MainWindowHandle)
-            $label = if ($login) {'Password'} elseif ($site -ne 'lw-second.test') {'Authentication code from authenticator app'}
+            $label = if ($kind -eq 'enroll') {'Email address'} elseif ($kind -eq 'reset-password') {'New password'}
+                     elseif ($login) {'Password'} elseif ($site -ne 'lw-second.test') {'Authentication code from authenticator app'}
                      elseif ($kind -eq 'six') {'Digit 1 of 6'} else {'验证码'}
             $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$label)
             $focused = $false
@@ -216,11 +241,11 @@ setTimeout(()=>process.exit(),90000);
                 & $test "inspect_$(if ($kind -eq 'six') {'segmented'} else {'single'})_authenticator" --ignored
                 if ($LASTEXITCODE) { throw "Authenticator prompt not recognized $site $kind" }
             }
-            $case = if ($login) {'chrome_password_first'} else {'isolated_browser_form'}
+            $case = if ($kind -in 'enroll','reset-password') {'isolated_signup_password'} elseif ($login) {'chrome_password_first'} else {'isolated_browser_form'}
             & $test $case --ignored
             if ($LASTEXITCODE) { throw "UIA failure $site $kind" }
             $values = Invoke-FixtureBrowser eval "Array.from((document.querySelector('iframe')?.contentDocument || document).querySelectorAll('input'),x=>x.value).filter(Boolean).join('|')"
-            $wanted = if ($login) {'"demo@example.test|demo-test"'} elseif ($kind -eq 'six') {'"1|2|3|4|5|6"'} else {'"123456"'}
+            $wanted = if ($kind -eq 'reset-password') {'"demo-test"'} elseif ($login) {'"demo@example.test|demo-test"'} elseif ($kind -eq 'six') {'"1|2|3|4|5|6"'} else {'"123456"'}
             if ($values -ne $wanted) { throw "Readback mismatch $site $kind" }
             Write-Output "Readback passed $site $kind"
         }

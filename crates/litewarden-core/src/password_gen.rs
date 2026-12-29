@@ -311,33 +311,78 @@ fn alias_network_error(err: reqwest::Error) -> String {
 
 /// 调用 DuckDuckGo Email Protection API 生成一条随机私有 @duck.com 转发别名
 pub async fn duckduckgo_generate_alias(token: &str) -> Result<String, String> {
-    let clean_token = zeroize::Zeroizing::new(normalize_ddg_token(token)?);
+    generate_alias_with_diagnostics(token, |_| {}).await
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AliasFailure {
+    #[error("转发邮箱连接超时，请检查网络或代理")]
+    ConnectTimeout,
+    #[error("转发邮箱生成超时，请稍后重试")]
+    Timeout,
+    #[error("无法连接转发邮箱服务，请检查网络或代理")]
+    Connect,
+    #[error("转发邮箱请求被拒绝，请检查 DuckDuckGo 授权")]
+    Unauthorized,
+    #[error("转发邮箱请求过于频繁，请稍后重试")]
+    RateLimited,
+    #[error("转发邮箱服务暂不可用（HTTP {0}）")]
+    Service(u16),
+    #[error("转发邮箱请求失败（HTTP {0}）")]
+    Http(u16),
+    #[error("转发邮箱响应异常，请稍后重试")]
+    Response,
+}
+
+impl AliasFailure {
+    fn network(err: reqwest::Error) -> Self {
+        match (err.is_connect(), err.is_timeout()) {
+            (true, true) => Self::ConnectTimeout,
+            (_, true) => Self::Timeout,
+            (true, false) => Self::Connect,
+            _ => Self::Response,
+        }
+    }
+}
+
+pub async fn generate_alias_with_diagnostics(
+    token: &str,
+    report: impl FnOnce(AliasFailure),
+) -> Result<String, String> {
+    let clean_token = zeroize::Zeroizing::new(normalize_ddg_token(token)?);
     let client = ddg_http_client()?;
     crate::network::permit("https://quack.duckduckgo.com", crate::network::Purpose::Aliases)?;
-    let resp = client
+    let request = client
         .post("https://quack.duckduckgo.com/api/email/addresses")
-        .bearer_auth(clean_token.as_str())
+        .bearer_auth(clean_token.as_str());
+    // 创建别名可能已在服务端生效，超时后不能自动重发。
+    send_alias(request).await.map_err(|failure| {
+        report(failure);
+        failure.to_string()
+    })
+}
+
+async fn send_alias(request: reqwest::RequestBuilder) -> Result<String, AliasFailure> {
+    let resp = request
+        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .map_err(alias_network_error)?;
-
-    let status = resp.status();
-    match status.as_u16() {
-        401 | 403 => return Err("请求被拒绝，请在生成器检查 DDG 授权".into()),
-        429 => return Err("请求过于频繁，请稍后重试".into()),
-        500..=599 => return Err("DuckDuckGo 暂时不可用，请稍后重试".into()),
-        _ if !status.is_success() => return Err(format!("生成失败，请稍后重试（HTTP {}）", status.as_u16())),
-        _ => {}
+        .map_err(AliasFailure::network)?;
+    match resp.status().as_u16() {
+        200..=299 => {}
+        401 | 403 => return Err(AliasFailure::Unauthorized),
+        429 => return Err(AliasFailure::RateLimited),
+        code @ 500..=599 => return Err(AliasFailure::Service(code)),
+        code => return Err(AliasFailure::Http(code)),
     }
-    let json: serde_json::Value = resp.json().await.map_err(|_| "转发邮箱响应异常，请稍后重试")?;
+    let json: serde_json::Value = resp.json().await.map_err(AliasFailure::network)?;
 
     let address = json
         .get("address")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "DuckDuckGo 响应中缺少 address 字段".to_string())?;
+        .ok_or(AliasFailure::Response)?;
 
     if address.contains('@') {
         Ok(address.to_string())
@@ -454,6 +499,48 @@ pub async fn duckduckgo_verify_otp(username: &str, otp: &str) -> Result<(String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    async fn alias_response(status: u16, body: &'static str, delay: u64) -> Result<String, AliasFailure> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/alias", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0; 1024];
+            assert!(socket.read(&mut buf).unwrap() > 0);
+            write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+            std::thread::sleep(Duration::from_secs(delay));
+            let _ = socket.write_all(body.as_bytes());
+        });
+        let result = send_alias(ddg_http_client().unwrap().post(url)).await;
+        server.join().unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn alias_responses_are_classified_without_exposing_body() {
+        for (status, failure) in [
+            (401, AliasFailure::Unauthorized),
+            (403, AliasFailure::Unauthorized),
+            (429, AliasFailure::RateLimited),
+            (503, AliasFailure::Service(503)),
+            (400, AliasFailure::Http(400)),
+            (200, AliasFailure::Response),
+        ] {
+            assert_eq!(alias_response(status, "private", 0).await, Err(failure));
+        }
+        assert_eq!(alias_response(200, r#"{"address":"demo"}"#, 0).await.unwrap(), "demo@duck.com");
+    }
+
+    #[tokio::test]
+    #[ignore = "uses real network timeouts on loopback"]
+    async fn alias_slow_response_and_timeout() {
+        let body = r#"{"address":"demo"}"#;
+        let (slow, timeout) = tokio::join!(alias_response(200, body, 16), alias_response(200, body, 31));
+        assert_eq!(slow.unwrap(), "demo@duck.com");
+        assert_eq!(timeout, Err(AliasFailure::Timeout));
+    }
 
     #[test]
     fn generates_requested_length_and_strict_symbols() {

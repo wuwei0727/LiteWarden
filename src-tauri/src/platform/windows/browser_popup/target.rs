@@ -33,6 +33,33 @@ pub(super) enum Field {
     Totp,
 }
 
+// 有些浏览器只公开示例地址作为控件名称。只判断完整标签，不读取输入值。
+fn semantic_label(label: &str) -> &str {
+    let Some((local, domain)) = label.trim().split_once('@') else { return label };
+    if !local.is_empty() && local.chars().all(|c| c.is_alphanumeric() || ".+-_".contains(c))
+        && domain.contains('.') && domain.split('.').all(|part| {
+            !part.is_empty() && !part.starts_with('-') && !part.ends_with('-')
+                && part.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+    {
+        "email"
+    } else {
+        label
+    }
+}
+
+#[test]
+fn standalone_address_labels_are_email_fields() {
+    for label in ["name@example.com", "user+test@sub.example.org", " 名字@例子.测试 "] {
+        assert_eq!(semantic_label(label), "email");
+        assert_eq!(classify(false, semantic_label(label)), Some(Field::Username));
+    }
+    for label in ["@user", "user@host", "user@@a.test", "u@a..test", "OTP sent to a@b.test",
+        "搜索 a@b.test", "Confirm password", "Phone Number"] {
+        assert_eq!(semantic_label(label), label);
+    }
+}
+
 fn email_hint(hint: &str) -> bool {
     ["email", "e-mail", "邮箱", "电子邮件", "邮件地址"]
         .iter()
@@ -440,7 +467,10 @@ pub(super) fn classify_focus(field: &IUIAutomationElement) -> Classification {
         })
         .or_else(|error| {
             if error != RESET_CODE && (protected_field(field) || registration::revealed_candidate(field))
-                && otp::hint(&input_hint(field)) == otp::Hint::Other
+                && {
+                    let hint = input_hint(field);
+                    otp::hint(&hint) == otp::Hint::Other || registration::signup_field(&hint, true)
+                }
                 && registration::eligible(field)
             {
                 Ok(Field::Password)
@@ -508,12 +538,16 @@ fn field_with_hint(element: &IUIAutomationElement, known: Option<String>) -> Res
         }
         // Chrome 将带 datalist 的账号框公开为组合框。排除普通下拉框和非账号字段。
         if combo {
-            if !protected_field(element) && classify(false, &hint) == Some(Field::Username)
+            if !protected_field(element) && (classify(false, &hint) == Some(Field::Username)
+                || registration::signup_field(&hint, false))
                 && element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).is_ok()
             {
                 return Ok(Field::Username);
             }
             return Err("组合框不是可编辑账号框");
+        }
+        if !protected_field(element) && registration::signup_field(&hint, false) {
+            return Ok(Field::Username);
         }
         if !protected_field(element) && let Some(k) = identity_from_hint(element, &hint) {
             return Ok(match k {
@@ -562,12 +596,11 @@ fn semantic_hint(properties: &str) -> &str {
 
 fn input_hint(element: &IUIAutomationElement) -> String {
     unsafe {
+        let name = element.CurrentName().unwrap_or_default().to_string();
+        let label = element.CurrentLabeledBy().and_then(|l| l.CurrentName()).unwrap_or_default().to_string();
         format!(
             "{} {} {} {} {} {} {}",
-            element
-                .CurrentLabeledBy()
-                .and_then(|label| label.CurrentName())
-                .unwrap_or_default(),
+            semantic_label(&label),
             element.CurrentLocalizedControlType().unwrap_or_default(),
             semantic_hint(
                 &element
@@ -576,9 +609,9 @@ fn input_hint(element: &IUIAutomationElement) -> String {
                     .to_string()
                     .to_ascii_lowercase()
             ),
-            element.CurrentName().unwrap_or_default(),
+            semantic_label(&name),
             element.CurrentAutomationId().unwrap_or_default(),
-            element.CurrentHelpText().unwrap_or_default(),
+            semantic_label(&element.CurrentHelpText().unwrap_or_default().to_string()),
             element.CurrentAriaRole().unwrap_or_default()
         )
         .to_lowercase()
@@ -705,6 +738,104 @@ fn live_embedded_login() {
             return;
         }
         panic!("no visible password field for test host");
+    }
+}
+
+#[test]
+#[ignore = "只读检查指定窗口的注册表单，不读取输入内容"]
+fn live_signup_fields() {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let uia = crate::platform::windows::browser_url::automation().unwrap();
+        let hwnd = HWND(std::env::var("LW_TEST_HWND").unwrap().parse::<isize>().unwrap() as _);
+        let expected = std::env::var("LW_TEST_HOST").unwrap();
+        let root = uia.ElementFromHandle(hwnd).unwrap();
+        let cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0)).unwrap();
+        let fields = root.FindAll(TreeScope_Descendants, &cond).unwrap();
+        let mut seen = (false, false);
+        for i in 0..fields.Length().unwrap() {
+            let field = fields.GetElement(i).unwrap();
+            if field.CurrentIsOffscreen().unwrap().as_bool() { continue; }
+            let Some(docs) = documents(&uia, &root, &field) else { continue };
+            if !docs.first().and_then(document_url).is_some_and(|url| url.host_str() == Some(&expected)) { continue; }
+            let (page, input_page) = checked_document_pair(&docs, false).unwrap();
+            let bar = web_source(&uia, &root, &docs, &page).expect("unverified web source");
+            let classification = classify_focus(&field);
+            let kind = classification.resolved.unwrap();
+            let mut target = Target {
+                hwnd, root: root.clone(), page, input_page, kind, docs, bar,
+                rect: field.CurrentBoundingRectangle().unwrap(), field,
+                registration: None, codes: None, pair: None, paired_username: None, verified_pair: None,
+            };
+            if kind == Field::Username && identity_kind(&target.field) == Some(Kind::Phone) {
+                assert!(target.profile_contact(&uia, Kind::Phone));
+                target.kind = Field::Identity(Kind::Phone);
+                assert_eq!(target.signup_account(&uia), Some("phone"));
+                println!("registration phone");
+                continue;
+            }
+            match kind {
+                Field::Username => {
+                    assert!(target.signup_account(&uia).is_some());
+                    assert!(target.find_pair(&uia).is_err());
+                    println!("registration account");
+                    seen.0 = true;
+                }
+                Field::Password => {
+                    assert!(target.find_pair(&uia).is_err());
+                    assert!(target.detect_registration(&uia).unwrap().is_some());
+                    println!("registration password");
+                    seen.1 = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(seen, (true, true));
+    }
+}
+
+#[test]
+#[ignore = "仅在隔离的本地注册和重置测试页面写入虚构数据"]
+fn isolated_signup_password() {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let uia = crate::platform::windows::browser_url::automation().unwrap();
+        let hwnd = HWND(std::env::var("LW_TEST_HWND").unwrap().parse::<isize>().unwrap() as _);
+        let pid = uia.ElementFromHandle(hwnd).unwrap().CurrentProcessId().unwrap() as u32;
+        let target = Target::capture(
+            &uia, hwnd, pid, &mut Default::default(), std::iter::empty(), None, None,
+        ).unwrap();
+        assert_eq!(target.page, target.input_page);
+        let target = match target.page.as_str() {
+            "https://lw-second.test/enroll" => {
+                assert_eq!(target.signup_account(&uia), Some("email"));
+                assert!(target.pair.is_none());
+                target.checked_input(&uia, Field::Username).unwrap().write("demo@example.test").unwrap();
+                let edits = target.form_edits(&uia).unwrap();
+                let password = edits.iter().find(|e| protected_field(e)).unwrap();
+                assert!(target.same_documents(&uia, password));
+                password.SetFocus().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let next = Target::capture(
+                    &uia, hwnd, pid, &mut Default::default(), std::iter::empty(), None, None,
+                ).unwrap();
+                assert_eq!(next.page, target.page);
+                assert_eq!(next.input_page, target.input_page);
+                next
+            }
+            "https://lw-regression.test/enroll" => {
+                assert!(target.pair.is_none());
+                assert_eq!(target.bundle_kind(&uia).as_deref(), Some("single"));
+                target.start_bundle(&uia, "email", "demo@example.test", "").unwrap()
+            }
+            "https://lw-regression.test/reset-password" | "https://lw-second.test/reset-password" => target,
+            _ => panic!("unexpected fixture"),
+        };
+        assert!(target.check_login_pair(&target.field).is_err());
+        target.validate(&uia).unwrap();
+        target.registration_input(&uia, false).unwrap().write("demo-test").unwrap();
     }
 }
 

@@ -132,6 +132,25 @@ function formatCardExpiry(month?: string | null, year?: string | null): string |
   return y ? `${paddedMonth} / ${y}` : paddedMonth;
 }
 
+function buildCardExpiryCopyTargets(
+  month?: string | null,
+  year?: string | null,
+): { shortValue: string; fullValue: string | null } {
+  const m = month?.trim() ?? "";
+  const y = year?.trim() ?? "";
+  const paddedMonth = m ? m.padStart(2, "0") : "";
+  const shortYear = y.length === 4 ? y.slice(-2) : y;
+
+  const shortValue =
+    paddedMonth && shortYear
+      ? `${paddedMonth}/${shortYear}`
+      : paddedMonth || shortYear;
+  const fullValue =
+    paddedMonth && y && y !== shortYear ? `${paddedMonth}/${y}` : null;
+
+  return { shortValue, fullValue };
+}
+
 function formatFullIdentityName(identity: NonNullable<VaultCipher["identity"]>): string | null {
   const rawParts = [identity.firstName, identity.middleName, identity.lastName]
     .map((s) => s?.trim())
@@ -895,35 +914,57 @@ export function CipherDetail({
                 </div>
               )}
 
-              {formatCardExpiry(cipher.card.expMonth, cipher.card.expYear) && (
-                <div className="flex items-center justify-between gap-3 px-4 py-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[11px] font-medium text-fg-subtle">有效期</div>
-                    <div className="mt-0.5 font-mono text-sm text-fg select-text">
-                      {formatCardExpiry(cipher.card.expMonth, cipher.card.expYear)}
+              {formatCardExpiry(cipher.card.expMonth, cipher.card.expYear) && (() => {
+                const { shortValue, fullValue } = buildCardExpiryCopyTargets(
+                  cipher.card!.expMonth,
+                  cipher.card!.expYear,
+                );
+                return (
+                  <div className="flex items-center justify-between gap-3 px-4 py-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11px] font-medium text-fg-subtle">有效期</div>
+                      <div className="mt-0.5 font-mono text-sm text-fg select-text">
+                        {formatCardExpiry(cipher.card!.expMonth, cipher.card!.expYear)}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        title={`复制 ${shortValue}`}
+                        onClick={() =>
+                          triggerCopy("card-exp-short", shortValue, `有效期 (${shortValue})`, false)
+                        }
+                      >
+                        {copiedKey === "card-exp-short" ? (
+                          <Check className="h-3.5 w-3.5 text-success" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        复制 {shortValue}
+                      </Button>
+                      {fullValue && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          title={`复制完整格式 ${fullValue}`}
+                          className="text-fg-muted"
+                          onClick={() =>
+                            triggerCopy("card-exp-full", fullValue, `有效期 (${fullValue})`, false)
+                          }
+                        >
+                          {copiedKey === "card-exp-full" ? (
+                            <Check className="h-3.5 w-3.5 text-success" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          {fullValue}
+                        </Button>
+                      )}
                     </div>
                   </div>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() =>
-                      triggerCopy(
-                        "card-exp",
-                        `${(cipher.card!.expMonth ?? "").trim().padStart(2, "0")}/${(cipher.card!.expYear ?? "").trim()}`,
-                        "有效期",
-                        false,
-                      )
-                    }
-                  >
-                    {copiedKey === "card-exp" ? (
-                      <Check className="h-3.5 w-3.5 text-success" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                    复制
-                  </Button>
-                </div>
-              )}
+                );
+              })()}
 
               {cipher.card.code && (
                 <div className="flex items-center justify-between gap-3 px-4 py-3">

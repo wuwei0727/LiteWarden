@@ -132,7 +132,7 @@ use litewarden_core::matcher::{
 use litewarden_core::models::{CipherWriteInput, VaultCipher};
 use litewarden_core::passkey::PasskeySelfTestResult;
 use litewarden_core::password_gen::{
-    PassphraseOptions, PasswordOptions, PinOptions, duckduckgo_generate_alias,
+    PassphraseOptions, PasswordOptions, PinOptions, generate_alias_with_diagnostics,
     duckduckgo_request_otp, duckduckgo_verify_otp, generate_passphrase, generate_password,
     generate_pin, normalize_ddg_token,
 };
@@ -2413,7 +2413,9 @@ async fn duckduckgo_generate_alias_cmd(state: State<'_, AppState>) -> Result<Str
         let store = state.open_store()?;
         ddg_credentials::load(&store)?.ok_or("请先绑定 DuckDuckGo 账号")?
     };
-    duckduckgo_generate_alias(&token).await
+    generate_alias_with_diagnostics(&token, |failure| {
+        diagnostics::record(diagnostics::Event::AliasFailed(failure));
+    }).await
 }
 
 #[tauri::command]

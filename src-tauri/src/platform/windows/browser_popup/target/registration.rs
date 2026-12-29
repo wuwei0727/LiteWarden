@@ -29,11 +29,29 @@ fn signup(text: &str) -> bool {
             "signup",
             "createaccount",
             "createanaccount",
+            "createyouraccount",
             "注册",
+            "註冊",
+            "建立帳戶",
             "创建账户",
             "创建账号",
         ],
     )
+}
+
+pub(super) fn signup_field(text: &str, password: bool) -> bool {
+    let hint = compact(text);
+    signup(&hint) && !change(&hint) && !current(&hint) && !recovery(&hint)
+        && !has(&hint, &["code", "pin", "驗證碼", "验证码", "動態碼", "动态码"])
+        && otp::allows_registration(&hint)
+        && if password {
+            has(&hint, &["password", "密码", "密碼"]) || confirm(&hint)
+        } else {
+            // createAccount 是表单前缀，不能单凭其中的 account 就认定为账号框。
+            let role = hint.replace("createanaccount", "").replace("createaccount", "")
+                .replace("创建账号", "");
+            !role.contains("密碼") && account_type(&role).is_some()
+        }
 }
 
 // 只识别明确的共用入口，避免把注册页的“已有账号？登录”链接算成登录表单。
@@ -438,6 +456,15 @@ fn account_type(hint: &str) -> Option<&'static str> {
     }
 }
 
+fn registration_passwords(context: &str, edits: &[IUIAutomationElement]) -> bool {
+    let mut passwords = edits.iter().filter(|e| protected_field(e));
+    let Some(first) = passwords.next() else { return false };
+    let second = passwords.next();
+    passwords.next().is_none() && registration_hint(
+        context, &compact(&input_hint(first)), second.map(|e| compact(&input_hint(e))).as_deref(),
+    )
+}
+
 impl Target {
     pub(super) fn profile_contact(&self, uia: &IUIAutomation, k: Kind) -> bool {
         let edits = self.form_edits(uia).unwrap_or_default();
@@ -445,7 +472,7 @@ impl Target {
             .iter()
             .any(|e| identity_kind(e).is_some_and(|v| !matches!(v, Kind::Email | Kind::Phone)));
         let context = self.registration_context();
-        if k == Kind::Phone && (signup(&context) || profile) {
+        if k == Kind::Phone && (signup(&context) || profile || registration_passwords(&context, &edits)) {
             return true;
         }
         profile && !edits.iter().any(protected_field) && !signup(&context)
@@ -454,17 +481,20 @@ impl Target {
     pub(in super::super) fn signup_account(&self, uia: &IUIAutomation) -> Option<&'static str> {
         if self.kind == Field::Identity(Kind::Phone) {
             let context = self.registration_context();
-            return (signup(&context) && !recovery(&context) && !change(&context)).then_some("phone");
+            let register = signup(&context) || self.form_edits(uia)
+                .is_some_and(|edits| registration_passwords(&context, &edits));
+            return (register && !recovery(&context) && !change(&context)).then_some("phone");
         }
         if self.kind != Field::Username || protected_field(&self.field) {
             return None;
         }
-        let kind = account_type(&compact(&input_hint(&self.field)))?;
+        let hint = compact(&input_hint(&self.field));
+        let kind = account_type(&hint)?;
         let context = self.registration_context();
         if change(&context) || recovery(&context) {
             return None;
         }
-        if signup(&context) {
+        if signup(&context) || signup_field(&hint, false) {
             // 标题或路径可能只有注册字样。仅调整独立账号步骤，密码写入保护沿用原判定。
             let shared = shared_entry(&context) || self.docs.first().is_some_and(|doc| {
                 visible_text_matches(uia, doc, shared_entry).unwrap_or(false)
@@ -476,16 +506,7 @@ impl Target {
         }
         // 有些单页应用的地址和标题不含注册标记，检查同表单的新密码或确认框。
         let edits = self.form_edits(uia)?;
-        let passwords: Vec<_> = edits
-            .iter()
-            .filter(|e| protected_field(e))
-            .map(|e| compact(&input_hint(e)))
-            .collect();
-        match passwords.as_slice() {
-            [first] if registration_hint(&context, first, None) => Some(kind),
-            [first, second] if registration_hint(&context, first, Some(second)) => Some(kind),
-            _ => None,
-        }
+        registration_passwords(&context, &edits).then_some(kind)
     }
 
     pub(in super::super) fn same_registration_field(
@@ -1061,6 +1082,25 @@ mod tests {
             purpose("loginsignup", "password", None, true, false),
             Ok(Purpose::Register)
         );
+    }
+
+    #[test]
+    fn registration_markers_do_not_override_conflicting_field_roles() {
+        for hint in ["Signup-EmailField", "register_username", "注册邮箱", "create_account_email"] {
+            assert!(signup_field(hint, false), "{hint}");
+            assert!(!signup_field(hint, true), "{hint}");
+        }
+        for hint in ["Signup-PasswordField", "register-password", "注册密码", "註冊密碼"] {
+            assert!(signup_field(hint, true), "{hint}");
+            assert!(!signup_field(hint, false), "{hint}");
+            assert_eq!(purpose("", &compact(hint), None, true, false), Ok(Purpose::Register));
+        }
+        for hint in ["signup-email-code", "signup-email-otp", "signup-password-captcha",
+            "signup-current-password", "signup-password-reset", "signup-payment-email",
+            "signup-email-cvv", "注册邮箱验证码", "signup-password-2fa", "login password",
+            "createAccount-birthday", "createAccount-address"] {
+            assert!(!signup_field(hint, false) && !signup_field(hint, true), "{hint}");
+        }
     }
 
     #[test]

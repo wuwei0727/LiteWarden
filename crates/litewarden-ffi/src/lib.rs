@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::{
     Engine as _,
@@ -12,7 +13,7 @@ use litewarden_core::crypto::{
     derive_master_key, derive_master_password_hash, encrypt_string,
 };
 use litewarden_core::error::CoreError;
-use litewarden_core::matcher::extract_url_host_and_base;
+use url::Url;
 use litewarden_core::models::{
     CipherWriteInput, LoginOutcome, RawCipher, RawLogin, RawLoginUri, RawSyncResponse, VaultCard,
     VaultCipher, VaultField, VaultIdentity, VaultSnapshot, VaultUri,
@@ -365,9 +366,90 @@ pub fn ffi_generate_pin(opts: FfiPinOptions) -> String {
     })
 }
 
+fn android_web_url(raw: &str) -> Option<Url> {
+    let url = if raw.contains("://") {
+        Url::parse(raw)
+    } else {
+        Url::parse(&format!("https://{raw}"))
+    }.ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host()
+        && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
+
+fn android_match(
+    uri: &str, rule: Option<u8>, pkg: &str, web: bool, target: Option<&Url>,
+) -> (i32, &'static str) {
+    // Android 只提供主机信息，不能推断路径、前缀或正则匹配。
+    if !matches!(rule, None | Some(0 | 1 | 3)) {
+        return (0, "");
+    }
+    if !web {
+        return if !pkg.is_empty() && uri.trim_end_matches('/') == format!("androidapp://{pkg}") {
+            (1000, "应用包名")
+        } else {
+            (0, "")
+        };
+    }
+    if rule == Some(3) {
+        return (0, "");
+    }
+    let (Some(page), Some(saved)) = (target, android_web_url(uri)) else {
+        return (0, "");
+    };
+    let (Some(host), Some(other)) = (page.host_str(), saved.host_str()) else {
+        return (0, "");
+    };
+    if page.port() != saved.port() {
+        return (0, "");
+    }
+    if host == other {
+        return (900, "精确域名");
+    }
+    if rule == Some(0) && page.domain().is_some() && saved.domain().is_some()
+        && psl::domain_str(host).is_some_and(|base| psl::domain_str(other) == Some(base))
+    {
+        return (700, "主域名");
+    }
+    (0, "")
+}
+
+#[derive(Clone)]
+struct PendingLogin {
+    prelogin: litewarden_core::models::PreloginResponse,
+    server: String,
+    email: String,
+    device_id: String,
+}
+
+fn login_error(stage: &str, err: CoreError) -> FfiError {
+    match err {
+        CoreError::Network(e) => {
+            let reason = if e.is_timeout() {
+                "请求超时，请检查网络后重试"
+            } else if e.is_decode() || e.is_body() {
+                "服务器响应传输中断或解压失败，请检查网络后重试"
+            } else {
+                "无法连接服务器，请检查网络后重试"
+            };
+            FfiError::Network {
+                msg: format!("{stage}失败，{reason}"),
+            }
+        }
+        CoreError::Serialization(_) => FfiError::Network {
+            msg: format!("{stage}失败，服务器响应格式异常"),
+        },
+        CoreError::ApiError { status, .. } if status >= 500 => FfiError::Network {
+            msg: format!("{stage}失败（HTTP {status}），服务器异常，请稍后重试"),
+        },
+        other => other.into(),
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct MobileVaultEngine {
     db_path: PathBuf,
+    pending_login: Mutex<Option<PendingLogin>>,
+    login_sync_bytes: AtomicU64,
     runtime: tokio::runtime::Runtime,
     session: Mutex<Option<UnlockedSession>>,
 }
@@ -386,9 +468,15 @@ impl MobileVaultEngine {
             })?;
         Ok(Arc::new(Self {
             db_path: path,
+            pending_login: Mutex::new(None),
+            login_sync_bytes: AtomicU64::new(0),
             runtime,
             session: Mutex::new(None),
         }))
+    }
+
+    pub fn login_sync_bytes(&self) -> u64 {
+        self.login_sync_bytes.load(Ordering::Relaxed)
     }
 
     pub fn has_saved_account(&self) -> Result<bool, FfiError> {
@@ -432,9 +520,28 @@ impl MobileVaultEngine {
         two_factor_provider: Option<u8>,
         two_factor_token: Option<String>,
     ) -> Result<FfiLoginResult, FfiError> {
+        self.login_sync_bytes.store(0, Ordering::Relaxed);
         let endpoints = ServerEndpoints::from_input(&server_url)?;
         let client = BitwardenClient::new(endpoints.clone(), accept_invalid_certs)?;
-        let device_id = Uuid::new_v4().to_string();
+        let email = email.trim().to_lowercase();
+        let verifying = two_factor_provider.is_some()
+            && two_factor_token
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty());
+        // 验证码重试沿用发起挑战的设备，切换账号、服务端或重新登录时重新生成。
+        let previous = {
+            let mut pending = self.pending_login.lock().map_err(|_| FfiError::Internal {
+                msg: "登录状态锁异常".into(),
+            })?;
+            if !verifying
+                || !pending
+                    .as_ref()
+                    .is_some_and(|p| p.server == endpoints.base_url && p.email == email)
+            {
+                *pending = None;
+            }
+            pending.clone()
+        };
 
         enum AuthStep {
             TwoFactor(FfiTwoFactorChallenge),
@@ -448,7 +555,17 @@ impl MobileVaultEngine {
         }
 
         let step = self.runtime.block_on(async {
-            let prelogin = client.prelogin(&email).await?;
+            // 同一次两步验证只复用公开的派生参数和设备标识，不缓存主密码或验证码。
+            let (prelogin, device_id) = match previous {
+                Some(p) => (p.prelogin, p.device_id),
+                None => (
+                    client
+                        .prelogin(&email)
+                        .await
+                        .map_err(|e| login_error("预登录", e))?,
+                    Uuid::new_v4().to_string(),
+                ),
+            };
             let kdf = build_kdf_config(
                 prelogin.kdf,
                 prelogin.kdf_iterations,
@@ -466,9 +583,28 @@ impl MobileVaultEngine {
                     two_factor_provider,
                     two_factor_token.as_deref(),
                 )
-                .await?
-            {
+                .await
+                .map_err(|e| {
+                    login_error(
+                        if verifying {
+                            "两步验证"
+                        } else {
+                            "主密码登录"
+                        },
+                        e,
+                    )
+                })? {
                 LoginOutcome::TwoFactorRequired(c) => {
+                    let mut pending =
+                        self.pending_login.lock().map_err(|_| FfiError::Internal {
+                            msg: "登录状态锁异常".into(),
+                        })?;
+                    *pending = Some(PendingLogin {
+                        server: endpoints.base_url.clone(),
+                        email: email.clone(),
+                        device_id,
+                        prelogin,
+                    });
                     Ok::<_, FfiError>(AuthStep::TwoFactor(FfiTwoFactorChallenge {
                         providers: c.providers,
                         email_hint: c.email_hint,
@@ -476,15 +612,20 @@ impl MobileVaultEngine {
                     }))
                 }
                 LoginOutcome::Authenticated(token) => {
-                    let protected_key = token.key.clone().ok_or_else(|| FfiError::Auth {
-                        msg: "服务端未返回加密主密钥".into(),
-                    })?;
-                    let user_key = decrypt_user_key(&protected_key, &master_key)?;
-                    let raw_sync = client.sync(&token.access_token).await?;
-                    let raw_sync_json =
-                        serde_json::to_string(&raw_sync).map_err(|e| FfiError::Internal {
-                            msg: e.to_string(),
+                    let (raw_sync, raw_sync_json) = client
+                        .sync_with_progress(&token.access_token, |bytes| {
+                            self.login_sync_bytes.store(bytes as u64, Ordering::Relaxed);
+                        })
+                        .await
+                        .map_err(|e| login_error("登录后同步密码库", e))?;
+                    let protected_key = token
+                        .key
+                        .clone()
+                        .or_else(|| raw_sync.profile.key.clone())
+                        .ok_or_else(|| FfiError::Auth {
+                            msg: "服务端未返回加密主密钥".into(),
                         })?;
+                    let user_key = decrypt_user_key(&protected_key, &master_key)?;
                     let now_str = chrono::Utc::now().to_rfc3339();
                     let meta = StoredAccountMeta {
                         server_url: endpoints.base_url.clone(),
@@ -521,6 +662,9 @@ impl MobileVaultEngine {
                 raw_sync,
                 raw_sync_json,
             } => {
+                if let Ok(mut pending) = self.pending_login.lock() {
+                    *pending = None;
+                }
                 let snapshot = decrypt_sync_response(
                     &raw_sync,
                     &user_key,
@@ -555,6 +699,7 @@ impl MobileVaultEngine {
         master_password: String,
         accept_invalid_certs: bool,
     ) -> Result<FfiVaultSnapshot, FfiError> {
+        self.login_sync_bytes.store(0, Ordering::Relaxed);
         let endpoints = ServerEndpoints::from_input(&server_url)?;
         let client = BitwardenClient::new(endpoints.clone(), accept_invalid_certs)?;
         let device_id = Uuid::new_v4().to_string();
@@ -564,7 +709,12 @@ impl MobileVaultEngine {
                 let token = client
                     .login_with_api_key(&client_id, &client_secret, &device_id)
                     .await?;
-                let raw_sync = client.sync(&token.access_token).await?;
+                let (raw_sync, raw_sync_json) = client
+                    .sync_with_progress(&token.access_token, |bytes| {
+                        self.login_sync_bytes.store(bytes as u64, Ordering::Relaxed);
+                    })
+                    .await
+                    .map_err(|e| login_error("登录后同步密码库", e))?;
                 let email = raw_sync.profile.email.clone();
                 let prelogin = client.prelogin(&email).await?;
                 let kdf = build_kdf_config(
@@ -584,10 +734,6 @@ impl MobileVaultEngine {
                     })?;
                 let user_key = decrypt_user_key(&protected_key, &master_key)?;
                 let enc_secret = encrypt_string(client_secret.trim(), &user_key)?;
-                let raw_sync_json =
-                    serde_json::to_string(&raw_sync).map_err(|e| FfiError::Internal {
-                        msg: e.to_string(),
-                    })?;
                 let now_str = chrono::Utc::now().to_rfc3339();
                 let meta = StoredAccountMeta {
                     server_url: endpoints.base_url.clone(),
@@ -741,6 +887,9 @@ impl MobileVaultEngine {
     }
 
     pub fn lock(&self) {
+        if let Ok(mut pending) = self.pending_login.lock() {
+            *pending = None;
+        }
         if let Ok(mut guard) = self.session.lock() {
             *guard = None;
         }
@@ -869,42 +1018,11 @@ impl MobileVaultEngine {
             .get_usage_scores(pkg_str, web_str, is_browser)
             .unwrap_or_default();
 
-        let target_domain = web_domain
-            .as_deref()
-            .and_then(|d| {
-                let trimmed = d.trim();
-                if trimmed.is_empty() {
-                    None
-                } else if trimmed.contains("://") {
-                    extract_url_host_and_base(trimmed)
-                } else {
-                    extract_url_host_and_base(&format!("https://{trimmed}"))
-                }
-            });
-
-        let pkg_lower = package_name
-            .as_deref()
-            .map(|p| p.trim().to_ascii_lowercase())
-            .filter(|p| !p.is_empty());
-        let pkg_app_uri = pkg_lower
-            .as_ref()
-            .map(|p| format!("androidapp://{p}"));
-
-        let pkg_tokens: Vec<String> = pkg_lower
-            .as_deref()
-            .map(|p| {
-                p.split('.')
-                    .filter(|seg| {
-                        seg.len() >= 3
-                            && !matches!(
-                                *seg,
-                                "com" | "org" | "net" | "app" | "android" | "mobile" | "client"
-                            )
-                    })
-                    .map(|s| s.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let target = if is_browser {
+            android_web_url(web_str)
+        } else {
+            None
+        };
 
         let mut matched = Vec::new();
         for cipher in &ciphers {
@@ -914,40 +1032,13 @@ impl MobileVaultEngine {
             let mut best_score = 0i32;
             let mut reason = String::new();
 
-            for u in &cipher.uri_entries {
-                if u.match_type == Some(5) {
-                    continue; // Never match
-                }
-                let u_lower = u.uri.trim().to_ascii_lowercase();
-                if let Some(ref app_uri) = pkg_app_uri {
-                    if u_lower == *app_uri {
-                        best_score = best_score.max(1000);
-                        reason = "匹配 Android 应用包名".into();
-                        continue;
-                    }
-                }
-                if let Some((ref target_host, ref target_base)) = target_domain {
-                    if let Some((u_host, u_base)) = extract_url_host_and_base(&u.uri) {
-                        if u_host == *target_host {
-                            best_score = best_score.max(900);
-                            reason = format!("精确匹配域名 {target_host}");
-                        } else if u_base == *target_base {
-                            best_score = best_score.max(700);
-                            reason = format!("匹配主域名 {target_base}");
-                        }
-                    }
-                }
-            }
-
-            if best_score == 0 && !pkg_tokens.is_empty() {
-                let name_lower = cipher.name.to_ascii_lowercase();
-                let uris_joined = cipher.uris.join(" ").to_ascii_lowercase();
-                for token in &pkg_tokens {
-                    if name_lower.contains(token) || uris_joined.contains(token) {
-                        best_score = best_score.max(300);
-                        reason = format!("关联包名关键词 {token}");
-                        break;
-                    }
+            for entry in &cipher.uri_entries {
+                let (score, label) = android_match(
+                    entry.uri.trim(), entry.match_type, pkg_str, is_browser, target.as_ref(),
+                );
+                if score > best_score {
+                    best_score = score;
+                    reason = label.into();
                 }
             }
 
@@ -1335,9 +1426,16 @@ impl MobileVaultEngine {
         &self,
         request: impl std::future::Future<Output = Result<T, CoreError>>,
     ) -> Result<T, FfiError> {
-        // 限制单阶段总等待时间，避免网络超时后连续等待三轮。
+        self.wait_online_for(22, request)
+    }
+
+    fn wait_online_for<T>(
+        &self,
+        seconds: u64,
+        request: impl std::future::Future<Output = Result<T, CoreError>>,
+    ) -> Result<T, FfiError> {
         let result = self.runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(22), request).await
+            tokio::time::timeout(std::time::Duration::from_secs(seconds), request).await
         });
         match result {
             Err(_) => Err(FfiError::Network {
@@ -1359,14 +1457,16 @@ impl MobileVaultEngine {
     fn sync_session(&self, network: &Arc<SessionNetwork>) -> Result<FfiVaultSnapshot, FfiError> {
         let _sync = network.sync.lock().map_err(|_| session_error())?;
         let (key, token) = self.online_credentials(network)?;
-        let (raw, raw_json) = match self.wait_online(network.client.sync_with_json(&token)) {
+        // 全库下载允许慢速传输，不能套用普通接口的 22 秒总时限。
+        let download = |token: &str| self.wait_online_for(1800, network.client.sync_with_json(token));
+        let (raw, raw_json) = match download(&token) {
             Err(FfiError::Auth { .. }) => {
                 self.with_session(network, |s| {
                     s.access_token = None;
                     Ok(())
                 })?;
                 let (_, renewed) = self.online_credentials(network)?;
-                self.wait_online(network.client.sync_with_json(&renewed))?
+                download(&renewed)?
             }
             result => result?,
         };

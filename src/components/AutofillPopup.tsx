@@ -122,7 +122,7 @@ function SignupAccount({ data }: { data: Suggestions }) {
     {combo && <div className="shrink-0 space-y-1 border-t bg-primary-soft px-2 py-1.5 text-xs">
       <div className="flex gap-1">{cycle(primary, 0, email ? "邮箱" : "用户名")}
         {combo !== "single" && cycle(secondary, 1, email ? "用户名" : "邮箱")}</div>
-      <button disabled={busy || !first || second == null}
+      <button disabled={!first || second == null}
         onClick={() => invoke("popup_action", {id: data.id, action: "bundle", account: first, other: second})}
         className="w-full rounded-md bg-primary py-1.5 font-medium text-white disabled:opacity-50">
         填入{combo === "single" ? "账号" : "邮箱和用户名"}并生成密码</button>
@@ -134,7 +134,7 @@ function SignupAccount({ data }: { data: Suggestions }) {
           {busy ? <LoaderCircle className="size-4 shrink-0 animate-spin" /> : <MailPlus className="size-4 shrink-0" />}
           <span className="min-w-0 flex-1" aria-live="polite">
             <span className="block truncate font-medium" title={preview}>
-              {busy ? "正在申请转发邮箱…" : preview || (error ? "重新尝试" : "生成 DuckDuckGo 转发邮箱")}
+              {busy ? "正在申请转发邮箱…" : preview || (error ? "重试生成转发邮箱" : "生成 DuckDuckGo 转发邮箱")}
             </span>
             <span className={"block text-[10px] leading-3 " + (error ? "text-danger" : "text-fg-muted")}>
               {error || (preview ? (email ? "点击填入此地址" : "已选为组合邮箱，点击重新生成") : "隐藏真实邮箱，生成后可预览")}

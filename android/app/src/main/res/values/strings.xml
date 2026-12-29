@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">LiteWarden</string>
+    <string name="autofill_service_name">LiteWarden 自动填充</string>
+    <string name="accessibility_service_name">LiteWarden 辅助填充</string>
+    <string name="accessibility_service_description">记住最近的应用和窗口，以便从通知栏或磁贴选择账号。仅在你点击「填入」后读取原窗口控件并填写登录信息，不会自动提交。</string>
+    <string name="credential_provider_service_name">LiteWarden 密码与通行密钥</string>
+    <string name="quick_tile_label">LiteWarden 填充</string>
+</resources>

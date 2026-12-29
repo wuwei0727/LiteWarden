@@ -111,7 +111,23 @@ $ManifestRaw = [System.IO.File]::ReadAllText($ManifestPath, [System.Text.UTF8Enc
 if ($ManifestRaw -match '<Identity\b[^>]*\sVersion="(\d+\.\d+\.\d+)\.(\d+)"') {
   $CurBase = $Matches[1]
   $CurRev = [int]$Matches[2]
-  $NextRev = if ($Build) { if ($CurBase -eq $AppBaseVersion) { $CurRev + 1 } else { 0 } } else { if ($CurBase -eq $AppBaseVersion) { $CurRev } else { 0 } }
+  $NextRev = if ($CurBase -eq $AppBaseVersion) { $CurRev + [int]$Build.IsPresent } else { 0 }
+  # A fresh checkout can have an older manifest than the installed release.
+  # Only local installs should depend on this machine's package history.
+  if ($Install) {
+    $installed = Get-AppxPackage -Name 'com.litewarden.app' -ErrorAction Stop |
+      Where-Object Publisher -eq $Cert.Subject | Select-Object -First 1
+    if ($installed) {
+      $localVersion = [version]$installed.Version
+      if ([version]$localVersion.ToString(3) -gt [version]$AppBaseVersion) {
+        throw "Installed LiteWarden $localVersion is newer than $AppBaseVersion. Update the checkout before installing."
+      }
+      if ($localVersion.ToString(3) -eq $AppBaseVersion) {
+        $NextRev = [Math]::Max($NextRev, $localVersion.Revision + 1)
+      }
+    }
+  }
+  if ($NextRev -gt 65535) { throw 'MSIX revision exhausted. Increase the app version.' }
   $NextMsixVer = "$AppBaseVersion.$NextRev"
   $ManifestRaw = $ManifestRaw -replace '(?<=<Identity\b[^>]*\s)Version="\d+\.\d+\.\d+\.\d+"', "Version=`"$NextMsixVer`""
   [System.IO.File]::WriteAllText($ManifestPath, $ManifestRaw, [System.Text.UTF8Encoding]::new($false))
@@ -225,6 +241,20 @@ if ($Install) {
   $proc = Start-Process @params
   if ($proc.ExitCode -ne 0) { throw "Elevated MSIX install or migration failed ($($proc.ExitCode))" }
   Test-LiteWardenArtifacts
+
+  # Use the same packaged entry point as Setup, outside the elevated installer.
+  try {
+    $package = Get-AppxPackage -Name 'com.litewarden.app' -ErrorAction Stop |
+      Where-Object Publisher -eq $Cert.Subject | Select-Object -First 1
+    if (!$package -or $package.Status -ne 'Ok' -or $package.Version -ne $NextMsixVer) {
+      throw "Expected installed package $NextMsixVer is not ready."
+    }
+    $appId = $package.PackageFamilyName + '!LiteWardenApp'
+    Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList "shell:AppsFolder\$appId" -WindowStyle Hidden
+    Write-Host "Requested launch of LiteWarden $NextMsixVer" -ForegroundColor Green
+  } catch {
+    Write-Warning "LiteWarden installed, but could not launch. Open it from Start. $($_.Exception.Message)"
+  }
 }
 
 Write-Host ""

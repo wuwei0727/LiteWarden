@@ -10,6 +10,15 @@ pub(super) enum Hint {
 }
 
 pub(super) fn hint(text: &str) -> Hint {
+    classify_hint(text, false)
+}
+
+// 注册标记本身只排除动态码；校验注册字段时仍需检查所有其他冲突信号。
+pub(super) fn allows_registration(text: &str) -> bool {
+    classify_hint(text, true) == Hint::Other
+}
+
+fn classify_hint(text: &str, registration: bool) -> Hint {
     let s: String = text
         .to_lowercase()
         .chars()
@@ -44,11 +53,10 @@ pub(super) fn hint(text: &str) -> Hint {
         "两步验证",
         "二步验证",
     ]) || s.replace("forgotpassword", "").contains("otp");
-    if has(&[
+    if (!registration && has(&["注册", "註冊", "创建账号", "建立帳戶", "signup", "createaccount"])) || has(&[
         "captcha",
         "支付", "付款", "转账", "轉帳", "交易確認", "交易确认",
         "payment", "checkout", "transferconfirmation", "confirmtransaction",
-        "注册", "註冊", "创建账号", "建立帳戶", "signup", "createaccount",
         "修改密码", "修改密碼", "更改密碼", "更改密码", "changepassword",
         "recoverycode",
         "backupcode",

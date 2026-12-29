@@ -123,7 +123,9 @@ impl BitwardenClient {
 
         let builder = Client::builder();
         #[cfg(target_os = "android")]
-        let builder = builder.connect_timeout(std::time::Duration::from_secs(6));
+        let builder = builder
+            .connect_timeout(std::time::Duration::from_secs(6))
+            .read_timeout(std::time::Duration::from_secs(45));
         let http = builder
             .user_agent("LiteWarden/0.1.0")
             .default_headers(headers)
@@ -204,7 +206,12 @@ impl BitwardenClient {
         let url = format!("{}/accounts/prelogin", self.endpoints.identity_url);
         let body = serde_json::json!({ "email": email.trim().to_lowercase() });
         let resp = self
-            .send_with_retry(|| self.http.post(&url).json(&body))
+            .send_with_retry(|| {
+                self.http
+                    .post(&url)
+                    .header("Accept-Encoding", "identity")
+                    .json(&body)
+            })
             .await?;
 
         let status = resp.status();
@@ -216,7 +223,7 @@ impl BitwardenClient {
             });
         }
 
-        Ok(resp.json::<PreloginResponse>().await?)
+        Ok(serde_json::from_slice(&resp.bytes().await?)?)
     }
 
     /// 2. OAuth2 密码模式登录（自动识别 2FA 挑战）
@@ -256,13 +263,14 @@ impl BitwardenClient {
             .http
             .post(&url)
             .header("Auth-Email", auth_email_header)
+            .header("Accept-Encoding", "identity")
             .form(&form)
             .send_vault()
             .await?;
 
         let status = resp.status();
         Self::update_clock_offset_from_headers(resp.headers());
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = resp.text().await?;
 
         if status.is_success() {
             let token: TokenSuccessResponse = serde_json::from_str(&body_text)?;
@@ -391,22 +399,78 @@ impl BitwardenClient {
     }
 
     /// 移动端直接缓存已解析验证的密文响应，避免对全库重新序列化。
-    pub async fn sync_with_json(&self, access_token: &str) -> CoreResult<(RawSyncResponse, String)> {
+    pub async fn sync_with_json(
+        &self,
+        access_token: &str,
+    ) -> CoreResult<(RawSyncResponse, String)> {
+        self.sync_with_progress(access_token, |_| {}).await
+    }
+
+    pub async fn sync_with_progress(
+        &self,
+        access_token: &str,
+        progress: impl Fn(usize),
+    ) -> CoreResult<(RawSyncResponse, String)> {
         let url = format!("{}/sync", self.endpoints.api_url);
-        let resp = self
-            .send_with_retry(|| self.http.get(&url).bearer_auth(access_token))
-            .await?;
-
-        let status = resp.status();
-        let body_text = resp.text().await?;
-        if !status.is_success() {
-            return Err(CoreError::ApiError {
-                status: status.as_u16(),
-                message: body_text,
-            });
+        // Android 的弱网全量同步按每次读取限时，另留总时长上限防止无限等待。
+        let limit = if cfg!(target_os = "android") {
+            1800
+        } else {
+            90
+        };
+        let mut retry = false;
+        let mut uncompressed = false;
+        'download: loop {
+            progress(0);
+            let mut resp = self
+                .send_with_retry(|| {
+                    let req = self
+                        .http
+                        .get(&url)
+                        .bearer_auth(access_token)
+                        .timeout(std::time::Duration::from_secs(limit));
+                    if uncompressed {
+                        req.header("Accept-Encoding", "identity")
+                    } else {
+                        req
+                    }
+                })
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(CoreError::ApiError {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                });
+            }
+            let mut bytes = Vec::new();
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        bytes.extend_from_slice(&chunk);
+                        progress(bytes.len());
+                    }
+                    Ok(None) => break,
+                    Err(e) if !retry && (e.is_decode() || e.is_body() || e.is_timeout()) => {
+                        // 仅重试只读同步。超时保留压缩，解压失败改用原始响应。
+                        uncompressed = !e.is_timeout();
+                        retry = true;
+                        continue 'download;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let body = String::from_utf8(bytes)
+                .map_err(|_| CoreError::Validation("同步响应不是有效的 UTF-8".into()))?;
+            match serde_json::from_str(&body) {
+                Ok(sync) => return Ok((sync, body)),
+                Err(e) if !retry && e.is_eof() => {
+                    retry = true;
+                    uncompressed = true;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-
-        Ok((serde_json::from_str(&body_text)?, body_text))
     }
 
     /// 5. 新建个人条目（POST /api/ciphers）

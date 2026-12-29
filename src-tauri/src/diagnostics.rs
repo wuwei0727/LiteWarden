@@ -19,6 +19,7 @@ pub enum Event {
     FocusProbe,
     SuggestionsShown,
     FillRequested,
+    AliasFailed(litewarden_core::password_gen::AliasFailure),
     SyncRequested,
     VaultLocked,
 }
@@ -338,11 +339,13 @@ mod tests {
                 Event::SuggestionsShown
             });
         }
+        journal.push(Event::AliasFailed(litewarden_core::password_gen::AliasFailure::Timeout));
         journal.push(Event::Panic);
         let mut recovered = Journal::open(path.clone());
         let old = fs::read_to_string(&previous).unwrap();
         assert_eq!(old.lines().count(), 100);
         assert!(old.contains("Panic"));
+        assert!(old.contains("AliasFailed(Timeout)"));
         assert!(
             fs::read_to_string(&path)
                 .unwrap()

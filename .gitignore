@@ -27,3 +27,14 @@ packaging/win11-passkey/Assets/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Android build & signing secrets
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore.properties
+android/**/*.jks
+android/**/*.keystore
+*.apk
+*.aab
