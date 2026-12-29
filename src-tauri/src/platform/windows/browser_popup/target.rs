@@ -1,5 +1,6 @@
 pub(crate) mod quick;
 mod otp;
+mod metadata;
 use super::identity::Kind;
 mod registration;
 pub(super) const REVEAL_UNVERIFIED: &str = "明文登录框与原账号或密码框不一致";
@@ -428,6 +429,8 @@ fn identity_from_hint(element: &IUIAutomationElement, hint: &str) -> Option<Kind
     {
         return None;
     }
+    if hint.ends_with(" phone") { return Some(Kind::Phone); }
+    if hint.ends_with(" email") { return Some(Kind::Email); }
     unsafe {
         let name = element.CurrentName().unwrap_or_default().to_string();
         if !name.trim().is_empty() {
@@ -595,6 +598,15 @@ fn semantic_hint(properties: &str) -> &str {
 }
 
 fn input_hint(element: &IUIAutomationElement) -> String {
+    let mut hint = uia_hint(element);
+    if let Some(role) = metadata::supplement(element, &hint) {
+        hint.push(' ');
+        hint.push_str(role);
+    }
+    hint
+}
+
+fn uia_hint(element: &IUIAutomationElement) -> String {
     unsafe {
         let name = element.CurrentName().unwrap_or_default().to_string();
         let label = element.CurrentLabeledBy().and_then(|l| l.CurrentName()).unwrap_or_default().to_string();
