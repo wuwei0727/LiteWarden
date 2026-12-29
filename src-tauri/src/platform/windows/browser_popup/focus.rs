@@ -50,7 +50,11 @@ impl Job {
             crate::diagnostics::sample(crate::diagnostics::Event::FocusProbe);
         }
         let hit = self.point.and_then(|p| unsafe {
-            let e = uia.ElementFromPoint(p).ok()?;
+            let e = uia.ElementFromPoint(p).ok().filter(|e| {
+                e.CurrentControlType().ok() != Some(UIA_PaneControlTypeId)
+            }).or_else(|| {
+                target::bridge::at_point(uia, HWND(self.hwnd as _), p)
+            })?;
             (e.CurrentControlType().ok()? == UIA_EditControlTypeId
                 && e.CurrentHasKeyboardFocus().ok()?.as_bool())
             .then_some(e)
@@ -58,7 +62,7 @@ impl Job {
         let point_time = t.elapsed();
         let by_point = hit.is_some();
         let t = Instant::now();
-        let field = hit.or_else(|| unsafe { uia.GetFocusedElement().ok() });
+        let field = hit.or_else(|| target::bridge::focused(uia).ok());
         let elapsed = t.elapsed();
         if self.started.elapsed() >= Duration::from_millis(100)
             || self.point.is_some()

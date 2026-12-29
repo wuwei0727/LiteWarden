@@ -1,6 +1,7 @@
 pub(crate) mod quick;
 mod otp;
 mod metadata;
+pub(super) mod bridge;
 use super::identity::Kind;
 mod registration;
 pub(super) const REVEAL_UNVERIFIED: &str = "明文登录框与原账号或密码框不一致";
@@ -1461,7 +1462,7 @@ impl FilledInputs {
 
     pub fn is_current_input(&self, uia: &IUIAutomation) -> bool {
         self.still_in_window()
-            && unsafe { uia.GetFocusedElement() }.is_ok_and(|input| self.contains(uia, &input))
+            && bridge::focused(uia).is_ok_and(|input| self.contains(uia, &input))
     }
 
     fn contains(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> bool {
@@ -1518,7 +1519,9 @@ impl Target {
                     return None;
                 }
                 let root = uia.ElementFromHandle(hwnd).ok()?;
-                if !web_focus(uia, &root) && !(browser_surface(hwnd) && native_bar(uia, &root).is_some()) {
+                if !web_focus(uia, &root) && !(browser_surface(hwnd) && native_bar(uia, &root).is_some())
+                    && !bridge::root(uia, hwnd).is_some_and(|root| bridge::focused(uia).is_ok_and(|e| web_field(uia, &root, &e)))
+                {
                     return None;
                 }
             }
@@ -1547,7 +1550,7 @@ impl Target {
                 if is_target_elevated_above_self(pid) {
                     return Err("浏览器权限高于 LiteWarden");
                 }
-                let input = uia.GetFocusedElement().map_err(|_| "无法读取焦点控件")?;
+                let input = bridge::focused(uia).map_err(|_| "无法读取焦点控件")?;
                 let kind = classify_focus(&input);
                 (input, kind)
             };
@@ -1559,7 +1562,13 @@ impl Target {
             let root = uia
                 .ElementFromHandle(hwnd)
                 .map_err(|_| "无法读取浏览器窗口")?;
-            let mut docs = documents(uia, &root, &field).ok_or("登录框未关联到前台浏览器文档")?;
+            let (root, mut docs) = if let Some(docs) = documents(uia, &root, &field) {
+                (root, docs)
+            } else {
+                let root = bridge::root(uia, hwnd).ok_or("登录框未关联到前台浏览器文档")?;
+                let docs = documents(uia, &root, &field).ok_or("登录框未关联到前台浏览器文档")?;
+                (root, docs)
+            };
             let exe = query_process_image(pid).ok_or("无法确认窗口进程")?.0;
             let browser = is_browser_executable(&exe);
             let login_picker = browser && matches!(kind, Field::Username | Field::Password);
@@ -1714,7 +1723,7 @@ impl Target {
             && self.validate_source().is_ok()
             && self.pair.as_ref().is_some_and(|password| {
                 protected_field(password)
-                    && unsafe { uia.GetFocusedElement() }.is_ok_and(|f| same(uia, &f, password))
+                    && bridge::focused(uia).is_ok_and(|f| same(uia, &f, password))
                     && self.same_documents(uia, password)
             })
     }
@@ -2017,7 +2026,7 @@ impl Target {
             if !edited {
                 return Pending;
             }
-            let focus = uia.GetFocusedElement().ok();
+            let focus = bridge::focused(uia).ok();
             let mut chain = focus.as_ref()
                 .and_then(|field| documents(uia, &root, field)).unwrap_or_default();
             // 浏览器原生提示可能遮住文档。只识别同一窗口内、网页文档之外的子窗口。
@@ -2196,7 +2205,7 @@ impl Target {
             if self.field.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool()) {
                 return Ok(None);
             }
-            let Ok(focus) = uia.GetFocusedElement() else {
+            let Ok(focus) = bridge::focused(uia) else {
                 return if probe::scanning() { Err("输入焦点已变化") } else { Ok(Some(0)) };
             };
             if same(uia, &focus, &self.field) {
@@ -2220,7 +2229,7 @@ impl Target {
             other => return other,
         }
         self.validate_page()?;
-        let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| "无法确认输入焦点")?;
+        let focus = bridge::focused(uia).map_err(|_| "无法确认输入焦点")?;
         if same(uia, &focus, &self.field) {
             return self.validate(uia);
         }
@@ -2256,7 +2265,7 @@ impl Target {
             other => return other,
         }
         self.validate_page()?;
-        let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| "无法确认输入焦点")?;
+        let focus = bridge::focused(uia).map_err(|_| "无法确认输入焦点")?;
         let kind = unsafe { focus.CurrentControlType() }.map_err(|_| "无法确认焦点类型")?;
         crate::diag_log::debug("browser-popup", &format!("点选登录条目时复核焦点，控件类型={}", kind.0));
         if same(uia, &focus, &self.field) {
@@ -2278,7 +2287,7 @@ impl Target {
         {
             return Err("原登录框已变化");
         }
-        let current = unsafe { uia.GetFocusedElement() }.map_err(|_| "无法确认输入焦点")?;
+        let current = bridge::focused(uia).map_err(|_| "无法确认输入焦点")?;
         if !same(uia, expected, &current) {
             return self.validate(uia);
         }
@@ -2325,13 +2334,13 @@ impl Target {
             if GetForegroundWindow() != self.hwnd {
                 return Err("前台窗口已变化");
             }
-            uia.GetFocusedElement().map_err(|_| "无法确认输入焦点")
+            bridge::focused(uia).map_err(|_| "无法确认输入焦点")
         })?;
         self.validate_page()?;
         if !self.same_documents(uia, &self.field) { return Err("输入框文档已切换"); }
         self.accepts_focus(uia, written_account, || unsafe {
             if GetForegroundWindow() != self.hwnd { return Err("前台窗口已变化"); }
-            uia.GetFocusedElement().map_err(|_| "无法确认输入焦点")
+            bridge::focused(uia).map_err(|_| "无法确认输入焦点")
         })
     }
 
@@ -2384,7 +2393,7 @@ impl Target {
             return Err("原控件位置变化过大");
         }
         if unsafe { GetForegroundWindow() } != self.hwnd
-            || !unsafe { uia.GetFocusedElement() }.is_ok_and(|f| same(uia, &self.field, &f))
+            || !bridge::focused(uia).is_ok_and(|f| same(uia, &self.field, &f))
         {
             return Err("原输入框未恢复焦点");
         }
@@ -2522,7 +2531,7 @@ impl Target {
             for i in 0..attempts {
                 if i > 0 { std::thread::sleep(std::time::Duration::from_millis(30)); }
                 if unsafe { GetForegroundWindow() } != self.hwnd { return Err("身份填充窗口已变化"); }
-                if unsafe { uia.GetFocusedElement() }.is_ok_and(|focus| same(uia, &self.field, &focus) || same(uia, last, &focus)) {
+                if bridge::focused(uia).is_ok_and(|focus| same(uia, &self.field, &focus) || same(uia, last, &focus)) {
                     focused = true;
                     break;
                 }

@@ -209,6 +209,12 @@ pub(super) fn handle_key(key: u32, message: u32) -> bool {
         return true;
     }
     if released {
+        if key == VK_TAB.0 as u32 && message == WM_KEYUP {
+            let hwnd = unsafe { GetForegroundWindow() };
+            if target::browser_surface(hwnd) {
+                focus::wake(hwnd, None);
+            }
+        }
         return key != 0
             && SWALLOWED
                 .compare_exchange(key, 0, Ordering::Relaxed, Ordering::Relaxed)

@@ -700,7 +700,7 @@ impl Target {
             return Err("前台窗口变化");
         }
         self.validate_source()?;
-        let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| "焦点不可读")?;
+        let focus = bridge::focused(uia).map_err(|_| "焦点不可读")?;
         if !self.same_documents(uia, &focus) || probe_kind(&focus) != Ok(Field::Totp) {
             return Err("焦点已离开动态码组");
         }
@@ -759,7 +759,7 @@ impl Target {
         let count = actual.items.len();
         // 单一输入框（包括视觉分格）一次写入完整值。独立分格从已确认的前缀之后开始。
         for i in start..count {
-            let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| ("焦点读取失败", i))?;
+            let focus = bridge::focused(uia).map_err(|_| ("焦点读取失败", i))?;
             if !actual.items.iter().any(|x| same(uia, x, &focus))
                 || unsafe { actual.items[i].CurrentBoundingRectangle().ok() }
                     != Some(expected.rects[i])
@@ -786,7 +786,7 @@ impl Target {
             }
             let writer = WritableInput::for_element(e).ok_or(("控件不可写", i))?;
             self.validate_source().map_err(|r| (r, i))?;
-            let focus = unsafe { uia.GetFocusedElement() }.map_err(|_| ("写入前焦点不可读", i))?;
+            let focus = bridge::focused(uia).map_err(|_| ("写入前焦点不可读", i))?;
             if unsafe { GetForegroundWindow() } != self.hwnd
                 || !actual.items.iter().any(|x| same(uia, x, &focus))
             {

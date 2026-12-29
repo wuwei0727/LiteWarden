@@ -165,7 +165,7 @@ impl PasswordReceipt {
         {
             return Err("控件已失效，停止补填");
         }
-        new.field = unsafe { uia.GetFocusedElement() }.map_err(|_| "焦点不可读")?;
+        new.field = bridge::focused(uia).map_err(|_| "焦点不可读")?;
         if !protected_field(&new.field) || !new.same_documents(uia, &new.field) {
             return Err("新框未通过文档或类型核验");
         }

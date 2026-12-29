@@ -4,8 +4,6 @@ use super::*;
 #[test]
 #[ignore = "公开分步登录练习站或回环 Keycloak，要求 LW_TEST_HWND、LW_FLOW_SITE 和隔离 Chrome"]
 fn browser_split_login() {
-    use litewarden_core::{crypto::SymmetricKey, store::StoredAccountMeta};
-    use serde_json::json;
     use windows::Win32::System::Com::*;
     let hwnd = HWND(
         std::env::var("LW_TEST_HWND")
@@ -13,15 +11,6 @@ fn browser_split_login() {
             .parse::<isize>()
             .unwrap() as _,
     );
-    let root = std::env::temp_dir().join(format!("lw-flow-{}", Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
-    struct TestDir(std::path::PathBuf);
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _dir = TestDir(root.clone());
     let local = std::env::var("LW_FLOW_SITE").as_deref() == Ok("local");
     let (origin, user, password) = if local {
         (
@@ -36,36 +25,7 @@ fn browser_split_login() {
             std::env::var("LW_DEMO_PASSWORD").unwrap(),
         )
     };
-    let meta: StoredAccountMeta = serde_json::from_value(json!({
-        "serverUrl":"https://example.test", "email":"test@example.test", "deviceId":"test",
-        "kdf":0,"kdfIterations":1,"protectedKey":"test","acceptInvalidCerts":false
-    }))
-    .unwrap();
-    let snapshot = serde_json::from_value(json!({
-        "profile":{"id":"test","email":"test@example.test","serverUrl":"https://example.test","organizationCount":0},
-        "folders":[], "ciphers":[{"id":"flow","name":"flow","username":user,"password":password,
-            "cipherType":1,"deleted":false,"favorite":false,"hasTotp":local,"totpSecret":"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
-            "uris":[origin],"desktopRules":[],"passkeys":[],"fields":[]}]
-    })).unwrap();
-    let state = AppState::new(root.join("test.db"));
-    *state.session.try_lock().unwrap() = Some(UnlockedSession {
-        session_id: Uuid::new_v4(),
-        signup_prefs: Default::default(),
-        signup_flow: None,
-        registrations: vec![],
-        draft_status: Default::default(),
-        meta,
-        user_key: SymmetricKey::from_bytes(&[1; 64]).unwrap(),
-        access_token: None,
-        snapshot,
-    });
-    let mut ctx = tauri::generate_context!();
-    ctx.config_mut().app.windows.clear();
-    let app = tauri::Builder::default()
-        .any_thread()
-        .manage(state)
-        .build(ctx)
-        .unwrap();
+    let (app, _dir) = isolated_app(origin, user, password.clone(), local);
     let state = app.state::<AppState>();
     let uia = unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
@@ -184,4 +144,139 @@ fn browser_split_login() {
         .write_code(&uia, code, true, 0, deadline(*remaining))
         .unwrap();
     eprintln!("动态码已续填");
+}
+
+fn isolated_app(
+    origin: &str,
+    user: &str,
+    password: String,
+    local: bool,
+) -> (tauri::App, impl Drop) {
+    use litewarden_core::{crypto::SymmetricKey, store::StoredAccountMeta};
+    use serde_json::json;
+    let root = std::env::temp_dir().join(format!("lw-flow-{}", Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    struct TestDir(std::path::PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _dir = TestDir(root.clone());
+    let meta: StoredAccountMeta = serde_json::from_value(json!({
+        "serverUrl":"https://example.test", "email":"test@example.test", "deviceId":"test",
+        "kdf":0,"kdfIterations":1,"protectedKey":"test","acceptInvalidCerts":false
+    }))
+    .unwrap();
+    let snapshot = serde_json::from_value(json!({
+        "profile":{"id":"test","email":"test@example.test","serverUrl":"https://example.test","organizationCount":0},
+        "folders":[], "ciphers":[{"id":"flow","name":"flow","username":user,"password":password,
+            "cipherType":1,"deleted":false,"favorite":false,"hasTotp":local,"totpSecret":"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            "uris":[origin],"desktopRules":[],"passkeys":[],"fields":[]}]
+    })).unwrap();
+    let state = AppState::new(root.join("test.db"));
+    *state.session.try_lock().unwrap() = Some(UnlockedSession {
+        session_id: Uuid::new_v4(),
+        signup_prefs: Default::default(),
+        signup_flow: None,
+        registrations: vec![],
+        draft_status: Default::default(),
+        meta,
+        user_key: SymmetricKey::from_bytes(&[1; 64]).unwrap(),
+        access_token: None,
+        snapshot,
+    });
+    let mut ctx = tauri::generate_context!();
+    ctx.config_mut().app.windows.clear();
+    let app = tauri::Builder::default()
+        .any_thread()
+        .manage(state)
+        .build(ctx)
+        .unwrap();
+    (app, _dir)
+}
+
+#[test]
+#[ignore = "仅独立前台 HTTPS 测试页，构造候选并复核，不写入"]
+fn live_accessible_popup() {
+    let hwnd = HWND(
+        std::env::var("LW_TEST_HWND")
+            .unwrap()
+            .parse::<isize>()
+            .unwrap() as _,
+    );
+    let origin = std::env::var("LW_TEST_ORIGIN").unwrap();
+    let (app, _dir) = isolated_app(&origin, "demo@example.test", "dummy".to_owned(), false);
+    unsafe {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        )
+        .ok()
+        .unwrap();
+    }
+    let uia = crate::platform::windows::browser_url::automation().unwrap();
+    let mut reader = focus::Reader::new();
+    for id in 1..=3 {
+        let start = Instant::now();
+        let (active, pid) = Target::browser_window(&uia).expect("window");
+        assert_eq!(active, hwnd);
+        let window = start.elapsed();
+        let mut retries = 0;
+        let focused = loop {
+            if let Some(r) = reader.poll(hwnd, pid) {
+                if matches!(r, Err(focus::BUSY)) {
+                    let delay =
+                        probe_retry(focus::BUSY, retries).expect("focus workers unavailable");
+                    retries += 1;
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                break r.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let read = start.elapsed();
+        // 模拟后续点击同一位置，覆盖键盘和点击两种探测路径。
+        let rect = unsafe { focused.0.CurrentBoundingRectangle().unwrap() };
+        probe::track(hwnd, &focused.0);
+        let mut trace = Attempt::default();
+        trace.focused = Some(focused);
+        let budget = probe::Budget::begin(&uia, start);
+        let result = Popup::new(
+            app.handle(),
+            &uia,
+            id,
+            hwnd,
+            pid,
+            &mut trace,
+            &[],
+            None,
+            None,
+            &[],
+            None,
+            |_| {},
+        );
+        drop(budget);
+        eprintln!(
+            "window={window:?} focus={read:?} popup={:?} {}",
+            start.elapsed(),
+            trace.timings
+        );
+        let p = result.unwrap();
+        assert_eq!(p.target.page.origin().ascii_serialization(), origin);
+        assert_eq!(p.target.page, p.target.input_page);
+        assert_eq!(p.data.mode, std::env::var("LW_TEST_MODE").unwrap());
+        assert!(!p.data.rows.is_empty());
+        p.prepare_click(&app.state::<AppState>(), &uia).unwrap();
+        p.target.validate(&uia).unwrap();
+        eprintln!("validated {}", p.data.mode);
+        focus::wake(
+            hwnd,
+            Some(windows::Win32::Foundation::POINT {
+                x: rect.left.midpoint(rect.right),
+                y: rect.top.midpoint(rect.bottom),
+            }),
+        );
+    }
 }

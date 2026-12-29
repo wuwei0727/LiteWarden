@@ -540,7 +540,7 @@ impl Target {
         &mut self,
         uia: &IUIAutomation,
     ) -> Option<()> {
-        let focused = unsafe { uia.GetFocusedElement().ok()? };
+        let focused = bridge::focused(uia).ok()?;
         let r = self.registration.as_ref()?;
         if !same(uia, &focused, &r.first)
             && !r.confirm.as_ref().is_some_and(|c| same(uia, &focused, c))
@@ -908,7 +908,7 @@ impl Target {
             if unsafe { GetForegroundWindow() } != self.hwnd {
                 return Err("前台窗口已变化");
             }
-            let Ok(focus) = (unsafe { uia.GetFocusedElement() }) else {
+            let Ok(focus) = bridge::focused(uia) else {
                 continue;
             };
             if !self.same_documents(uia, &focus) {
@@ -1403,7 +1403,7 @@ impl Target {
             if unsafe { GetForegroundWindow() } != self.hwnd || self.validate_source().is_err() {
                 return false;
             }
-            unsafe { uia.GetFocusedElement() }.is_ok_and(|focused| {
+            bridge::focused(uia).is_ok_and(|focused| {
                 accounts.iter().any(|(_, e)| same(uia, &focused, e))
                     && self.same_documents(uia, &focused)
                     && form(uia, &focused).is_some_and(|f| same(uia, &scope, &f))

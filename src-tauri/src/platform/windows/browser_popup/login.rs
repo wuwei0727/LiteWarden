@@ -315,7 +315,7 @@ impl Login {
         if self.id != id || (self.edited && self.draft.draft_id.is_none()) {
             return;
         }
-        if unsafe { self.uia.GetFocusedElement() }
+        if target::bridge::focused(&self.uia)
             .is_ok_and(|e| target::same(&self.uia, &e, target.login_field()))
         {
             if self.draft.discard_edit() {

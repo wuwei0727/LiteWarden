@@ -160,11 +160,10 @@ pub(super) fn supplement(e: &IUIAutomationElement, hint: &str) -> Option<&'stati
             || !e.CurrentHasKeyboardFocus().ok()?.as_bool()
             || e.CurrentIsPassword().ok()?.as_bool()
             || e.CurrentIsOffscreen().ok()?.as_bool()
-            || !e
+            || !(e
                 .CurrentFrameworkId()
-                .ok()?
-                .to_string()
-                .eq_ignore_ascii_case("chrome")
+                .is_ok_and(|v| v.to_string().eq_ignore_ascii_case("chrome"))
+                || browser_surface(GetForegroundWindow()))
             || Kind::detect(&e.CurrentName().ok()?.to_string()).is_some()
             || protected_field(e)
         {
