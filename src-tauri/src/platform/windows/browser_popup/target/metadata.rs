@@ -54,7 +54,7 @@ fn service<T: Interface>(provider: &IServiceProvider) -> Option<T> {
     }
 }
 
-fn ia_type(provider: &IServiceProvider) -> Option<String> {
+fn ia_type(provider: &IServiceProvider) -> Option<(String, Option<&'static str>)> {
     let obj = service::<Ia2>(provider)?;
     let mut data = BSTR::new();
     unsafe {
@@ -74,7 +74,17 @@ fn ia_type(provider: &IServiceProvider) -> Option<String> {
     if attr("tag:")? != "input" {
         return None;
     }
-    Some(attr("text-input-type:")?.to_ascii_lowercase())
+    let role = attr("autocomplete:").and_then(autocomplete_role);
+    Some((attr("text-input-type:")?.to_ascii_lowercase(), role))
+}
+
+// 只解释 HTML 字段用途，不把 autocomplete=list/both 等 ARIA 行为当成登录信息。
+pub(super) fn autocomplete_role(value: &str) -> Option<&'static str> {
+    let mut tokens = value.split_ascii_whitespace().rev();
+    let last = tokens.next()?;
+    let token = if last.eq_ignore_ascii_case("webauthn") { tokens.next()? } else { last };
+    ["username", "email", "tel", "one-time-code", "current-password", "new-password"]
+        .into_iter().find(|s| token.eq_ignore_ascii_case(s))
 }
 
 // DOM 批量接口由浏览器分配 BSTR。只使用字段用途信息，不传出原始属性。
@@ -103,6 +113,9 @@ fn dom_role(provider: &IServiceProvider, input_type: &str) -> Option<&'static st
             .position(|k| k == key)
             .map(|i| values[i].to_string().to_ascii_lowercase())
     };
+    if let Some(role) = get("autocomplete").as_deref().and_then(autocomplete_role) {
+        return Some(role);
+    }
     let name = get("name").unwrap_or_default();
     if get("type").is_some_and(|t| t != input_type)
         || unrelated_input(&name)
@@ -135,37 +148,15 @@ fn name_role(name: &str) -> Option<&'static str> {
 }
 
 pub(super) fn supplement(e: &IUIAutomationElement, hint: &str) -> Option<&'static str> {
-    if classify(false, hint).is_some()
-        || unrelated_input(hint)
-        || otp::hint(hint) != otp::Hint::Other
-        || registration::reset_code(hint)
-        || [
-            "password",
-            "密码",
-            "密碼",
-            "confirm",
-            "code",
-            "验证码",
-            "驗證碼",
-            "pin",
-        ]
-        .iter()
-        .any(|s| hint.contains(s))
-    {
-        return None;
-    }
     probe::check().ok()?;
     unsafe {
         if e.CurrentControlType().ok()? != UIA_EditControlTypeId
             || !e.CurrentHasKeyboardFocus().ok()?.as_bool()
-            || e.CurrentIsPassword().ok()?.as_bool()
             || e.CurrentIsOffscreen().ok()?.as_bool()
             || !(e
                 .CurrentFrameworkId()
                 .is_ok_and(|v| v.to_string().eq_ignore_ascii_case("chrome"))
                 || browser_surface(GetForegroundWindow()))
-            || Kind::detect(&e.CurrentName().ok()?.to_string()).is_some()
-            || protected_field(e)
         {
             return None;
         }
@@ -190,11 +181,12 @@ pub(super) fn supplement(e: &IUIAutomationElement, hint: &str) -> Option<&'stati
         let mut child = VARIANT::default();
         AccessibleObjectFromPoint(pt, &mut acc, &mut child).ok()?;
         let acc = acc?;
+        let protected = protected_field(e);
         if i32::try_from(&child).ok()? != 0
             || u32::try_from(&acc.get_accRole(&child).ok()?).ok()? != ROLE_SYSTEM_TEXT
             || u32::try_from(&acc.get_accState(&child).ok()?).ok()?
                 & (STATE_SYSTEM_PROTECTED | STATE_SYSTEM_FOCUSED)
-                != STATE_SYSTEM_FOCUSED
+                != (STATE_SYSTEM_FOCUSED | if protected { STATE_SYSTEM_PROTECTED } else { 0 })
             || acc.get_accName(&child).ok()? != e.CurrentName().ok()?
         {
             return None;
@@ -213,13 +205,21 @@ pub(super) fn supplement(e: &IUIAutomationElement, hint: &str) -> Option<&'stati
             return None;
         }
         let provider = acc.cast::<IServiceProvider>().ok()?;
-        let role = match ia_type(&provider)?.as_str() {
-            "search" => "search",
-            t @ ("text" | "email" | "tel") if !otp::possible_digit(e, hint) => {
-                dom_role(&provider, t)?
-            }
+        let (input_type, purpose) = ia_type(&provider)?;
+        // 受保护控件只查 IA2 类型，永远不枚举其 DOM 属性。
+        let role = match (protected, input_type.as_str(), purpose) {
+            (true, "password", Some(role @ ("new-password" | "current-password"))) => role,
+            (false, "search", _) => "search",
+            (false, "text" | "email" | "tel" | "number", Some(role)) => role,
+            (false, t @ ("text" | "email" | "tel" | "number"), None) => dom_role(&provider, t)?,
             _ => return None,
         };
+        if !matches!(role, "new-password" | "current-password" | "one-time-code" | "search")
+            && (unrelated_input(hint) || registration::reset_code(hint)
+                || otp::hint(hint) != otp::Hint::Other || otp::possible_digit(e, hint)
+                || Kind::detect(&e.CurrentName().ok()?.to_string()).is_some()
+                || ["password", "密码", "密碼", "confirm", "code", "pin"].iter().any(|s| hint.contains(s)))
+        { return None; }
         (GetForegroundWindow() == hwnd
             && e.CurrentHasKeyboardFocus().ok()?.as_bool()
             && e.CurrentBoundingRectangle().ok()? == rect)
@@ -229,6 +229,56 @@ pub(super) fn supplement(e: &IUIAutomationElement, hint: &str) -> Option<&'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "仅在指定的独立浏览器前台窗口测试公开 HTTPS 表单，不写入或提交"]
+    fn public_form_fields() {
+        use windows::Win32::System::Com::*;
+        let pid: u32 = std::env::var("LW_PUBLIC_PID").unwrap().parse().unwrap();
+        let origin = std::env::var("LW_PUBLIC_ORIGIN").unwrap();
+        let expected = std::env::var("LW_PUBLIC_FIELDS").unwrap();
+        assert!(origin.starts_with("https://"));
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let uia = crate::platform::windows::browser_url::automation().unwrap();
+            let (hwnd, actual) = Target::browser_window(&uia).expect("browser foreground");
+            assert_eq!(pid, actual);
+            let root = uia.ElementFromHandle(hwnd).unwrap();
+            let docs = controls(&uia, &root, UIA_DocumentControlTypeId).unwrap();
+            let doc = docs.iter().find(|d| d.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool())
+                && document_url(d).is_some_and(|u| u.origin().ascii_serialization() == origin))
+                .expect("expected document");
+            let fields = controls(&uia, doc, UIA_EditControlTypeId).unwrap();
+            let mut seen = Vec::new();
+            for e in fields {
+                assert_eq!(GetForegroundWindow(), hwnd);
+                if e.CurrentIsOffscreen().unwrap().as_bool() || !e.CurrentIsEnabled().unwrap().as_bool()
+                    || !e.CurrentIsKeyboardFocusable().unwrap().as_bool() { continue; }
+                assert!(document_url(doc).is_some_and(|u| u.origin().ascii_serialization() == origin));
+                e.SetFocus().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                assert!(e.CurrentHasKeyboardFocus().unwrap().as_bool());
+                let start = std::time::Instant::now();
+                let result = Target::capture(&uia, hwnd, pid, &mut Default::default(),
+                    std::iter::empty(), [], None);
+                let elapsed = start.elapsed().as_millis();
+                match result {
+                    Ok(t) => {
+                        assert_eq!(t.input_page.origin().ascii_serialization(), origin);
+                        t.validate_source().unwrap();
+                        let role = if t.registration.is_some() { "Registration".to_string() }
+                            else { format!("{:?}", t.kind) };
+                        println!("field={role} capture={elapsed}ms pair={}", t.pair.is_some());
+                        seen.push(role);
+                    }
+                    Err(reason) => println!("rejected={reason} capture={elapsed}ms"),
+                }
+            }
+            for role in expected.split(',') {
+                assert!(seen.iter().any(|s| s == role), "missing {role}");
+            }
+        }
+    }
 
     #[test]
     fn only_explicit_account_names_are_accepted() {

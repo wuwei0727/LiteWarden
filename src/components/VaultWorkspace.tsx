@@ -1,3 +1,4 @@
+import { isDatabase, databaseType, databaseSearch } from "@/lib/databaseEntry";
 import { useVaultActions } from "./VaultActions";
 import { titleScore, usePronunciation } from "@/lib/vaultSearch";
 import { invoke } from "@tauri-apps/api/core";
@@ -10,6 +11,7 @@ import {
   CheckCircle2,
   Copy,
   CreditCard,
+  Database,
   FileText,
   Fingerprint,
   Folder,
@@ -68,6 +70,7 @@ type VaultFilter =
   | { kind: "cards" }
   | { kind: "identities" }
   | { kind: "passkeys" }
+  | { kind: "databases" }
   | { kind: "notes" }
   | { kind: "trash" }
   | { kind: "folder"; folderId: string };
@@ -105,7 +108,7 @@ export function getAvatarTint(name: string): string {
 }
 
 function getCipherSubtitle(item: VaultCipher): string {
-  if (item.cipherType === 2) return "安全笔记";
+  if (item.cipherType === 2) return isDatabase(item) ? "数据库" : "安全笔记";
   if (item.cipherType === 3) {
     const numberDigits = item.card?.number?.replace(/\s+/g, "") ?? "";
     const last4 = numberDigits.length >= 4 ? `•••• ${numberDigits.slice(-4)}` : "";
@@ -316,7 +319,8 @@ export function VaultWorkspace({
       cards: active.filter((c) => c.cipherType === 3).length,
       identities: active.filter((c) => c.cipherType === 4).length,
       passkeys: active.filter((c) => c.passkeys.length > 0).length,
-      notes: active.filter((c) => c.cipherType === 2).length,
+      databases: active.filter(isDatabase).length,
+      notes: active.filter((c) => c.cipherType === 2 && !isDatabase(c)).length,
       trash: snapshot.ciphers.filter((c) => c.deleted).length,
     };
   }, [snapshot.ciphers]);
@@ -335,13 +339,15 @@ export function VaultWorkspace({
         if (filter.kind === "cards" && c.cipherType !== 3) return false;
         if (filter.kind === "identities" && c.cipherType !== 4) return false;
         if (filter.kind === "passkeys" && c.passkeys.length === 0) return false;
-        if (filter.kind === "notes" && c.cipherType !== 2) return false;
+        if (filter.kind === "databases" && !isDatabase(c)) return false;
+        if (filter.kind === "notes" && (c.cipherType !== 2 || isDatabase(c))) return false;
         if (filter.kind === "folder" && c.folderId !== filter.folderId) return false;
       }
 
       if (!q) return true;
       const score = titleScore(q, c, pronounce);
       const fieldsMatch = (
+        databaseSearch(c).toLowerCase().includes(q) ||
         (c.username?.toLowerCase().includes(q) ?? false) ||
         (c.notes?.toLowerCase().includes(q) ?? false) ||
         c.uris.some((u) => u.toLowerCase().includes(q)) ||
@@ -568,6 +574,7 @@ export function VaultWorkspace({
     { f: { kind: "cards" } as VaultFilter, label: "卡片", count: counts.cards, icon: CreditCard },
     { f: { kind: "identities" } as VaultFilter, label: "身份", count: counts.identities, icon: User },
     { f: { kind: "passkeys" } as VaultFilter, label: "通行密钥", count: counts.passkeys, icon: Fingerprint },
+    { f: { kind: "databases" } as VaultFilter, label: "数据库", count: counts.databases, icon: Database },
     { f: { kind: "notes" } as VaultFilter, label: "安全笔记", count: counts.notes, icon: FileText },
     { f: { kind: "trash" } as VaultFilter, label: "回收站", count: counts.trash, icon: Trash2 },
   ] as const;
@@ -1054,6 +1061,8 @@ export function VaultWorkspace({
                             <CreditCard className="h-4 w-4" />
                           ) : item.cipherType === 4 ? (
                             <User className="h-4 w-4" />
+                          ) : isDatabase(item) ? (
+                            <Database className="size-4" />
                           ) : item.cipherType === 2 ? (
                             <FileText className="h-4 w-4" />
                           ) : (
@@ -1188,6 +1197,7 @@ export function VaultWorkspace({
                           ? 3
                           : filter.kind === "identities"
                             ? 4
+                            : filter.kind === "databases" ? databaseType
                             : filter.kind === "notes"
                               ? 2
                               : 1

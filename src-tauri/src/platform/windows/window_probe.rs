@@ -193,7 +193,7 @@ pub fn inspect_hwnd(hwnd: HWND) -> Option<TargetWindowInfo> {
         (true, browser_url::read_browser_url(hwnd))
     } else if !is_elevated {
         match browser_url::with_automation(|uia| super::browser_popup::web_site(uia, hwnd)) {
-            Some(site) => (true, site),
+            Some(site) => (true, site.or_else(|| browser_url::read_browser_url(hwnd))),
             None => (false, None),
         }
     } else {

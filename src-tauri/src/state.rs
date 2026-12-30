@@ -110,8 +110,8 @@ pub struct BrowserPopupSettings {
     pub delay_ms: u64,
     pub max_rows: usize,
     pub excluded_hosts: Vec<String>,
-    pub desktop_enabled: bool,
-    pub desktop_show_locked: bool,
+    #[serde(skip_serializing, rename = "desktopEnabled")]
+    pub legacy_desktop_enabled: Option<bool>,
     pub desktop_visual: bool,
     pub excluded_apps: Vec<String>,
 }
@@ -128,8 +128,7 @@ impl Default for BrowserPopupSettings {
             delay_ms: 80,
             max_rows: 5,
             excluded_hosts: Vec::new(),
-            desktop_enabled: true,
-            desktop_show_locked: true,
+            legacy_desktop_enabled: None,
             desktop_visual: true,
             excluded_apps: Vec::new(),
         }
@@ -138,6 +137,9 @@ impl Default for BrowserPopupSettings {
 
 impl BrowserPopupSettings {
     fn normalized(mut self) -> Self {
+        if self.legacy_desktop_enabled.take() == Some(false) {
+            self.desktop_visual = false;
+        }
         self.delay_ms = self.delay_ms.clamp(80, 800);
         self.max_rows = self.max_rows.clamp(1, 8);
         self.excluded_apps = self.excluded_apps.iter()
@@ -189,7 +191,6 @@ pub struct AppState {
     capture: std::sync::Mutex<Capture>,
     pub session_pin: std::sync::Mutex<Option<PinProtectedPayload>>,
     pub hide_on_blur: AtomicBool,
-    pub clear_before_type: AtomicBool,
     pub tab_delay_ms: AtomicU64,
     pub char_delay_ms: AtomicU64,
     pub default_sequence: std::sync::Mutex<String>,
@@ -228,7 +229,6 @@ impl AppState {
             capture: std::sync::Mutex::default(),
             session_pin: std::sync::Mutex::new(None),
             hide_on_blur: AtomicBool::new(true),
-            clear_before_type: AtomicBool::new(true),
             tab_delay_ms: AtomicU64::new(90),
             char_delay_ms: AtomicU64::new(11),
             default_sequence: std::sync::Mutex::new("{USERNAME}{TAB}{PASSWORD}".into()),
@@ -276,11 +276,6 @@ impl AppState {
         let hide_on_blur = store
             .as_ref()
             .and_then(|s| s.get_setting("quick_access_hide_on_blur").ok().flatten())
-            .map(|v| v != "false")
-            .unwrap_or(true);
-        let clear_before_type = store
-            .as_ref()
-            .and_then(|s| s.get_setting("autotype_clear_before_type").ok().flatten())
             .map(|v| v != "false")
             .unwrap_or(true);
         let tab_delay_ms = store
@@ -335,7 +330,6 @@ impl AppState {
             .unwrap_or(false);
 
         self.hide_on_blur.store(hide_on_blur, Ordering::Relaxed);
-        self.clear_before_type.store(clear_before_type, Ordering::Relaxed);
         self.tab_delay_ms.store(tab_delay_ms, Ordering::Relaxed);
         self.char_delay_ms.store(char_delay_ms, Ordering::Relaxed);
         if let Ok(mut g) = self.default_sequence.lock() {
@@ -434,21 +428,6 @@ impl AppState {
         store
             .set_setting(
                 "quick_access_hide_on_blur",
-                if value { "true" } else { "false" },
-            )
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn get_clear_before_type(&self) -> bool {
-        self.clear_before_type.load(Ordering::SeqCst)
-    }
-
-    pub fn set_clear_before_type(&self, value: bool) -> Result<(), String> {
-        self.clear_before_type.store(value, Ordering::SeqCst);
-        let store = self.open_store()?;
-        store
-            .set_setting(
-                "autotype_clear_before_type",
                 if value { "true" } else { "false" },
             )
             .map_err(|e| e.to_string())

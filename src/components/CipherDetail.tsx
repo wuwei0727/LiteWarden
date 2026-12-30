@@ -1,3 +1,6 @@
+import { isDatabase, readDatabase, databaseFields } from "@/lib/databaseEntry";
+import { profileSections, readProfile } from "@/lib/identity";
+import { cardBrandLabel } from "@/lib/card";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { emit } from "@tauri-apps/api/event";
@@ -12,12 +15,12 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Database,
   FileText,
   Fingerprint,
   Globe,
   KeyRound,
   Loader2,
-  MapPin,
   Monitor,
   Pencil,
   Plus,
@@ -36,6 +39,7 @@ import { getAvatarTint } from "@/components/VaultWorkspace";
 import {
   api,
   getUriMatchLabel,
+  isMobileAppUri,
   hasExplicitPort,
   type PasskeySelfTestResult,
   type TargetWindowInfo,
@@ -52,11 +56,6 @@ function isOpenableWebUrl(raw: string): boolean {
     return true;
   }
   return false;
-}
-
-function isMobileAppUri(raw: string): boolean {
-  const lower = raw.trim().toLowerCase();
-  return lower.startsWith("androidapp://") || lower.startsWith("iosapp://");
 }
 
 function encodeRuleSegment(value: string): string {
@@ -163,20 +162,6 @@ function formatFullIdentityName(identity: NonNullable<VaultCipher["identity"]>):
       ? `${identity.lastName.trim()}${identity.firstName.trim()}`
       : joined;
   return identity.title?.trim() ? `${identity.title.trim()} ${coreName}` : coreName;
-}
-
-function formatFullIdentityAddress(identity: NonNullable<VaultCipher["identity"]>): string | null {
-  const lines = [
-    [identity.country, identity.state, identity.city]
-      .map((s) => s?.trim())
-      .filter(Boolean)
-      .join(" "),
-    identity.address1?.trim(),
-    identity.address2?.trim(),
-    identity.address3?.trim(),
-    identity.postalCode?.trim() ? `邮编 ${identity.postalCode.trim()}` : null,
-  ].filter((s): s is string => Boolean(s));
-  return lines.length > 0 ? lines.join(" ") : null;
 }
 
 interface TotpCardProps {
@@ -378,6 +363,12 @@ export function CipherDetail({
 }: CipherDetailProps) {
   const [showPassword, setShowPassword] = useState(false);
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    const reset = () => setRevealedSecrets({});
+    reset();
+    window.addEventListener("blur", reset);
+    return () => window.removeEventListener("blur", reset);
+  }, [cipher.id]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [historyId,setHistoryId]=useState<string|null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -615,6 +606,10 @@ export function CipherDetail({
   );
 
 
+  const profile = cipher.cipherType === 4 ? readProfile(cipher.identity, cipher.fields) : null;
+  const database = isDatabase(cipher) ? readDatabase(cipher.fields) : null;
+  const customFields = database?.custom ?? profile?.custom ?? cipher.fields;
+
   return (
     <div className="@container/detail flex h-full flex-col overflow-hidden">
       {/* 顶部标题栏（与左/中栏齐平高度，compactQuick 模式略紧凑） */}
@@ -635,6 +630,8 @@ export function CipherDetail({
             <CreditCard className="h-4 w-4" />
           ) : cipher.cipherType === 4 ? (
             <User className="h-4 w-4" />
+          ) : isDatabase(cipher) ? (
+            <Database className="size-4" />
           ) : cipher.cipherType === 2 ? (
             <FileText className="h-4 w-4" />
           ) : (
@@ -650,7 +647,7 @@ export function CipherDetail({
             <Badge className="hidden max-w-full @min-[480px]/detail:inline-flex">身份</Badge>
           )}
           {cipher.cipherType === 2 && (
-            <Badge className="hidden max-w-full @min-[480px]/detail:inline-flex">安全笔记</Badge>
+            <Badge className="hidden max-w-full @min-[480px]/detail:inline-flex">{database ? "数据库" : "安全笔记"}</Badge>
           )}
           {folderName && <Badge className="hidden max-w-full @min-[480px]/detail:inline-flex"><span className="truncate">{folderName}</span></Badge>}
           {cipher.organizationName && (
@@ -845,7 +842,7 @@ export function CipherDetail({
                   <div className="min-w-0 flex-1">
                     <div className="text-[11px] font-medium text-fg-subtle">发卡组织 / 品牌</div>
                     <div className="mt-0.5 truncate text-sm text-fg select-text">
-                      {cipher.card.brand}
+                      {cardBrandLabel(cipher.card.brand)}
                     </div>
                   </div>
                   <Button
@@ -1010,39 +1007,14 @@ export function CipherDetail({
             </section>
           )}
 
-        {/* 身份详情信息 */}
-        {cipher.identity &&
-          (() => {
-            const id = cipher.identity;
-            const fullName = formatFullIdentityName(id);
-            const fullAddress = formatFullIdentityAddress(id);
-            const basicRows = [
-              fullName ? { key: "id-name", label: "姓名", value: fullName, secret: false } : null,
-              id.company ? { key: "id-company", label: "公司", value: id.company, secret: false } : null,
-              id.username ? { key: "id-username", label: "用户名", value: id.username, secret: false } : null,
-              id.email ? { key: "id-email", label: "邮箱", value: id.email, secret: false } : null,
-              id.phone ? { key: "id-phone", label: "电话", value: id.phone, secret: false } : null,
-              id.ssn ? { key: "id-ssn", label: "身份证 / 社保号", value: id.ssn, secret: true } : null,
-              id.passportNumber
-                ? { key: "id-passport", label: "护照号", value: id.passportNumber, secret: true }
-                : null,
-              id.licenseNumber
-                ? { key: "id-license", label: "驾照号", value: id.licenseNumber, secret: true }
-                : null,
-            ].filter(
-              (r): r is { key: string; label: string; value: string; secret: boolean } => r !== null,
-            );
-
-            if (basicRows.length === 0 && !fullAddress) return null;
-
-            return (
-              <section className="overflow-hidden rounded-xl border border-border bg-surface divide-y divide-border/70">
+        {profile && profileSections(profile.data, cipher.identity ? formatFullIdentityName(cipher.identity) : null)
+          .map(({ title, rows }) => (
+              <section key={rows[0].key} className="overflow-hidden rounded-xl border border-border bg-surface divide-y divide-border/70">
                 <div className="flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-fg">
                   <User className="h-3.5 w-3.5 text-primary" />
-                  身份资料
+                  {title}
                 </div>
-
-                {basicRows.map((row) => {
+                {rows.map(row => {
                   const visible = !row.secret || Boolean(revealedSecrets[row.key]);
                   return (
                     <div key={row.key} className="flex items-center justify-between gap-3 px-4 py-3">
@@ -1085,46 +1057,8 @@ export function CipherDetail({
                   );
                 })}
 
-                {fullAddress && (
-                  <div className="flex items-start justify-between gap-3 px-4 py-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1 text-[11px] font-medium text-fg-subtle">
-                        <MapPin className="h-3 w-3" />
-                        联系地址
-                      </div>
-                      <div className="mt-1 space-y-0.5 text-sm text-fg select-text">
-                        {(id.country || id.state || id.city) && (
-                          <div>
-                            {[id.country, id.state, id.city].filter(Boolean).join(" · ")}
-                          </div>
-                        )}
-                        {id.address1 && <div>{id.address1}</div>}
-                        {id.address2 && <div>{id.address2}</div>}
-                        {id.address3 && <div>{id.address3}</div>}
-                        {id.postalCode && (
-                          <div className="font-mono text-xs text-fg-muted">
-                            邮编：{id.postalCode}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => triggerCopy("id-address", fullAddress, "联系地址", false)}
-                    >
-                      {copiedKey === "id-address" ? (
-                        <Check className="h-3.5 w-3.5 text-success" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      复制地址
-                    </Button>
-                  </div>
-                )}
               </section>
-            );
-          })()}
+          ))}
 
         {/* 账号与密码 + 动态 TOTP 验证码（宽屏并排双栏） */}
         {(cipher.username || cipher.password || Boolean(cipher.totpSecret)) && (
@@ -1524,13 +1458,13 @@ export function CipherDetail({
           </section>
         )}
 
-        {/* 关联的 URI（去冗余嵌套卡片，清爽分割线 + 主域名高亮） */}
+        {/* 网站与应用（去冗余嵌套卡片，清爽分割线 + 主域名高亮） */}
         {webUris.length > 0 && (
           <section className="overflow-hidden rounded-xl border border-border bg-surface">
             <div className="flex items-center justify-between border-b border-border/70 px-4 py-2.5">
               <div className="flex items-center gap-1.5 text-xs font-medium text-fg">
                 <Globe className="h-3.5 w-3.5 text-primary" />
-                关联的 URI
+                网站与应用
               </div>
               <span className="text-[11px] text-fg-subtle">{webUris.length} 项</span>
             </div>
@@ -1539,7 +1473,7 @@ export function CipherDetail({
                 const u = entry.uri;
                 const canOpen = isOpenableWebUrl(u);
                 const isMobile = isMobileAppUri(u);
-                const matchLabel = getUriMatchLabel(entry.matchType);
+                const matchLabel = isMobile && [0, 1, 3].includes(entry.matchType ?? -1) ? null : getUriMatchLabel(entry.matchType);
                 return (
                   <div
                     key={`${u}-${idx}`}
@@ -1620,13 +1554,14 @@ export function CipherDetail({
         )}
 
         {/* 自定义字段 */}
-        {cipher.fields.length > 0 && (
-          <section className="overflow-hidden rounded-xl border border-border bg-surface">
+        {[...(database ? [{ title: "数据库连接", rows: databaseFields(database.data, true) }] : []),
+          { title: "自定义字段", rows: customFields }].map(({ title, rows }) => rows.length > 0 && (
+          <section key={title} className="overflow-hidden rounded-xl border border-border bg-surface">
             <div className="border-b border-border/70 px-4 py-2.5 text-xs font-medium text-fg">
-              自定义字段
+              {title}
             </div>
             <div className="divide-y divide-border/70">
-              {cipher.fields.map((field, idx) => (
+              {rows.map((field, idx) => (
                 <div
                   key={`${field.name}-${idx}`}
                   className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
@@ -1643,14 +1578,14 @@ export function CipherDetail({
                     className="h-7 w-7 text-fg-muted hover:text-fg"
                     onClick={() =>
                       triggerCopy(
-                        `field-${idx}`,
+                        `field-${title}-${idx}`,
                         field.value,
                         field.name || "字段值",
                         field.fieldType === 1,
                       )
                     }
                   >
-                    {copiedKey === `field-${idx}` ? (
+                    {copiedKey === `field-${title}-${idx}` ? (
                       <Check className="h-3.5 w-3.5 text-success" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
@@ -1660,7 +1595,7 @@ export function CipherDetail({
               ))}
             </div>
           </section>
-        )}
+        ))}
 
         {/* 备注 */}
         {cipher.notes && (

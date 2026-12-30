@@ -264,6 +264,7 @@ pub fn decrypt_sync_response(
     });
 
     Ok(VaultSnapshot {
+        equivalent_domains: equivalent_domains(raw.extra.get("domains")),
         profile: AccountSummary {
             id: raw.profile.id.clone(),
             email: raw.profile.email.clone(),
@@ -275,6 +276,33 @@ pub fn decrypt_sync_response(
         ciphers,
         synced_at,
     })
+}
+
+// 只接受同步响应中完整且未排除的组。不跨组传递信任。
+fn equivalent_domains(value: Option<&serde_json::Value>) -> Vec<Vec<String>> {
+    let Some(data) = value else { return Vec::new(); };
+    let custom = data["equivalentDomains"].as_array().into_iter().flatten();
+    let global = data["globalEquivalentDomains"].as_array().into_iter().flatten()
+        .filter(|group| group["excluded"].as_bool() == Some(false))
+        .map(|group| &group["domains"]);
+    custom.chain(global).filter_map(|group| {
+        let domains = group.as_array()?;
+        if domains.len() < 2 { return None; }
+        domains.iter().map(|d| d.as_str().map(str::to_ascii_lowercase)).collect()
+    }).collect()
+}
+
+#[test]
+fn sync_uses_enabled_equivalent_domains_only() {
+    let data = serde_json::json!({
+        "equivalentDomains":[["a.test","B.test"]],
+        "globalEquivalentDomains":[
+            {"domains":["b.test","c.test"],"excluded":false},
+            {"domains":["a.test","d.test"],"excluded":true},
+            {"domains":["a.test","e.test"]}]
+    });
+    assert_eq!(equivalent_domains(Some(&data)), [["a.test","b.test"],["b.test","c.test"]]);
+    assert!(equivalent_domains(None).is_empty());
 }
 
 fn encrypt_optional_str(value: Option<&str>, key: &SymmetricKey) -> CoreResult<Option<String>> {

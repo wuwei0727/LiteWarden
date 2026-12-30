@@ -252,7 +252,54 @@ fn authenticator_instruction(text: &str) -> bool {
         || ordered(&[action, app, &["generated", "generates", "shows"], &["code"]])
 }
 
-// 只读取路径分段，不使用域名、查询参数或页面中可能含有的令牌。
+fn inbox_instruction(text: &str) -> bool {
+    let s = text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
+        .replace("你的", "").replace("您的", "");
+    ["checkyourinbox", "checkyouremail", "checkyourmailbox", "codesenttoyouremail",
+     "检查收件箱", "檢查收件匣", "查看收件箱", "查看收件匣", "检查邮箱", "查看邮箱",
+     "檢查信箱", "查看信箱", "查收邮件", "查收郵件"]
+        .iter().any(|term| s.contains(term))
+}
+
+pub(super) const INBOX: &str = "当前页面要求查收邮件";
+
+// UIA 可能将加粗的收件人拆成单独节点。只接受一个完整地址，拒绝遮挡或多收件人。
+fn delivery_recipient<'a>(text: &'a str, isolated: Option<&str>, expected: Option<&str>) -> Option<&'a str> {
+    let (before, after) = text.split_once('@')?;
+    if after.contains('@') || text.contains(['*', '•', '…', '●']) { return None; }
+    let left = before.rsplit(|c: char| c.is_whitespace() || "：:，。(<（「“到至向给".contains(c)).next()?;
+    let right = after.split(|c: char| c.is_whitespace() || !c.is_ascii() || ",;)>]".contains(c))
+        .next()?.trim_end_matches('.');
+    if left.is_empty() || left.starts_with('.') || left.ends_with('.') || left.contains("..")
+        || !left.bytes().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+        || !right.contains('.') || right.split('.').any(|s| s.is_empty()
+            || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')) { return None; }
+    let prefix = &before[..before.len() - left.len()];
+    let compact = prefix.to_lowercase().replace(char::is_whitespace, "");
+    let address = &text[prefix.len()..before.len() + 1 + right.len()];
+    // 已有登录上下文时只认完整、唯一且精确相等的账号，不依赖语种或文本节点的拆分。
+    if let Some(user) = expected { return (address == user).then_some(address); }
+    // 邮件挑战中单独标注的地址不依赖提示的语言及词序。仍须由调用方核对账号和站点。
+    if isolated == Some(address) && !prefix.trim().is_empty() && !after[right.len()..].trim().is_empty() {
+        return Some(address);
+    }
+    if !["sentto", "sentacodeto", "sentanemailto", "emailedto", "sentaverificationcodeto",
+        "wesent", "wevesent", "we’vesent", "we'vesent", "发送至", "发送到", "发送给", "發送至", "發送到",
+        "寄至", "寄到", "已向", "我们向", "我們向"]
+        .iter().any(|s| compact.contains(s)) { return None; }
+    Some(address)
+}
+
+pub(super) fn verify_code_document(doc: &IUIAutomationElement, page: &Url) -> Result<(), &'static str> {
+    if unsafe { doc.CurrentName() }.is_ok_and(|name| inbox_instruction(&name.to_string())) {
+        return Err(INBOX);
+    }
+    if challenge_route(page.path()) == Hint::Excluded {
+        return Err("非登录验证器流程");
+    }
+    Ok(())
+}
+
 fn challenge_route(path: &str) -> Hint {
     let mut challenge = false;
     for segment in path.split('/').filter(|s| !s.is_empty()) {
@@ -260,7 +307,8 @@ fn challenge_route(path: &str) -> Hint {
         match segment.as_str() {
             "reset" | "recovery" | "reset-password" | "change-password" | "register"
             | "signup" | "sign-up" | "checkout" | "payment" | "transfer" | "enroll"
-            | "setup" | "sms" | "email" | "email-code" | "backup-code" => return Hint::Excluded,
+            | "setup" | "sms" | "email" | "email-code" | "backup-code"
+            | "email-verification" | "verify-email" | "email-otp" | "check-inbox" => return Hint::Excluded,
             "mfa" | "2fa" | "mfa-challenge" | "two-factor" | "two_factor" | "two-factor-authentication" => challenge = true,
             _ => {}
         }
@@ -436,6 +484,11 @@ fn login_fields_separate_account_labels_from_code_instructions() {
     assert!(!separated_by_input(code, code, rect(0, 20), &[]));
 }
 
+fn passive_focus_owner(kind: UIA_CONTROLTYPE_ID, editable: bool) -> bool {
+    kind == UIA_DocumentControlTypeId
+        || (!editable && (kind == UIA_GroupControlTypeId || kind == UIA_TextControlTypeId))
+}
+
 fn otp_visible(r: RECT) -> bool {
     r.right - r.left > 2 && r.bottom - r.top > 2
 }
@@ -524,8 +577,115 @@ impl Target {
         }
     }
 
+    pub(in super::super) fn verification_account(&self, uia: &IUIAutomation, expected: Option<&str>) -> Option<String> {
+        if !self.single_page() || self.kind != Field::Totp || self.page != self.input_page
+            || !verified_location(&self.bar, &self.page)
+            || unsafe { GetForegroundWindow() } != self.hwnd { return None; }
+        self.validate_source().ok()?;
+        if let Some(codes) = &self.codes {
+            // 在验证器页只允许已关联的登录和明确的验证器控件，不能用网页文本发起新登录。
+            let user = expected?;
+            if !codes.automatic { return None; }
+            if let Some(account) = &codes.readonly_account {
+                return (account == user).then(|| account.clone());
+            }
+        }
+        Self::recipient_above(uia, self.docs.first()?, self.rect, expected, false, |label| self.same_documents(uia, label))
+    }
+
+    // 单页应用常在切换步骤时保留原文档标题。仅在验证码识别失败后查正文。
+    pub(super) fn inbox_prompt(&self, uia: &IUIAutomation) -> bool {
+        self.single_page() && self.docs.first().is_some_and(|doc|
+            Self::recipient_above(uia, doc, self.rect, None, true,
+                |label| self.same_documents(uia, label)).is_some())
+    }
+
+    fn recipient_above(uia: &IUIAutomation, doc: &IUIAutomationElement, rect: RECT, expected: Option<&str>,
+        require_inbox: bool, same_document: impl Fn(&IUIAutomationElement) -> bool) -> Option<String> {
+        let mut prompt = String::new();
+        let mut isolated = None;
+        for label in controls(uia, doc, UIA_TextControlTypeId)? {
+            probe::check().ok()?;
+            let r = unsafe { label.CurrentBoundingRectangle().ok()? };
+            if r.bottom > rect.top || r.bottom <= r.top || r.left >= rect.right
+                || r.right <= rect.left || rect.top - r.bottom > 5 * (rect.bottom - rect.top)
+                || unsafe { label.CurrentIsOffscreen().ok()?.as_bool() } || !same_document(&label)
+            { continue; }
+            let text = unsafe { label.CurrentName().ok()? }.to_string();
+            if text.contains('@') { isolated = Some(text.trim().to_owned()); }
+            prompt.push_str(&text);
+            prompt.push(' ');
+            if prompt.len() > 1024 { return None; }
+        }
+        if require_inbox && !inbox_instruction(&prompt) { return None; }
+        delivery_recipient(&prompt, isolated.as_deref(), expected).map(str::to_owned)
+    }
+
     pub(super) fn code_fields(&self, uia: &IUIAutomation) -> Option<Codes> {
         self.scan_codes(uia, true)
+    }
+
+    // 换页后焦点可能停在文档本身。只从当前焦点向上找文档，不扫描其他标签或子框架。
+    pub(in super::super) fn focus_next_field(
+        uia: &IUIAutomation, hwnd: HWND, owner: &IUIAutomationElement,
+        origin: &str, username: &str, expected: Field,
+    ) -> Option<()> {
+        unsafe {
+            let kind = owner.CurrentControlType().ok()?;
+            if !passive_focus_owner(kind, kind != UIA_DocumentControlTypeId && value_pattern(owner).is_some())
+                || owner.CurrentIsOffscreen().ok()?.as_bool()
+                || GetForegroundWindow() != hwnd { return None; }
+            let root = uia.ElementFromHandle(hwnd).ok()?;
+            let doc = if kind == UIA_DocumentControlTypeId {
+                owner.clone()
+            } else {
+                documents(uia, &root, owner)?.first()?.clone()
+            };
+            let page = document_url(&doc)?;
+            if page.origin().ascii_serialization() != origin { return None; }
+            let mut edits = Vec::new();
+            for e in document_edits(uia, &doc)? {
+                probe::check().ok()?;
+                if !e.CurrentIsOffscreen().ok()?.as_bool() && e.CurrentIsEnabled().ok()?.as_bool() {
+                    edits.push(e);
+                }
+            }
+            // 六个独立格子还须由 scan_codes 确认属于同一组。
+            if !matches!(edits.len(), 1 | 6) { return None; }
+            let field = edits.first()?.clone();
+            let password = expected == Field::Password;
+            if password {
+                if edits.len() != 1 || !protected_field(&field) || field_kind(&field) != Ok(Field::Password)
+                    || !value_pattern(&field)?.CurrentValue().ok()?.is_empty() { return None; }
+            } else if expected != Field::Totp || probe_kind(&field) != Ok(Field::Totp) || !empty(&field) {
+                return None;
+            }
+            let docs = documents(uia, &root, &field)?;
+            if docs.len() != 1 || !same(uia, &doc, &docs[0]) { return None; }
+            let target = Self {
+                hwnd, input_page: page.clone(), page, kind: expected,
+                rect: field.CurrentBoundingRectangle().ok()?, docs,
+                bar: address_bar(uia, &root)?, root, field,
+                registration: None, codes: None, pair: None, paired_username: None, verified_pair: None,
+            };
+            target.validate_source().ok()?;
+            if password {
+                target.verify_password_step(uia, username).ok()?;
+            } else {
+                let group = target.code_fields(uia)?;
+                if !(group.automatic || group.contextual)
+                    || group.items.len() != edits.len()
+                    || group.readonly_account.as_ref().is_some_and(|v| !v.eq_ignore_ascii_case(username))
+                    || !group.items.iter().zip(&edits).all(|(a,b)| same(uia, a, b))
+                    || !target.same_documents(uia, &target.field) { return None; }
+            }
+            target.validate_source().ok()?;
+            probe::check().ok()?;
+            if !same(uia, owner, &bridge::focused(uia).ok()?)
+                || (!password && !empty(&target.field)) || GetForegroundWindow() != hwnd { return None; }
+            // 只请求聚焦，绝不在探测中写入。下一轮重新核验来源、登录关联和空值。
+            target.field.SetFocus().ok()
+        }
     }
 
     fn scan_codes(&self, uia: &IUIAutomation, require_empty: bool) -> Option<Codes> {
@@ -533,6 +693,9 @@ impl Target {
             crate::diag_log::debug("browser-popup", &format!("动态码控件探测失败：{reason}"));
             None
         };
+        if let Err(reason) = verify_code_document(self.docs.first()?, &self.input_page) {
+            return reject(reason);
+        }
         let Some(mut edits) = self.form_edits(uia) else {
             return reject("无法枚举同文档表单控件");
         };
@@ -557,9 +720,6 @@ impl Target {
         } else { None };
         let field_count = edits.len();
         let single = field_count == 1;
-        if challenge_route(self.input_page.path()) == Hint::Excluded {
-            return reject("非登录验证流程");
-        }
         let walker = unsafe { uia.RawViewWalker().ok()? };
         let parent = unsafe { walker.GetParentElement(&self.field).ok()? };
         let mut items = Vec::new();
@@ -831,6 +991,81 @@ impl Target {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "只读检查指定浏览器窗口的验证文档，不读取输入框"]
+    fn inspect_verification_document() {
+        use windows::Win32::System::Com::*;
+        let raw: isize = std::env::var("LW_TEST_HWND").unwrap().parse().unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let root = uia.ElementFromHandle(HWND(raw as _)).unwrap();
+            let docs = controls(&uia, &root, UIA_DocumentControlTypeId).unwrap();
+            let inbox = std::env::var("LW_TEST_CONTEXT").as_deref() == Ok("inbox");
+            let doc = docs.iter().find(|d| d.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool())
+                && d.CurrentName().is_ok_and(|name| if inbox { inbox_instruction(&name.to_string()) } else { hint(&name.to_string()) == Hint::Authenticator })).expect("未找到指定验证文档");
+            let page = document_url(doc).unwrap();
+            assert_eq!(page.scheme(), "https");
+            let bar = web_source(&uia, &root, std::slice::from_ref(doc), &page).expect("来源不可用");
+            assert!(verified_location(&bar, &page), "未核实原生地址栏");
+            assert!(!verified_location(doc, &page));
+            drop(bar);
+            let expected = if inbox { Err("当前页面要求查收邮件") } else { Ok(()) };
+            assert_eq!(verify_code_document(doc, &page), expected);
+            if inbox {
+                let edits = controls(&uia, doc, UIA_EditControlTypeId).unwrap();
+                let mut visible = edits.iter().filter(|e| e.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()));
+                let rect = visible.next().unwrap().CurrentBoundingRectangle().unwrap();
+                assert!(visible.next().is_none());
+                assert!(Target::recipient_above(&uia, doc, rect, None, false, |_| true).is_some(), "未识别收件提示");
+            }
+            println!("邮箱标题={inbox}，路径排除={}", challenge_route(page.path()) == Hint::Excluded);
+            drop((docs, root, uia));
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn only_one_unmasked_delivery_recipient_is_usable() {
+        for text in ["我们向 demo+1@example.test 发送了验证码", "验证码已发送至demo+1@example.test。",
+            "We sent a code to demo+1@example.test."] {
+            assert_eq!(delivery_recipient(text, None, None), Some("demo+1@example.test"));
+        }
+        for text in ["demo@example.test", "发送至 d***o@example.test", "发送至 …o@example.test",
+            "Sent to a@example.test or b@example.test", "Sent to foo@", "Sent to @example.test"] {
+            assert_eq!(delivery_recipient(text, None, None), None);
+        }
+        let selected = Some("demo@example.test");
+        assert_eq!(delivery_recipient("→ demo@example.test", None, selected), selected);
+        for text in ["other@example.test", "notdemo@example.test", "d***o@example.test",
+            "demo@example.test or other@example.test"] {
+            assert_eq!(delivery_recipient(text, None, selected), None);
+        }
+    }
+
+    #[test]
+    fn inbox_is_not_an_authenticator_challenge() {
+        for title in ["检查你的收件箱 - 示例", "請檢查您的收件匣", "Check your e-mail", "Check your inbox"] {
+            assert!(inbox_instruction(title));
+        }
+        for title in ["查看你的身份验证器应用", "Email & authenticator settings", "Inbox", "验证身份"] {
+            assert!(!inbox_instruction(title));
+        }
+        for route in ["/email-verification", "/mfa/verify-email", "/email-otp"] {
+            assert_eq!(challenge_route(route), Hint::Excluded);
+        }
+    }
+
+    #[test]
+    fn passive_discovery_leaves_interactive_controls_alone() {
+        assert!(passive_focus_owner(UIA_DocumentControlTypeId, true));
+        assert!(passive_focus_owner(UIA_GroupControlTypeId, false));
+        assert!(!passive_focus_owner(UIA_GroupControlTypeId, true));
+        for kind in [UIA_EditControlTypeId, UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId,
+            UIA_HyperlinkControlTypeId, UIA_PaneControlTypeId] {
+            assert!(!passive_focus_owner(kind, false));
+        }
+    }
     use super::*;
     #[test]
     fn resume_each_split_boundary_without_replaying_or_overwriting() {

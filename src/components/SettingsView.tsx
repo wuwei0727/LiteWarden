@@ -84,7 +84,7 @@ const settingsGroups = [
   ] },
   { label: "登录与填充", tabs: [
     { id: "autofill", label: "浏览器填充", desc: "支持 Chrome、Edge、Chromium 系浏览器和 Firefox（实验性）。点击 HTTPS 登录框时提供建议，选择后填入但不自动提交。默认和主域名规则允许同一主机的不同端口，优先匹配同端口。同一主域名下的跨子域登录会直接列出匹配账号，仅支持标准 HTTPS 端口。请核对接收网站后点选填入。无法确认来源时请打开网站的独立登录页。", icon: Globe },
-    { id: "desktop", label: "桌面填充", desc: "全局快捷键呼出浮窗，回车填入账号和密码，移动鼠标或按键可中止。完整填充后会记住选择，可在快捷浮窗中清除。视觉识别仅在本机运行，不保存或上传图像。排除应用后将停用建议和视觉识别。", icon: Keyboard },
+    { id: "desktop", label: "桌面填充", desc: "全局快捷键呼出浮窗，回车填入账号和密码，移动鼠标或按键可中止。完整填充后会记住选择，可在快捷浮窗中清除。桌面应用不会自动弹出建议。", icon: Keyboard },
     { id: "signup", label: "注册助手", desc: "常用信息仅在本机加密保存，每类最多 30 条。移除常用信息不会删除密码库条目。", icon: UserPlus },
     { id: "passkey", label: "通行密钥", desc: "管理 Windows 11 通行密钥提供程序", icon: Fingerprint },
   ] },
@@ -111,10 +111,9 @@ export function SettingsView({ snapshot, onLock, onLogout, onBack, sidebarCollap
   const [autoTypeSettings, setAutoTypeSettings] = useState<AutoTypeSettingsDto>({
     browserPopup: {
       enabled: true, username: true, password: true, showLocked: false, followPassword: true, autoTotp: true,
-      delayMs: 80, maxRows: 5, excludedHosts: [], desktopEnabled: true, desktopShowLocked: true, desktopVisual: true, excludedApps: [],
+      delayMs: 80, maxRows: 5, excludedHosts: [], desktopVisual: true, excludedApps: [],
     },
     hideOnBlur: true,
-    clearBeforeType: true,
     tabDelayMs: 90,
     charDelayMs: 11,
     defaultSequence: "{USERNAME}{TAB}{PASSWORD}",
@@ -1192,7 +1191,7 @@ export function SettingsView({ snapshot, onLock, onLogout, onBack, sidebarCollap
               </label>
               {popup.enabled && (
                 <>
-                  <p className="text-xs text-fg-muted">智能推荐可能来自其他域名，填入前请核对网站。</p>
+                  <p className="text-xs text-fg-muted">默认只显示匹配当前网站的账号。其他账号可通过搜索选择。</p>
                   <div className="divide-y divide-border border-t border-border">
                     {([
                       ["username", "在账号框显示建议", ""],
@@ -1255,20 +1254,11 @@ export function SettingsView({ snapshot, onLock, onLogout, onBack, sidebarCollap
           {popupError && <p role="alert" className="text-xs text-danger">{popupError}</p>}
         <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
           <label className="flex items-center justify-between text-sm font-semibold">
-            桌面应用登录建议
-            <input type="checkbox" role="switch" checked={popup.desktopEnabled}
-              onChange={e => changePopup({ desktopEnabled: e.target.checked })} />
-          </label>
-          {popup.desktopEnabled && <label className="flex items-center justify-between gap-3 border-t border-border pt-3 text-[13px]">
-            锁定时显示解锁入口
-            <input type="checkbox" role="switch" checked={popup.desktopShowLocked}
-              onChange={e => changePopup({ desktopShowLocked: e.target.checked })} />
-          </label>}
-          {popup.desktopEnabled && <label className="flex items-center justify-between gap-3">
-            <span className="text-[13px]">在本机识别自绘登录框</span>
+            填充时识别自绘登录框
             <input type="checkbox" role="switch" checked={popup.desktopVisual}
               onChange={e => changePopup({ desktopVisual: e.target.checked })} />
-          </label>}
+          </label>
+          <p className="text-fg-muted">仅在手动填充且无法读取输入框时进行本机识别。排除的应用不使用视觉识别。</p>
           <div className="flex gap-2 border-t border-border pt-3">
             <input className="min-w-0 flex-1 rounded-lg border bg-transparent px-3 py-2" placeholder="应用进程名，如 example.exe"
               value={excludedApp} onChange={e => setExcludedApp(e.target.value)} />

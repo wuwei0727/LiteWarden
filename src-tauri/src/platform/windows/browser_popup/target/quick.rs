@@ -112,7 +112,7 @@ pub(crate) fn edits(uia: &IUIAutomation, root: &Element, web: bool) -> Option<Ve
             if rect.right <= rect.left || rect.bottom <= rect.top {
                 continue;
             }
-            if web && documents(uia, root, &edit).is_none() {
+            if web && (!edit.CurrentIsKeyboardFocusable().ok()?.as_bool() || documents(uia, root, &edit).is_none()) {
                 continue;
             }
             result.push(edit);
@@ -799,8 +799,16 @@ fn check(stop: &dyn Fn() -> bool) -> Result<(), &'static str> {
     }
 }
 
+pub(crate) struct Selection<'a> {
+    pub id: &'a str,
+    pub session: uuid::Uuid,
+    pub bound: bool,
+    pub visual: bool,
+    pub shown_site: Option<&'a str>,
+}
+
 fn browser(
-    selection: (&str, uuid::Uuid),
+    selection: &Selection,
     uia: &IUIAutomation,
     info: &TargetWindowInfo,
     fields: &[Element],
@@ -811,7 +819,7 @@ fn browser(
     let hwnd = HWND(info.hwnd as _);
     let expected = info.browser_url.as_deref().ok_or("无法确认原网页地址")?;
     let root = unsafe { uia.ElementFromHandle(hwnd) }.map_err(|_| "浏览器已关闭")?;
-    let pass = fields.iter().any(protected_field);
+    let pass = fields.iter().any(|e| protected_field(e) && field_kind(e) == Ok(Field::Password));
     let kind = if login.password.is_some() && (pass || login.account.is_none()) {
         Field::Password
     } else {
@@ -821,7 +829,8 @@ fn browser(
     let docs = documents(uia, &root, &edit).ok_or("无法确认表单来源")?;
     let (page, _) = document_pair(&docs).ok_or("拒绝跨域或来源不明的嵌入登录页")?;
     let embedded = !litewarden_core::matcher::is_browser_executable(&info.exe_name);
-    if (embedded && expected != page.as_str()) || !address_matches(&page, expected) {
+    if (embedded && expected != page.as_str() && address_bar(uia, &root).is_none())
+        || !address_matches(&page, expected) {
         return Err("网页已变化，请重新选择");
     }
     check(stop)?;
@@ -892,9 +901,10 @@ fn browser(
     if kind == Field::Password || (login.password.is_some() && t.single_page()) {
         use super::super::{Message, post, totp::QuickStep};
         post(Message::QuickStep(QuickStep {
-            id: selection.0.to_owned(),
+            id: selection.id.to_owned(),
             username: login.account.map(str::to_owned),
-            session: selection.1,
+            session: selection.session,
+            shown_site: t.single_page().then(|| selection.shown_site.map(str::to_owned)).flatten(),
             window: info.hwnd,
             page,
             first: kind,
@@ -963,7 +973,7 @@ pub(crate) fn fill(
     steps: &[AutoTypeStep],
     template: &str,
     clear: bool,
-    selection: (&str, uuid::Uuid, bool, bool),
+    selection: Selection,
     cancelled: &dyn Fn() -> bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<bool, String> {
@@ -977,7 +987,7 @@ pub(crate) fn fill(
     let result = (|| -> Result<bool, &'static str> {
         let hwnd = HWND(info.hwnd as _);
         let Ok(uia) = browser_url::automation() else {
-            return if info.is_browser || selection.2 || plan.password.is_some() {
+            return if info.is_browser || selection.bound || plan.password.is_some() {
                 Err("控件定位服务不可用")
             } else {
                 Ok(false)
@@ -987,7 +997,7 @@ pub(crate) fn fill(
             let root = unsafe { uia.ElementFromHandle(hwnd) }.map_err(|_| "无法访问目标窗口")?;
             let fields = edits(&uia, &root, true).ok_or("无法识别浏览器表单")?;
             browser(
-                (selection.0, selection.1),
+                &selection,
                 &uia,
                 info,
                 &fields,
@@ -998,16 +1008,20 @@ pub(crate) fn fill(
             Ok(true)
         } else {
             let fields = match locate_desktop(&uia, info, stop) {
-                Err(NO_EDITS) if selection.3 && !plan.submit && clear => {
+                Err(NO_EDITS) if selection.visual && !plan.submit && clear => {
                     check(stop)?;
                     let (Some(name), Some(password)) = (plan.account, plan.password) else {
                         return Err("视觉定位仅支持完整登录");
                     };
+                    let hwnd = super::super::visual::login_surface(hwnd);
+                    let mut surface = info.clone();
+                    surface.hwnd = hwnd.0 as isize;
+                    surface.title = crate::platform::windows::window_probe::get_window_title(hwnd);
                     let root = unsafe { uia.ElementFromHandle(hwnd) }.map_err(|_| "窗口已变化")?;
                     if !allows_visual(&uia, &root) { return Err("无法在网页中使用视觉填充"); }
-                    let form = super::super::visual::Form::detect(info, None, None, None)
-                        .ok_or("未确认唯一的桌面登录表单")?;
-                    form.fill(info, name, password, stop)?;
+                    let form = super::super::visual::Form::detect(&surface, None, None, None)
+                        .ok_or("未定位到账号和密码框，请让登录窗口完整可见后重试")?;
+                    form.fill(&surface, name, password, cancelled)?;
                     return Ok(true);
                 }
                 other => other?,
@@ -1015,7 +1029,7 @@ pub(crate) fn fill(
             if let [name, pass] = fields.as_slice()
                 && custom_password(pass)
             {
-                if !selection.2 {
+                if !selection.bound {
                     return Err("自定义密码框需要先绑定桌面应用规则");
                 }
                 return mixed(info, &uia, name, pass, &plan, clear, cancelled);
@@ -1086,6 +1100,17 @@ mod tests {
         }
         let uia = browser_url::automation().unwrap();
         let info = crate::platform::windows::window_probe::inspect_hwnd(hwnd).unwrap();
+        let root = unsafe { uia.ElementFromHandle(hwnd) }.unwrap();
+        let pair = desktop_fields(&uia, &root).unwrap();
+        for field in &pair {
+            if let Some(docs) = documents(&uia, &root, field) {
+                for doc in docs {
+                    eprintln!("framework={} scheme={:?}",
+                        renderer(&doc), raw_document_url(&doc).map(|url| url.scheme().to_owned()));
+                }
+            }
+            assert!(!web_field(&uia, &root, field));
+        }
         let fields = locate_desktop(&uia, &info, &|| false).unwrap();
         assert_eq!(fields.len(), 2);
         assert!(custom_pair(&fields[0], &fields[1]));
@@ -1156,6 +1181,8 @@ mod tests {
         write_editor(&fields[1], "demo-test", false, &|| true).unwrap();
         assert!(write_editor(&fields[1], "demo", false, &|| true).is_err());
         assert_eq!(get_window_title(hwnd), "LiteWardenDesktopTest:0:9");
+        write_editor(&fields[1], "demo", true, &|| true).unwrap();
+        assert_eq!(get_window_title(hwnd), "LiteWardenDesktopTest:0:4");
     }
 
     #[test]

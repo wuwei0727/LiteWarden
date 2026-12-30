@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
+import { databaseType, databaseKeys, engines, isDatabase, readDatabase, databaseFields, isSecret } from "@/lib/databaseEntry";
+import { IdentityEditor } from "./IdentityEditor";
+import { readProfile, writeProfile } from "@/lib/identity";
+import { useCallback, useEffect, useId, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import {
   ArrowLeft,
   Check,
@@ -8,12 +11,14 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  Database,
   FileText,
   Fingerprint,
   Globe,
   ImagePlus,
   KeyRound,
   Link2,
+  Type,
   Loader2,
   Lock,
   Mail,
@@ -21,6 +26,8 @@ import {
   Plus,
   Save,
   ScanLine,
+  ChevronDown,
+  Smartphone,
   SlidersHorizontal,
   Star,
   Trash2,
@@ -37,6 +44,7 @@ import { InlineGeneratorModal } from "@/components/InlineGeneratorModal";
 import {
   api,
   hasExplicitPort,
+  isMobileAppUri,
   URI_MATCH_OPTIONS,
   type CipherWriteInput,
   type TotpCode,
@@ -44,43 +52,59 @@ import {
   type VaultCipher,
   type VaultField,
   type VaultFolder,
-  type VaultIdentity,
   type VaultUri,
 } from "@/lib/tauri";
 
-const CARD_BRANDS = [
-  "UnionPay",
-  "Visa",
-  "Mastercard",
-  "Amex",
-  "JCB",
-  "Discover",
-  "Diners Club",
-  "Maestro",
-  "RuPay",
-  "Other",
-] as const;
+import { CARD_BRANDS, cardBrandLabel } from "@/lib/card";
 
-const CARD_MONTHS = [
-  { value: "1", label: "01 - 一月" },
-  { value: "2", label: "02 - 二月" },
-  { value: "3", label: "03 - 三月" },
-  { value: "4", label: "04 - 四月" },
-  { value: "5", label: "05 - 五月" },
-  { value: "6", label: "06 - 六月" },
-  { value: "7", label: "07 - 七月" },
-  { value: "8", label: "08 - 八月" },
-  { value: "9", label: "09 - 九月" },
-  { value: "10", label: "10 - 十月" },
-  { value: "11", label: "11 - 十一月" },
-  { value: "12", label: "12 - 十二月" },
-] as const;
-
-function normalizeMonthValue(raw?: string | null): string {
-  if (!raw) return "";
-  const n = Number.parseInt(raw.trim(), 10);
-  if (Number.isNaN(n) || n < 1 || n > 12) return raw.trim();
-  return String(n);
+function CardExpiry({ month, year, onMonth, onYear }: {
+  month: string;
+  year: string;
+  onMonth: (value: string) => void;
+  onYear: (value: string) => void;
+}) {
+  const monthInput = useRef<HTMLInputElement>(null);
+  const yearInput = useRef<HTMLInputElement>(null);
+  const style = "h-full bg-transparent text-center tabular-nums outline-none placeholder:text-fg-subtle";
+  return (
+    <fieldset className="min-w-0 space-y-1">
+      <legend className="font-medium text-fg-muted">有效期</legend>
+      <div className="flex h-9 cursor-text items-center gap-1 rounded-lg border border-border bg-surface px-2 text-sm focus-within:ring-2 focus-within:ring-primary/60"
+        onClick={e => { if (e.target === e.currentTarget) (month ? yearInput : monthInput).current?.focus(); }}
+        onPaste={e => {
+          const parts = e.clipboardData.getData("text").trim().match(/^(0?[1-9]|1[0-2])\s*\/?\s*([0-9]{4})$/);
+          if (!parts) return;
+          e.preventDefault();
+          onMonth(parts[1].padStart(2, "0"));
+          onYear(parts[2]);
+          yearInput.current?.focus();
+        }}>
+        <input ref={monthInput} aria-label="到期月份" className={style + " w-6"} inputMode="numeric"
+          placeholder="--" maxLength={2} autoComplete="off" value={month}
+          pattern="0?[1-9]|1[0-2]" title="月份请输入 01–12"
+          onFocus={e => e.target.select()}
+          onChange={e => {
+            const next = e.target.value.replace(/[^0-9]/g, "");
+            onMonth(next);
+            if (next.length === 2 && +next >= 1 && +next <= 12) yearInput.current?.focus();
+          }}
+          onBlur={e => {
+            if (/^[1-9]$/.test(e.target.value)) onMonth("0" + e.target.value);
+          }} />
+        <span aria-hidden className="pointer-events-none text-fg-muted">/</span>
+        <input ref={yearInput} aria-label="到期年份" className={style + " w-11"} inputMode="numeric"
+          placeholder="----" maxLength={4} autoComplete="off" value={year}
+          onFocus={e => e.target.select()}
+          onChange={e => onYear(e.target.value.replace(/[^0-9]/g, ""))}
+          onKeyDown={e => {
+            if (e.key === "Backspace" && !year) {
+              e.preventDefault();
+              monthInput.current?.focus();
+            }
+          }} />
+      </div>
+    </fieldset>
+  );
 }
 
 /** 保留空格、竖线、中文等人类可读字符，仅转义会破坏 URI 路径与查询串结构的保留字符 */
@@ -118,6 +142,8 @@ interface CipherEditorProps {
   folders: VaultFolder[];
   onSaved: (cipherId: string, snapshot: import("@/lib/tauri").VaultSnapshot, message: string) => void;
   onCancel: () => void;
+  onBack?: () => void;
+  active?: boolean;
 }
 
 export function CipherEditor({
@@ -134,12 +160,14 @@ export function CipherEditor({
   folders,
   onSaved,
   onCancel,
+  onBack,
+  active = true,
 }: CipherEditorProps) {
   const isEdit = mode === "edit" && !!initialCipher;
   const openedRevision = useRef(initialCipher?.revisionDate);
 
   const [cipherType, setCipherType] = useState<number>(
-    isEdit ? initialCipher.cipherType : defaultCipherType,
+    isEdit ? (isDatabase(initialCipher) ? databaseType : initialCipher.cipherType) : defaultCipherType,
   );
   const [name, setName] = useState(isEdit ? initialCipher.name : initialName ?? "");
   const [folderId, setFolderId] = useState<string>(
@@ -163,6 +191,7 @@ export function CipherEditor({
   const [totpPreview, setTotpPreview] = useState<TotpCode | null>(null);
   const [totpPreviewError, setTotpPreviewError] = useState<string | null>(null);
   const [totpCopied, setTotpCopied] = useState(false);
+  const totpInputId = useId();
   const qrFileInputRef = useRef<HTMLInputElement | null>(null);
   const [notes, setNotes] = useState(isEdit ? initialCipher.notes ?? "" : "");
 
@@ -173,52 +202,19 @@ export function CipherEditor({
   const [cardBrand, setCardBrand] = useState(isEdit ? initialCipher.card?.brand ?? "" : "");
   const [cardNumber, setCardNumber] = useState(isEdit ? initialCipher.card?.number ?? "" : "");
   const [cardExpMonth, setCardExpMonth] = useState(
-    isEdit ? normalizeMonthValue(initialCipher.card?.expMonth) : "",
+    isEdit ? initialCipher.card?.expMonth?.trim().replace(/^([1-9])$/, "0$1") ?? "" : "",
   );
   const [cardExpYear, setCardExpYear] = useState(isEdit ? initialCipher.card?.expYear ?? "" : "");
   const [cardCode, setCardCode] = useState(isEdit ? initialCipher.card?.code ?? "" : "");
   const [showCardNumber, setShowCardNumber] = useState(false);
   const [showCardCode, setShowCardCode] = useState(false);
 
-  // 身份字段（type = 4）
-  const [idTitle, setIdTitle] = useState(isEdit ? initialCipher.identity?.title ?? "" : "");
-  const [idFirstName, setIdFirstName] = useState(
-    isEdit ? initialCipher.identity?.firstName ?? "" : "",
-  );
-  const [idMiddleName, setIdMiddleName] = useState(
-    isEdit ? initialCipher.identity?.middleName ?? "" : "",
-  );
-  const [idLastName, setIdLastName] = useState(
-    isEdit ? initialCipher.identity?.lastName ?? "" : "",
-  );
-  const [idCompany, setIdCompany] = useState(isEdit ? initialCipher.identity?.company ?? "" : "");
-  const [idUsername, setIdUsername] = useState(
-    isEdit ? initialCipher.identity?.username ?? "" : "",
-  );
-  const [idEmail, setIdEmail] = useState(isEdit ? initialCipher.identity?.email ?? "" : "");
-  const [idPhone, setIdPhone] = useState(isEdit ? initialCipher.identity?.phone ?? "" : "");
-  const [idSsn, setIdSsn] = useState(isEdit ? initialCipher.identity?.ssn ?? "" : "");
-  const [idPassportNumber, setIdPassportNumber] = useState(
-    isEdit ? initialCipher.identity?.passportNumber ?? "" : "",
-  );
-  const [idLicenseNumber, setIdLicenseNumber] = useState(
-    isEdit ? initialCipher.identity?.licenseNumber ?? "" : "",
-  );
-  const [idCountry, setIdCountry] = useState(isEdit ? initialCipher.identity?.country ?? "" : "");
-  const [idState, setIdState] = useState(isEdit ? initialCipher.identity?.state ?? "" : "");
-  const [idCity, setIdCity] = useState(isEdit ? initialCipher.identity?.city ?? "" : "");
-  const [idPostalCode, setIdPostalCode] = useState(
-    isEdit ? initialCipher.identity?.postalCode ?? "" : "",
-  );
-  const [idAddress1, setIdAddress1] = useState(
-    isEdit ? initialCipher.identity?.address1 ?? "" : "",
-  );
-  const [idAddress2, setIdAddress2] = useState(
-    isEdit ? initialCipher.identity?.address2 ?? "" : "",
-  );
-  const [idAddress3, setIdAddress3] = useState(
-    isEdit ? initialCipher.identity?.address3 ?? "" : "",
-  );
+  const [initialDatabase] = useState(() => isEdit && isDatabase(initialCipher) ? readDatabase(initialCipher.fields) : null);
+  const [database, setDatabase] = useState<Record<string, string>>(initialDatabase?.data ?? {});
+  const [initialProfile] = useState(() => isEdit && initialCipher.cipherType === 4
+    ? readProfile(initialCipher.identity, initialCipher.fields)
+    : { data: {}, custom: isEdit ? initialCipher.fields : [] });
+  const [profile, setProfile] = useState(initialProfile.data);
 
   const initialUriEntries: VaultUri[] = isEdit
     ? initialCipher.uriEntries && initialCipher.uriEntries.length > 0
@@ -250,8 +246,15 @@ export function CipherEditor({
   const [probeHint, setProbeHint] = useState<string | null>(null);
   const [pendingTitleRule, setPendingTitleRule] = useState<string | null>(null);
 
+  const addField = () => {
+    setFields(prev => [...prev, { name: "", value: "", fieldType: 0 }]);
+    requestAnimationFrame(() => lastFieldName.current?.focus());
+  };
+  const lastFieldName = useRef<HTMLInputElement>(null);
+  const updateField = (index: number, change: Partial<VaultField>) =>
+    setFields(prev => prev.map((row, i) => i === index ? { ...row, ...change } : row));
   const [fields, setFields] = useState<VaultField[]>(
-    isEdit ? initialCipher.fields.map((f) => ({ ...f })) : [],
+    (initialDatabase?.custom ?? initialProfile.custom).map(f => ({ ...f })),
   );
 
   const [saving, setSaving] = useState(false);
@@ -264,11 +267,9 @@ export function CipherEditor({
     !!initialPassword ||
     name !== (initialName ?? "") || favorite || folderId !== "" || cipherType !== defaultCipherType ||
     username !== (initialUsername ?? "") || password !== (initialPassword ?? "") ||
-    !!totpSecret || !!notes || fields.length > 0 ||
-    [cardholderName, cardBrand, cardNumber, cardExpMonth, cardExpYear, cardCode,
-      idTitle, idFirstName, idMiddleName, idLastName, idCompany, idUsername, idEmail,
-      idPhone, idSsn, idPassportNumber, idLicenseNumber, idCountry, idState, idCity,
-      idPostalCode, idAddress1, idAddress2, idAddress3].some(Boolean) ||
+    !!totpSecret || !!notes || Object.values(database).some(Boolean) || fields.length > 0 ||
+    [cardholderName, cardBrand, cardNumber, cardExpMonth, cardExpYear, cardCode].some(Boolean) ||
+    Object.keys(profile).length > 0 ||
     webUris.length !== Math.max(1, initialWebUris.length) ||
     webUris.some((row, i) => row.uri !== (initialWebUris[i]?.uri ?? "") || row.matchType != null) ||
     desktopRuleUris.length !== initialDesktopRuleUris.length ||
@@ -277,21 +278,27 @@ export function CipherEditor({
 
   const requestCancel = useCallback(() => {
     if (saving) return;
-    if (dirty) discardDialog.current?.showModal();
+    if (dirty || (quickCreate && onBack)) discardDialog.current?.showModal();
     else onCancel();
-  }, [dirty, onCancel, saving]);
+  }, [dirty, quickCreate, onBack, onCancel, saving]);
+
+  const requestBack = useCallback(() => {
+    if (saving) return;
+    if (onBack) onBack();
+    else requestCancel();
+  }, [onBack, requestCancel, saving]);
 
   useEffect(() => {
-    if (!quickCreate) return;
+    if (!quickCreate || !active) return;
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || event.defaultPrevented ||
           discardDialog.current?.open || generatorTarget || ruleModalOpen || draggingProbe) return;
       event.preventDefault();
-      if (!event.repeat) requestCancel();
+      if (!event.repeat) requestBack();
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [quickCreate, generatorTarget, ruleModalOpen, draggingProbe, requestCancel]);
+  }, [quickCreate, active, generatorTarget, ruleModalOpen, draggingProbe, requestBack]);
 
   const linked = webUris.some((r) => r.uri === association.uri) || desktopRuleUris.includes(association.uri)
     ? association.uri : "";
@@ -581,38 +588,19 @@ export function CipherEditor({
             cardholderName: cardholderName.trim() || null,
             brand: cardBrand.trim() || null,
             number: cardNumber.trim() || null,
-            expMonth: cardExpMonth.trim() || null,
+            expMonth: cardExpMonth.replace(/^0([1-9])$/, "$1") || null,
             expYear: cardExpYear.trim() || null,
             code: cardCode.trim() || null,
           }
         : null;
 
-    const identityPayload: VaultIdentity | null =
-      cipherType === 4
-        ? {
-            title: idTitle.trim() || null,
-            firstName: idFirstName.trim() || null,
-            middleName: idMiddleName.trim() || null,
-            lastName: idLastName.trim() || null,
-            address1: idAddress1.trim() || null,
-            address2: idAddress2.trim() || null,
-            address3: idAddress3.trim() || null,
-            city: idCity.trim() || null,
-            state: idState.trim() || null,
-            postalCode: idPostalCode.trim() || null,
-            country: idCountry.trim() || null,
-            company: idCompany.trim() || null,
-            email: idEmail.trim() || null,
-            phone: idPhone.trim() || null,
-            ssn: idSsn.trim() || null,
-            username: idUsername.trim() || null,
-            passportNumber: idPassportNumber.trim() || null,
-            licenseNumber: idLicenseNumber.trim() || null,
-          }
-        : null;
-
+    if (cipherType === databaseType && database.端口 && (!/^[0-9]{1,5}$/.test(database.端口) || +database.端口 < 1 || +database.端口 > 65535)) {
+      setError("端口请输入 1 到 65535 之间的整数");
+      return;
+    }
+    const identityPayload = cipherType === 4 ? writeProfile(profile) : null;
     const payload: CipherWriteInput = {
-      cipherType,
+      cipherType: cipherType === databaseType ? 2 : cipherType,
       folderId: folderId || null,
       name: name.trim(),
       favorite,
@@ -622,14 +610,14 @@ export function CipherEditor({
       notes: notes.trim() ? notes : null,
       uris: mergedUris,
       uriEntries: cipherType === 1 ? mergedUriEntries : null,
-      fields: [...fields, ...(cipherType === 1 && signupAccounts?.includes(username.trim()) ? [{
+      fields: [...(cipherType === databaseType ? databaseFields(database) : []), ...fields, ...(identityPayload?.fields ?? []), ...(cipherType === 1 && signupAccounts?.includes(username.trim()) ? [{
         name: username.trim() === signupAccounts[0] ? "注册用户名" : "注册邮箱",
         value: signupAccounts[username.trim() === signupAccounts[0] ? 1 : 0], fieldType: 0,
       }] : [])]
         .map((f) => ({ ...f, name: f.name.trim() }))
         .filter((f) => f.name || f.value),
       card: cardPayload,
-      identity: identityPayload,
+      identity: identityPayload?.identity ?? null,
     };
 
     setSaving(true);
@@ -677,7 +665,7 @@ export function CipherEditor({
               )}
             </>
           ) : <span className="flex-1 text-fg-muted">新建条目</span>}
-          <Button size="sm" variant="ghost" disabled={saving} onClick={requestCancel} className="h-7 shrink-0 gap-1 px-2">
+          <Button size="sm" variant="ghost" disabled={saving} onClick={requestBack} className="h-7 shrink-0 gap-1 px-2">
             <ArrowLeft className="size-3.5" />返回
           </Button>
           <dialog
@@ -686,7 +674,7 @@ export function CipherEditor({
             className="m-auto w-[min(340px,90vw)] rounded-xl border border-border bg-surface p-5 text-fg shadow-xl backdrop:bg-black/40"
           >
             <h3 id="discard-title" className="text-sm font-semibold">放弃这份草稿？</h3>
-            <p className="mt-2 leading-5 text-fg-muted">放弃后无法恢复。临时离开可以直接隐藏浮窗，下次打开继续填写。</p>
+            <p className="mt-2 leading-5 text-fg-muted">放弃后无法恢复。{onBack ? "临时离开请点返回，填写内容会保留，可继续编辑。" : "临时离开可以直接隐藏浮窗，下次打开继续填写。"}</p>
             <div className="mt-4 flex justify-end gap-2">
               <Button size="sm" variant="secondary" onClick={() => discardDialog.current?.close()}>继续编辑</Button>
               <Button size="sm" variant="danger" onClick={onCancel}>放弃草稿</Button>
@@ -701,12 +689,13 @@ export function CipherEditor({
             {isEdit ? `编辑条目 · ${initialCipher.name}` : "新建密码库条目"}
           </h2>
           {!isEdit && (
-            <div className="flex shrink-0 rounded-lg bg-surface-muted p-0.5 text-[11px]">
+            <div className="flex flex-wrap rounded-lg bg-surface-muted p-0.5 text-[11px]">
               {(
                 [
                   { type: 1, label: "登录", icon: KeyRound },
                   { type: 3, label: "卡片", icon: CreditCard },
                   { type: 4, label: "身份", icon: User },
+                  { type: databaseType, label: "数据库", icon: Database },
                   { type: 2, label: "笔记", icon: FileText },
                 ] as const
               ).map((opt) => {
@@ -731,7 +720,7 @@ export function CipherEditor({
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-2">
           <Button type="button" variant="ghost" size="sm" onClick={requestCancel} disabled={saving}>
-            取消
+            {quickCreate && onBack ? "放弃草稿" : "取消"}
           </Button>
           <Button type="submit" size="sm" disabled={saving || qrBusy || !name.trim()}>
             {saving ? (
@@ -769,21 +758,41 @@ export function CipherEditor({
           <div className="grid grid-cols-1 gap-3 @min-[580px]/editor:grid-cols-3">
             <div className="space-y-1 @min-[580px]/editor:col-span-2">
               <label className="block font-medium text-fg-muted">条目名称 *</label>
-              <Input
-                required
-                autoFocus
-                placeholder={
-                  cipherType === 3
-                    ? "例如：招商银行信用卡、Visa 借记卡"
-                    : cipherType === 4
-                      ? "例如：个人身份资料、常用收件信息"
-                      : cipherType === 2
-                        ? "例如：恢复码、服务器备忘、软件激活码"
-                        : "例如：GitHub、QQ 邮箱、公司内网"
-                }
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
+              <div className="relative">
+                <Input
+                  className="pr-10"
+                  required
+                  autoFocus
+                  placeholder={
+                    cipherType === 3
+                      ? "例如：招商银行信用卡、Visa 借记卡"
+                      : cipherType === 4
+                        ? "例如：个人身份资料、常用收件信息"
+                        : cipherType === databaseType ? "例如：测试环境 MySQL"
+                        : cipherType === 2
+                          ? "例如：恢复码、服务器备忘、软件激活码"
+                          : "例如：GitHub、QQ 邮箱、公司内网"
+                  }
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="收藏"
+                  aria-pressed={favorite}
+                  aria-description="收藏后在列表和快捷浮窗中优先显示"
+                  onClick={() => setFavorite(value => !value)}
+                  className="peer absolute right-0.5 top-1/2 -translate-y-1/2 text-fg-subtle hover:text-amber aria-pressed:text-amber"
+                >
+                  <Star aria-hidden className={`size-4 ${favorite ? "fill-current" : ""}`} />
+                </Button>
+                <span role="tooltip"
+                  className="pointer-events-none invisible absolute right-0 top-full z-10 mt-1 max-w-full rounded-lg border border-border bg-surface px-3 py-2 text-xs text-fg shadow-lg peer-hover:visible peer-focus-visible:visible">
+                  {favorite ? "取消收藏" : "加入收藏夹"} · 收藏后在列表和快捷浮窗中优先显示
+                </span>
+              </div>
             </div>
             <div className="space-y-1">
               <label className="block font-medium text-fg-muted">所属分组</label>
@@ -801,19 +810,6 @@ export function CipherEditor({
               </select>
             </div>
           </div>
-
-          <label className="inline-flex items-center gap-2 cursor-pointer select-none text-fg">
-            <input
-              type="checkbox"
-              checked={favorite}
-              onChange={(e) => setFavorite(e.target.checked)}
-              className="h-3.5 w-3.5 accent-primary"
-            />
-            <Star
-              className={`h-3.5 w-3.5 ${favorite ? "fill-amber text-amber" : "text-fg-subtle"}`}
-            />
-            加入收藏夹（列表与快捷浮窗优先置顶）
-          </label>
         </section>
 
         {/* 卡片信息区 */}
@@ -835,20 +831,21 @@ export function CipherEditor({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-fg-muted">发卡组织 / 品牌</label>
+                <label className="block font-medium text-fg-muted">卡片品牌</label>
                 <select
+                  aria-label="卡片品牌"
                   value={cardBrand}
                   onChange={(e) => setCardBrand(e.target.value)}
                   className="flex h-9 w-full rounded-lg border border-border bg-surface px-2.5 text-xs text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
                 >
                   <option value="">未选择</option>
                   {cardBrand &&
-                    !(CARD_BRANDS as readonly string[]).includes(cardBrand) && (
+                    !CARD_BRANDS.includes(cardBrand) && (
                       <option value={cardBrand}>{cardBrand}</option>
                     )}
                   {CARD_BRANDS.map((brand) => (
                     <option key={brand} value={brand}>
-                      {brand}
+                      {cardBrandLabel(brand)}
                     </option>
                   ))}
                 </select>
@@ -877,33 +874,8 @@ export function CipherEditor({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 @min-[580px]/editor:grid-cols-3">
-              <div className="space-y-1">
-                <label className="block font-medium text-fg-muted">到期月份</label>
-                <select
-                  value={cardExpMonth}
-                  onChange={(e) => setCardExpMonth(e.target.value)}
-                  className="flex h-9 w-full rounded-lg border border-border bg-surface px-2.5 text-xs text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
-                >
-                  <option value="">未选择</option>
-                  {CARD_MONTHS.map((m) => (
-                    <option key={m.value} value={m.value}>
-                      {m.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="space-y-1">
-                <label className="block font-medium text-fg-muted">到期年份</label>
-                <Input
-                  autoComplete="off"
-                  inputMode="numeric"
-                  placeholder="例如：2029"
-                  value={cardExpYear}
-                  onChange={(e) => setCardExpYear(e.target.value)}
-                  className="font-mono"
-                />
-              </div>
+            <div className="grid grid-cols-1 gap-3 @min-[380px]/editor:grid-cols-2">
+              <CardExpiry month={cardExpMonth} year={cardExpYear} onMonth={setCardExpMonth} onYear={setCardExpYear} />
               <div className="space-y-1">
                 <label className="block font-medium text-fg-muted">安全码（CVV）</label>
                 <div className="relative">
@@ -930,203 +902,30 @@ export function CipherEditor({
           </section>
         )}
 
-        {/* 身份信息区 */}
-        {cipherType === 4 && (
-          <>
-            <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
-              <div className="flex items-center gap-1.5 font-medium text-fg">
-                <User className="h-3.5 w-3.5 text-primary" />
-                个人信息与联系方式
+        {cipherType === databaseType && (
+          <section aria-label="数据库连接" className="divide-y divide-border rounded-xl border border-border bg-surface">
+            {databaseKeys.map(key => (
+              <div key={key} className="relative px-3 py-2 first:rounded-t-xl last:rounded-b-xl focus-within:z-10 focus-within:ring-2 focus-within:ring-inset focus-within:ring-primary">
+                <div className="text-[11px] font-medium leading-5 text-fg-muted">{key}</div>
+                {key === "类型" ? (
+                  <select aria-label="类型" className="h-6 w-full cursor-pointer bg-surface text-sm outline-none"
+                    value={database[key] || "其他"} onChange={e => setDatabase({ ...database, [key]: e.target.value })}>
+                    {database[key] && !engines.includes(database[key]) && <option>{database[key]}</option>}
+                    {engines.map(engine => <option key={engine}>{engine}</option>)}
+                  </select>
+                ) : (
+                  <SecretInput label={key} masked={isSecret(key)} value={database[key] ?? ""}
+                    placeholder={key === "端口" ? "1–65535" : key === "服务器" ? "主机名或 IP 地址" : key === "密码" ? "密码" : "文本"}
+                    inputMode={key === "端口" ? "numeric" : undefined}
+                    onChange={e => setDatabase({ ...database, [key]: e.target.value })}
+                    className="h-6 rounded-none border-0 bg-transparent py-0 pl-0 text-sm focus-visible:ring-0" />
+                )}
               </div>
-
-              <div className="grid grid-cols-2 gap-3 @min-[580px]/editor:grid-cols-4">
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">称谓</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="先生 / 女士 / Mr"
-                    value={idTitle}
-                    onChange={(e) => setIdTitle(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">姓</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="姓氏"
-                    value={idLastName}
-                    onChange={(e) => setIdLastName(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">名</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="名字"
-                    value={idFirstName}
-                    onChange={(e) => setIdFirstName(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">中间名</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="可选"
-                    value={idMiddleName}
-                    onChange={(e) => setIdMiddleName(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 @min-[580px]/editor:grid-cols-2">
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">邮箱</label>
-                  <Input
-                    type="email"
-                    autoComplete="off"
-                    placeholder="name@example.com"
-                    value={idEmail}
-                    onChange={(e) => setIdEmail(e.target.value)}
-                    className="font-mono"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">电话</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="手机号或座机号"
-                    value={idPhone}
-                    onChange={(e) => setIdPhone(e.target.value)}
-                    className="font-mono"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">公司 / 单位</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="可选"
-                    value={idCompany}
-                    onChange={(e) => setIdCompany(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">常用用户名</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="可选"
-                    value={idUsername}
-                    onChange={(e) => setIdUsername(e.target.value)}
-                    className="font-mono"
-                  />
-                </div>
-              </div>
-            </section>
-
-            <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
-              <div className="font-medium text-fg">证件号码</div>
-              <div className="grid grid-cols-1 gap-3 @min-[580px]/editor:grid-cols-3">
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">身份证 / 社保号</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="可选"
-                    value={idSsn}
-                    onChange={(e) => setIdSsn(e.target.value)}
-                    className="font-mono"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">护照号</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="可选"
-                    value={idPassportNumber}
-                    onChange={(e) => setIdPassportNumber(e.target.value)}
-                    className="font-mono"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">驾照号</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="可选"
-                    value={idLicenseNumber}
-                    onChange={(e) => setIdLicenseNumber(e.target.value)}
-                    className="font-mono"
-                  />
-                </div>
-              </div>
-            </section>
-
-            <section className="rounded-xl border border-border bg-surface p-4 space-y-3 text-xs">
-              <div className="font-medium text-fg">联系地址</div>
-              <div className="grid grid-cols-2 gap-3 @min-[580px]/editor:grid-cols-4">
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">国家 / 地区</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="例如：中国"
-                    value={idCountry}
-                    onChange={(e) => setIdCountry(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">省 / 州</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="例如：广东省"
-                    value={idState}
-                    onChange={(e) => setIdState(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">城市</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="例如：深圳市"
-                    value={idCity}
-                    onChange={(e) => setIdCity(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">邮政编码</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="例如：518000"
-                    value={idPostalCode}
-                    onChange={(e) => setIdPostalCode(e.target.value)}
-                    className="font-mono"
-                  />
-                </div>
-              </div>
-              <div className="space-y-2">
-                <div className="space-y-1">
-                  <label className="block font-medium text-fg-muted">详细地址 1</label>
-                  <Input
-                    autoComplete="off"
-                    placeholder="街道、小区、门牌号"
-                    value={idAddress1}
-                    onChange={(e) => setIdAddress1(e.target.value)}
-                  />
-                </div>
-                <div className="grid grid-cols-1 gap-2 @min-[580px]/editor:grid-cols-2">
-                  <Input
-                    autoComplete="off"
-                    placeholder="详细地址 2（楼栋/单元，可选）"
-                    value={idAddress2}
-                    onChange={(e) => setIdAddress2(e.target.value)}
-                  />
-                  <Input
-                    autoComplete="off"
-                    placeholder="详细地址 3（补充信息，可选）"
-                    value={idAddress3}
-                    onChange={(e) => setIdAddress3(e.target.value)}
-                  />
-                </div>
-              </div>
-            </section>
-          </>
+            ))}
+          </section>
         )}
+
+        {cipherType === 4 && <IdentityEditor data={profile} onChange={setProfile} />}
 
         {/* 登录凭据区 */}
         {cipherType === 1 && (
@@ -1221,12 +1020,12 @@ export function CipherEditor({
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="block font-medium text-fg-muted">
-                    动态验证码密钥（TOTP / Steam Guard，可选）
+              <div className="@container/otp space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <label htmlFor={totpInputId} className="font-medium text-fg-muted">
+                    动态码密钥 <span className="text-[11px] font-normal text-fg-subtle">可选</span>
                   </label>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div role="group" aria-label="从二维码导入密钥" className="flex shrink-0 items-center gap-0.5">
                     <input
                       ref={qrFileInputRef}
                       type="file"
@@ -1246,15 +1045,16 @@ export function CipherEditor({
                       size="sm"
                       disabled={qrBusy}
                       onClick={handleScanScreenQr}
-                      className="h-6 px-2 text-[11px]"
-                      title="截屏时临时隐藏 LiteWarden 窗口，识别网页上的 TOTP 二维码"
+                      className="h-7 gap-1 px-1.5 text-[11px] hover:text-primary"
+                      aria-label="截屏识别二维码"
+                      title="暂时隐藏 LiteWarden，截屏识别二维码"
                     >
                       {qrBusy ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <Loader2 className="size-3.5 animate-spin" />
                       ) : (
-                        <ScanLine className="h-3 w-3" />
+                        <ScanLine className="size-3.5" />
                       )}
-                      {qrBusy ? "识别中…" : "截屏识别"}
+                      <span className="hidden @[20rem]/otp:inline">{qrBusy ? "识别中" : "截屏"}</span>
                     </Button>
                     <Button
                       type="button"
@@ -1262,11 +1062,12 @@ export function CipherEditor({
                       size="sm"
                       disabled={qrBusy}
                       onClick={() => qrFileInputRef.current?.click()}
-                      className="h-6 px-2 text-[11px]"
-                      title="选择本地二维码截图文件（PNG / JPG / WebP）"
+                      className="h-7 gap-1 px-1.5 text-[11px] hover:text-primary"
+                      aria-label="选择二维码图片"
+                      title="选择本地二维码图片"
                     >
-                      <ImagePlus className="h-3 w-3" />
-                      选图识别
+                      <ImagePlus className="size-3.5" />
+                      <span className="hidden @[20rem]/otp:inline">选图</span>
                     </Button>
                     <Button
                       type="button"
@@ -1274,22 +1075,25 @@ export function CipherEditor({
                       size="sm"
                       disabled={qrBusy}
                       onClick={handlePasteClipboardQr}
-                      className="h-6 px-2 text-[11px]"
-                      title="识别剪贴板中的二维码截图（也可直接在下方输入框 Ctrl+V 贴图）"
+                      className="h-7 gap-1 px-1.5 text-[11px] hover:text-primary"
+                      aria-label="粘贴二维码图片"
+                      title="从剪贴板识别二维码，也可以在输入框按 Ctrl+V"
                     >
-                      <ClipboardPaste className="h-3 w-3" />
-                      剪贴板图片
+                      <ClipboardPaste className="size-3.5" />
+                      <span className="hidden @[20rem]/otp:inline">粘贴</span>
                     </Button>
                   </div>
                 </div>
                 <Input
+                  id={totpInputId}
                   autoComplete="off"
-                  placeholder="Base32 密钥、otpauth:// 链接，或直接 Ctrl+V 粘贴二维码截图"
+                  placeholder="输入密钥或粘贴二维码"
+                  title="支持 TOTP、Steam Guard 密钥和 otpauth:// 链接，可按 Ctrl+V 粘贴二维码图片"
                   readOnly={qrBusy}
                   value={totpSecret}
                   onChange={(e) => setTotpSecret(e.target.value)}
                   onPaste={handleTotpInputPaste}
-                  className="font-mono"
+                  className="font-mono placeholder:font-sans"
                 />
                 {qrStatus && <p className="text-[11px] text-success">{qrStatus}</p>}
                 {qrError && <p className="text-[11px] text-danger">{qrError}</p>}
@@ -1335,106 +1139,63 @@ export function CipherEditor({
             </section>
 
             {/* 网站地址与匹配检测 */}
-            <section className="rounded-xl border border-border bg-surface p-4 space-y-2.5 text-xs">
+            <section className="rounded-xl border border-border bg-surface p-4 space-y-2 text-xs">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5 font-medium text-fg">
-                  <Globe className="h-3.5 w-3.5 text-primary" />
-                  网站地址（URI）
+                  <Link2 className="size-4 text-primary" />
+                  网站与应用
+                  <Badge>{webUris.filter(row => row.uri.trim()).length}</Badge>
                 </div>
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
+                  className="h-7 gap-1 px-1.5 text-primary"
                   onClick={() =>
                     setWebUris((prev) => [...prev, { uri: "", matchType: null }])
                   }
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  添加网址
+                  添加地址
                 </Button>
               </div>
               <div className="space-y-2">
                 {webUris.map((item, idx) => {
-                  const selectedOpt =
-                    URI_MATCH_OPTIONS.find(
-                      (o) =>
-                        (o.matchType === null &&
-                          (item.matchType === null || item.matchType === undefined)) ||
-                        o.matchType === item.matchType,
-                    ) ?? URI_MATCH_OPTIONS[0];
-                  const suggestHostMatch =
-                    (item.matchType === null || item.matchType === undefined) &&
-                    hasExplicitPort(item.uri);
+                  const mobile = isMobileAppUri(item.uri);
+                  const AddressIcon = mobile ? Smartphone : Globe;
                   return (
-                    <div key={idx} className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <Input
-                          placeholder="https://example.com 或 http://192.168.1.10:5000"
-                          value={item.uri}
-                          onChange={(e) =>
-                            setWebUris((prev) =>
-                              prev.map((row, i) =>
-                                i === idx ? { ...row, uri: e.target.value } : row,
-                              ),
-                            )
-                          }
-                          className="min-w-0 flex-1 font-mono text-xs"
-                        />
-                        <select
-                          aria-label="网址匹配检测方式"
-                          title={`匹配检测：${selectedOpt.label} — ${selectedOpt.hint}`}
-                          value={
-                            item.matchType === null || item.matchType === undefined
-                              ? ""
-                              : String(item.matchType)
-                          }
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            const nextMatch = val === "" ? null : Number(val);
-                            setWebUris((prev) =>
-                              prev.map((row, i) =>
-                                i === idx ? { ...row, matchType: nextMatch } : row,
-                              ),
-                            );
+                    <div key={idx} className="flex min-h-10 items-center gap-1 rounded-lg border border-border bg-surface pl-3 pr-1 transition-colors focus-within:border-primary/60">
+                      <AddressIcon aria-hidden className="size-4 shrink-0 text-fg-subtle" />
+                      <Input
+                        aria-label={mobile ? "应用地址" : "网站地址"}
+                        placeholder="输入网址或应用地址"
+                        title={item.uri || "例如 https://example.com 或 androidapp://包名"}
+                        value={item.uri}
+                        onChange={(e) =>
+                          setWebUris((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, uri: e.target.value } : row,
+                            ),
+                          )
+                        }
+                        className="min-w-0 flex-1 truncate focus:text-clip border-0 bg-transparent px-1.5 font-mono text-xs placeholder:font-sans focus-visible:ring-0"
+                      />
+                      <AddressRule key={webUris.length} item={item} index={idx} onChange={matchType =>
+                        setWebUris(prev => prev.map((row, i) => i === idx ? { ...row, matchType } : row))
+                      } />
+                      {webUris.length > 1 && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="shrink-0 text-fg-subtle hover:bg-danger-soft hover:text-danger"
+                          aria-label={`移除地址 ${idx + 1}`}
+                          onClick={() => {
+                            setWebUris((prev) => prev.filter((_, i) => i !== idx));
                           }}
-                          className="h-9 w-28 shrink-0 rounded-lg border border-border bg-surface px-2 text-xs text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 cursor-pointer"
                         >
-                          {URI_MATCH_OPTIONS.map((opt) => (
-                            <option key={opt.value || "default"} value={opt.value}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                        {webUris.length > 1 && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() =>
-                              setWebUris((prev) => prev.filter((_, i) => i !== idx))
-                            }
-                          >
-                            <Trash2 className="h-3.5 w-3.5 text-fg-subtle" />
-                          </Button>
-                        )}
-                      </div>
-                      {suggestHostMatch && (
-                        <div className="flex items-center justify-between gap-2 rounded-md bg-primary-soft/50 px-2.5 py-1 text-[11px] text-primary">
-                          <span>检测到端口号，建议按「域（含端口）」匹配以避免同 IP 多服务串号</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setWebUris((prev) =>
-                                prev.map((row, i) =>
-                                  i === idx ? { ...row, matchType: 1 } : row,
-                                ),
-                              )
-                            }
-                            className="shrink-0 rounded border border-primary/40 bg-surface px-2 py-0.5 text-[10px] font-medium text-primary hover:bg-primary-soft cursor-pointer"
-                          >
-                            设为域（含端口）
-                          </button>
-                        </div>
+                          <Trash2 className="size-3.5" />
+                        </Button>
                       )}
                     </div>
                   );
@@ -1546,88 +1307,52 @@ export function CipherEditor({
         )}
 
         {/* 自定义字段 */}
-        <section className="rounded-xl border border-border bg-surface p-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 font-medium text-fg">
-              自定义字段
-              {fields.length > 0 && <Badge>{fields.length}</Badge>}
-            </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() =>
-                setFields((prev) => [...prev, { name: "", value: "", fieldType: 0 }])
-              }
-            >
-              <Plus className="h-3.5 w-3.5" />
-              添加字段
-            </Button>
-          </div>
-          {fields.length > 0 && (
-            <div className="space-y-2">
-              {fields.map((field, idx) => (
-                <div key={idx} className="grid grid-cols-1 gap-2 @min-[580px]/editor:grid-cols-12">
-                  <Input
-                    placeholder="字段名（如 工号）"
-                    value={field.name}
-                    onChange={(e) =>
-                      setFields((prev) =>
-                        prev.map((item, i) =>
-                          i === idx ? { ...item, name: e.target.value } : item,
-                        ),
-                      )
-                    }
-                    className="@min-[580px]/editor:col-span-4"
-                  />
-                  <SecretInput
-                    key={fields.length}
-                    label={field.name || "字段值"}
-                    masked={field.fieldType === 1}
-                    wrapperClassName="@min-[580px]/editor:col-span-5"
-                    placeholder="字段值"
-                    value={field.value}
-                    onChange={(e) =>
-                      setFields((prev) =>
-                        prev.map((item, i) =>
-                          i === idx ? { ...item, value: e.target.value } : item,
-                        ),
-                      )
-                    }
-                    className="font-mono"
-                  />
-                  <div className="flex items-center gap-1 @min-[580px]/editor:col-span-3">
-                    <select
-                      value={field.fieldType}
-                      onChange={(e) =>
-                        setFields((prev) =>
-                          prev.map((item, i) =>
-                            i === idx
-                              ? { ...item, fieldType: Number(e.target.value) }
-                              : item,
-                          ),
-                        )
-                      }
-                      className="flex h-9 min-w-0 flex-1 rounded-lg border border-border bg-surface px-2 text-xs text-fg"
-                    >
-                      <option value={0}>文本</option>
-                      <option value={1}>隐藏</option>
-                    </select>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      onClick={() =>
-                        setFields((prev) => prev.filter((_, i) => i !== idx))
-                      }
-                    >
-                      <Trash2 className="h-3.5 w-3.5 text-fg-subtle" />
-                    </Button>
-                  </div>
+        <section aria-label="自定义字段" className="divide-y divide-border rounded-xl border border-border bg-surface text-xs">
+          {fields.map((field, idx) => {
+            const hidden = field.fieldType === 1;
+            return (
+              <div key={idx} className="relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 px-3 py-2 first:rounded-t-xl focus-within:z-10 focus-within:ring-2 focus-within:ring-inset focus-within:ring-primary">
+                <Input ref={idx === fields.length - 1 ? lastFieldName : undefined}
+                  aria-label={`字段名 ${idx + 1}`} placeholder="字段名" autoComplete="off"
+                  value={field.name} onChange={e => updateField(idx, { name: e.target.value })}
+                  className="h-5 min-w-0 rounded-none border-0 bg-transparent p-0 text-[11px] font-medium text-fg-muted focus-visible:ring-0" />
+                <SecretInput
+                  key={fields.length}
+                  label={field.name || `字段值 ${idx + 1}`}
+                  masked={hidden}
+                  wrapperClassName="col-start-1 row-start-2"
+                  placeholder="字段值" value={field.value}
+                  onChange={e => updateField(idx, { value: e.target.value })}
+                  onKeyDown={e => {
+                    if (e.key !== "Tab" || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey ||
+                        e.nativeEvent.isComposing || idx !== fields.length - 1 || !field.value) return;
+                    e.preventDefault();
+                    if (!e.repeat) addField();
+                  }}
+                  className={`h-6 rounded-none border-0 bg-transparent py-0 pl-0 text-sm focus-visible:ring-0 ${hidden ? "pr-9" : "pr-0"}`}
+                />
+                <div className="col-start-2 row-span-2 row-start-1 flex items-center gap-1">
+                  <Button variant="secondary" size="sm" aria-pressed={hidden}
+                    aria-label={`字段 ${idx + 1} 的隐藏模式`}
+                    title={hidden ? "切换为文本，保存后默认显示" : "切换为隐藏，保存后默认遮盖"}
+                    className="h-6 w-14 gap-1 rounded-md px-1.5 text-[11px] text-fg-muted hover:text-fg aria-pressed:bg-primary-soft aria-pressed:text-primary aria-pressed:hover:bg-primary/15"
+                    onClick={() => updateField(idx, { fieldType: hidden ? 0 : 1 })}>
+                    {hidden ? <Lock className="size-3" /> : <Type className="size-3" />}
+                    {hidden ? "隐藏" : "文本"}
+                  </Button>
+                  <Button variant="ghost" size="icon" aria-label={`删除字段 ${idx + 1}`} title="删除字段"
+                    className="text-fg-subtle hover:bg-danger-soft hover:text-danger"
+                    onClick={() => setFields(prev => prev.filter((_, i) => i !== idx))}>
+                    <Trash2 className="size-3.5" />
+                  </Button>
                 </div>
-              ))}
-            </div>
-          )}
+              </div>
+            );
+          })}
+          <Button variant="ghost" size="sm" className="h-10 w-full justify-start gap-1.5 rounded-none px-3 text-primary first:rounded-t-xl last:rounded-b-xl hover:text-primary" onClick={addField}>
+            <Plus className="size-3.5" />
+            添加其他字段
+          </Button>
         </section>
 
         {/* 备注 */}
@@ -1657,5 +1382,149 @@ export function CipherEditor({
         }}
       />
     </form>
+  );
+}
+
+function AddressRule({ item, index, onChange }: {
+  item: VaultUri;
+  index: number;
+  onChange: (rule: number | null) => void;
+}) {
+  const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const tooltip = useRef<HTMLDivElement>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const hideHint = useCallback(() => {
+    window.clearTimeout(timer.current);
+    tooltip.current?.hidePopover();
+  }, []);
+  useEffect(() => hideHint, [hideHint]);
+
+  function showHint(button: HTMLButtonElement) {
+    hideHint();
+    timer.current = window.setTimeout(() => {
+      const tip = tooltip.current;
+      const menu = button.closest("[role=menu]");
+      if (!tip || !menu?.matches(":popover-open")) return;
+      const bounds = menu.getBoundingClientRect();
+      const row = button.getBoundingClientRect();
+      if (row.bottom <= bounds.top || row.top >= bounds.bottom) return;
+      tip.textContent = button.getAttribute("aria-description");
+      tip.showPopover();
+      const right = innerWidth - bounds.right - 16;
+      const left = bounds.left - 16;
+      const beside = Math.max(right, left) >= 140;
+      tip.style.maxWidth = Math.min(240, beside ? Math.max(right, left) : innerWidth - 16) + "px";
+      const x = right >= tip.offsetWidth ? bounds.right + 8 : bounds.left - tip.offsetWidth - 8;
+      const y = beside ? row.top + (row.height - tip.offsetHeight) / 2
+        : row.bottom + tip.offsetHeight + 16 <= innerHeight ? row.bottom + 6 : row.top - tip.offsetHeight - 6;
+      tip.style.left = Math.max(8, Math.min(x, innerWidth - tip.offsetWidth - 8)) + "px";
+      tip.style.top = Math.max(8, Math.min(y, innerHeight - tip.offsetHeight - 8)) + "px";
+    }, 300);
+  }
+
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const menu = document.getElementById(id);
+    const dismiss = (e: Event) => {
+      if (e.target !== menu) menu?.hidePopover();
+    };
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("scroll", dismiss, true);
+    return () => {
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("scroll", dismiss, true);
+    };
+  }, [id, open]);
+
+  const mobile = isMobileAppUri(item.uri);
+  const rule = item.matchType ?? null;
+  const options = URI_MATCH_OPTIONS
+    .filter(o => !mobile || o.matchType === null || o.matchType === 5 || o.matchType === rule)
+    .map(o => {
+      if (!mobile || o.matchType === 5) return o;
+      if (o.matchType === null) return { ...o, label: "按包名匹配", hint: "应用包名必须完全一致" };
+      return { ...o, label: "原规则 · " + o.label, hint: [0, 1, 3].includes(o.matchType)
+        ? "应用按完整包名匹配" : "此规则不参与应用包名匹配" };
+    });
+  const current = options.find(o => o.matchType === rule);
+  const label = current?.label ?? "原有规则";
+  const color = rule === null ? "bg-surface-muted text-fg-muted hover:bg-surface-hover"
+    : rule === 5 ? "bg-danger-soft text-danger hover:text-danger hover:bg-danger/15"
+    : "bg-primary-soft text-primary hover:text-primary hover:bg-primary/15";
+
+  return (
+    <>
+      <Button ref={trigger} variant="ghost" size="sm" popoverTarget={id}
+        aria-label={`地址 ${index + 1} 的匹配规则：${label}`} aria-expanded={open} aria-haspopup="menu"
+        title={current?.hint ?? "保留原有设置"}
+        className={`h-6 shrink-0 gap-1 px-2 text-[11px] ${color}`}>
+        {mobile && rule === null ? "按包名" : mobile && rule !== 5 ? "原有规则" : label}
+        <ChevronDown className="size-3" />
+      </Button>
+      <div id={id} popover="auto" role="menu" aria-label="匹配规则"
+        className="fixed inset-auto m-0 w-40 max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-xl border border-border bg-surface p-1 text-fg shadow-lg"
+        onBeforeToggle={e => { if (e.target === e.currentTarget) hideHint(); }}
+        onScroll={hideHint}
+        onToggle={e => {
+          if (e.target !== e.currentTarget) return;
+          const menu = e.currentTarget;
+          const shown = menu.matches(":popover-open");
+          setOpen(shown);
+          if (!shown || !trigger.current) return;
+          const rect = trigger.current.getBoundingClientRect();
+          const below = innerHeight - rect.bottom;
+          const up = below < menu.scrollHeight + 12 && rect.top > below;
+          menu.style.maxHeight = Math.max(0, (up ? rect.top : below) - 12) + "px";
+          menu.style.top = (up ? rect.top - menu.offsetHeight - 4 : rect.bottom + 4) + "px";
+          menu.style.left = Math.max(8, Math.min(rect.right, innerWidth - 8) - menu.offsetWidth) + "px";
+          const target = menu.querySelector<HTMLButtonElement>('[aria-checked="true"]') ?? menu.querySelector("button");
+          target?.focus({ preventScroll: true });
+          target?.scrollIntoView({ block: "nearest" });
+        }}
+        onBlur={e => {
+          if (e.relatedTarget !== trigger.current && !e.currentTarget.contains(e.relatedTarget)) e.currentTarget.hidePopover();
+        }}
+        onKeyDown={e => {
+          const menu = e.currentTarget;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            menu.hidePopover();
+            trigger.current?.focus();
+          } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            const buttons = Array.from(menu.querySelectorAll("button"));
+            const next = buttons.indexOf(e.target as HTMLButtonElement) + (e.key === "ArrowDown" ? 1 : -1);
+            const target = buttons[(next + buttons.length) % buttons.length];
+            target.focus();
+            showHint(target);
+          }
+        }}>
+        {options.map(o => (
+          <div key={o.value} className={o.matchType === 5 ? "mt-1 border-t border-border pt-1" : undefined}>
+            <button type="button" role="menuitemradio" aria-checked={o.matchType === rule}
+              aria-description={o.matchType === 1 && !mobile && hasExplicitPort(item.uri)
+                ? "地址含端口，建议匹配此服务" : o.hint}
+              className={`flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-xs hover:bg-surface-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary/50 aria-checked:bg-primary-soft aria-checked:text-primary ${o.matchType === 5 ? "text-danger hover:bg-danger-soft" : ""}`}
+              onPointerEnter={e => { if (e.pointerType !== "touch") showHint(e.currentTarget); }}
+              onPointerLeave={hideHint}
+              onFocus={e => { if (open && e.currentTarget.matches(":focus-visible")) showHint(e.currentTarget); }}
+              onBlur={hideHint}
+              onClick={e => {
+                e.currentTarget.closest<HTMLElement>("[popover]")?.hidePopover();
+                trigger.current?.focus();
+                onChange(o.matchType);
+              }}>
+              <Check className={`size-3.5 shrink-0 ${o.matchType === rule ? "" : "invisible"}`} />
+              <span className="font-medium">{o.label}</span>
+            </button>
+          </div>
+        ))}
+        <div ref={tooltip} role="tooltip" popover="manual"
+          className="pointer-events-none fixed inset-auto m-0 w-max rounded-lg border border-border bg-surface px-3 py-2 text-xs leading-5 text-fg shadow-lg" />
+      </div>
+    </>
   );
 }

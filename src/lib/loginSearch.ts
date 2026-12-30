@@ -41,3 +41,11 @@ export function initials(value: string) {
     return initial;
   }).join("");
 }
+
+// 较长的站点名有连续命中时，隐藏仅靠分散字母凑出的弱匹配。短缩写和无命中时仍支持模糊搜索。
+export function preferLiteral<T>(items: T[], query: string, fields: (item: T) => string[]): T[] {
+  const term = query.trim().toLowerCase();
+  if (!/^[a-z0-9.-]{4,}$/.test(term)) return items;
+  const direct = items.filter(item => fields(item).some(value => value.toLowerCase().includes(term)));
+  return direct.length ? direct : items;
+}

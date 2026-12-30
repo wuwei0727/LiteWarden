@@ -42,3 +42,10 @@ cargo test -p litewarden-core
 pnpm exec tsc --noEmit
 cargo check --workspace
 ```
+
+## 5. Windows 前台输入验收
+
+- 默认使用 Slipwing。仅在用户明确授权前台键盘操作后，才对指定窗口进行输入。先确认目标输入框为空且已聚焦，用户操作键鼠或焦点变化时立即停止。
+- LiteWarden 的窗口属于主进程，键盘焦点可能在 WebView2 子进程。若 Slipwing 返回 `not_delivered`，先确认输入框未变化。用 `GetForegroundWindow`、`GetGUIThreadInfo` 和 `GetAncestor(GA_ROOT)` 核对前台窗口、焦点控件和根窗口，核实 WebView2 的父进程确为当前 LiteWarden。每次重新获取窗口句柄和 PID。
+- 已授权且以上核对通过时，可用 PowerShell 加载 `System.Windows.Forms`，通过 `[System.Windows.Forms.SendKeys]::SendWait(...)` 逐键模拟输入。数字 PIN 实测间隔 75 毫秒，每个字符前复核焦点。用安全输入通道接收 PIN，不写入命令行、文件、日志或剪贴板。仅在掩码数量正确且焦点未变时提交解锁，随后核对标题栏的“锁定”按钮。结果不明时不要重复提交。
+- 桌面填充验收需区分真实应用与测试窗口。使用虚构数据，检查两栏实际变化，清理本次输入，不提交登录。工具报告已发送不能代替界面核验。

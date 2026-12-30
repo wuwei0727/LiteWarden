@@ -2,7 +2,7 @@ use super::*;
 use std::sync::Arc;
 use target::LoginStatus;
 
-// 只订阅这一对控件中的密码框。事件没有文本载荷，键盘后备信号也只有序号。
+// 订阅已识别的单个控件。事件没有文本载荷，键盘后备信号也只有序号。
 #[implement(IUIAutomationEventHandler)]
 struct Changed(Arc<AtomicBool>);
 
@@ -16,6 +16,84 @@ impl IUIAutomationEventHandler_Impl for Changed_Impl {
             post(Message::LoginChanged);
         }
         Ok(())
+    }
+}
+
+// 独立账号框在编辑后订阅；配对表单只订阅已核实的账号框，不能把密码变化当成账号。
+pub(super) struct AccountStep {
+    target: Target,
+    account: IUIAutomationElement,
+    session: uuid::Uuid,
+    uia: IUIAutomation,
+    handler: IUIAutomationEventHandler,
+    changed: Arc<AtomicBool>,
+    due: Option<Instant>,
+    expires: Instant,
+}
+
+impl AccountStep {
+    pub(super) fn start(p: &Popup, state: &AppState, uia: &IUIAutomation) -> Option<Self> {
+        if !p.settings.auto_totp || !p.settings.username || p.data.expanded
+            || p.data.accounts.is_some() || p.data.needs_mask() || !p.target.single_page()
+            || p.target.registration.is_some()
+            || !p.data.rows.iter().any(|r| r.kind == Match::Direct)
+        { return None; }
+        let standalone = p.data.mode == "username" && !p.data.paired && p.target.kind == Field::Username;
+        let account = if standalone {
+            p.target.login_field().clone()
+        } else if matches!(p.data.mode, "both" | "password") {
+            p.target.paired_account_field()?
+        } else { return None; };
+        let session = state.session.try_lock().ok()?.as_ref()?.session_id;
+        let changed = Arc::new(AtomicBool::new(false));
+        let handler: IUIAutomationEventHandler = Changed(changed.clone()).into();
+        unsafe {
+            uia.AddAutomationEventHandler(UIA_Text_TextChangedEventId, &account,
+                TreeScope_Element, None, &handler).ok()?;
+        }
+        crate::diag_log::debug("browser-popup", if standalone { "独立账号框已编辑，等待核验" } else { "已监听配对账号框，等待编辑" });
+        let now = Instant::now();
+        Some(Self {
+            target: p.target.clone(), account, session, uia: uia.clone(), handler, changed,
+            due: standalone.then_some(now + Duration::from_millis(150)), expires: now + totp::WINDOW,
+        })
+    }
+
+    pub(super) fn wait(&self) -> Duration {
+        self.due.unwrap_or(self.expires).saturating_duration_since(Instant::now())
+    }
+
+    pub(super) fn finished(&mut self, state: &AppState, follow: &mut Option<totp::Follow>) -> bool {
+        let now = Instant::now();
+        if now >= self.expires || unsafe { GetForegroundWindow() } != self.target.hwnd {
+            return true;
+        }
+        if self.changed.swap(false, Ordering::AcqRel) {
+            *follow = None;
+            self.due = Some(now + Duration::from_millis(150));
+        }
+        if self.due.is_none_or(|at| now < at) { return false; }
+        self.due = None;
+        let Some(value) = self.target.edited_account(&self.uia, &self.account) else { return true; };
+        let Ok(guard) = state.session.try_lock() else {
+            self.due = Some(now + Duration::from_millis(150));
+            return false;
+        };
+        let Some(session) = guard.as_ref().filter(|s| s.session_id == self.session) else { return true; };
+        *follow = totp::Follow::from_account(&self.target, session, value.trim());
+        if follow.is_some() {
+            crate::diag_log::debug("browser-popup", "手输账号已唯一匹配，仅等待验证器");
+        }
+        false
+    }
+}
+
+impl Drop for AccountStep {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.uia.RemoveAutomationEventHandler(UIA_Text_TextChangedEventId,
+                &self.account, &self.handler);
+        }
     }
 }
 

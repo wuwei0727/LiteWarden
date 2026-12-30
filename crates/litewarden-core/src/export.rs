@@ -325,6 +325,7 @@ mod tests {
 
     fn sample_snapshot() -> VaultSnapshot {
         VaultSnapshot {
+            equivalent_domains: Vec::new(),
             profile: AccountSummary {
                 id: "u1".into(),
                 email: "alice@example.com".into(),
@@ -455,6 +456,13 @@ mod tests {
             c.identity = (kind == 4).then(|| crate::models::VaultIdentity {
                 first_name: Some("Example".into()), ..Default::default()
             });
+            if kind == 4 {
+                c.fields.push(crate::models::VaultField {
+                    name: "LW-ID1/居住证/证件号码".into(),
+                    value: "demo-id".into(),
+                    field_type: 1,
+                });
+            }
             source.ciphers.push(c);
         }
         let password = "fixture-backup-only";
@@ -486,6 +494,8 @@ mod tests {
         assert_eq!(by_type(1).uris, source.ciphers[0].uris);
         assert_eq!(by_type(2).notes, source.ciphers[1].notes);
         assert_eq!(by_type(3).card.as_ref().unwrap().number.as_deref(), Some("4242424242424242"));
+        assert!(by_type(4).fields.iter().any(|f| f.name == "LW-ID1/居住证/证件号码"
+            && f.field_type == 1 && f.value == "demo-id"));
         assert_eq!(by_type(4).identity.as_ref().unwrap().first_name.as_deref(), Some("Example"));
         assert!(crate::restore::inspect(&raw, password, &restored).unwrap()
             .iter().all(|row| row.status != "新增"));

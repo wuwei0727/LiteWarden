@@ -21,6 +21,29 @@ fn bounds(hwnd: HWND) -> Option<RECT> {
     Some(r)
 }
 
+// 独立密码编辑器可能是可见的顶层 Edit，实际输入框仍绘制在所属窗口。
+fn password_owner(edit: HWND) -> Option<HWND> {
+    unsafe {
+        let mut class = [0u16; 16];
+        if GetClassNameW(edit, &mut class) != 4
+            || !String::from_utf16_lossy(&class[..4]).eq_ignore_ascii_case("Edit")
+            || GetWindowLongW(edit, GWL_STYLE) & ES_PASSWORD == 0
+        {
+            return None;
+        }
+        let owner = GetWindow(edit, GW_OWNER).ok()?;
+        let (mut a, mut b) = (0, 0);
+        let tid = GetWindowThreadProcessId(edit, Some(&mut a));
+        (tid != 0 && tid == GetWindowThreadProcessId(owner, Some(&mut b))
+            && a == b && IsWindowVisible(owner).as_bool() && !IsIconic(owner).as_bool())
+            .then_some(owner)
+    }
+}
+
+pub(super) fn login_surface(hwnd: HWND) -> HWND {
+    password_owner(hwnd).unwrap_or(hwnd)
+}
+
 // Some renderers delegate keyboard input to an invisible helper on the same UI thread.
 fn input_window(hwnd: HWND, pid: u32) -> Option<isize> {
     unsafe {
@@ -33,7 +56,7 @@ fn input_window(hwnd: HWND, pid: u32) -> Option<isize> {
             || b != pid
             || !IsWindowVisible(hwnd).as_bool()
             || IsIconic(hwnd).as_bool()
-            || (active != hwnd && IsWindowVisible(active).as_bool())
+            || (active != hwnd && IsWindowVisible(active).as_bool() && password_owner(active) != Some(hwnd))
         {
             return None;
         }
@@ -45,35 +68,10 @@ fn input_window(hwnd: HWND, pid: u32) -> Option<isize> {
         if gui.hwndFocus.0.is_null() || GetAncestor(gui.hwndFocus, GA_ROOT) != active {
             return None;
         }
+        if active != hwnd && password_owner(active) == Some(hwnd) {
+            return (gui.hwndFocus == active).then_some(hwnd.0 as isize);
+        }
         Some(gui.hwndFocus.0 as isize)
-    }
-}
-
-// Some frameworks activate a hidden message window. Only use a unique visible peer.
-fn foreground_surface() -> HWND {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() || IsWindowVisible(fg).as_bool() {
-            return fg;
-        }
-        let tid = GetWindowThreadProcessId(fg, None);
-        let mut current = GetTopWindow(None);
-        let mut peer = HWND::default();
-        for _ in 0..256 {
-            let Ok(w) = current else { break };
-            if GetWindowThreadProcessId(w, None) == tid
-                && IsWindowVisible(w).as_bool()
-                && !IsIconic(w).as_bool()
-                && bounds(w).is_some_and(|r| r.right - r.left >= 150 && r.bottom - r.top >= 90)
-            {
-                if !peer.0.is_null() {
-                    return fg;
-                }
-                peer = w;
-            }
-            current = GetWindow(w, GW_HWNDNEXT);
-        }
-        peer
     }
 }
 
@@ -138,7 +136,9 @@ impl Frame {
     }
     // Locate aligned outlines or solid field backgrounds.
     fn pair(&self, p: POINT) -> Option<[RECT; 2]> {
-        self.column(p, false).or_else(|| self.column(p, true))
+        self.column(p, false).or_else(|| self.column(p, true)).or_else(|| {
+            self.discover_mixed().filter(|pair| pair.iter().any(|r| inside(*r, p)))
+        })
     }
 
     // Sample vertical slices, including the previous relative position, without moving the pointer.
@@ -173,8 +173,36 @@ impl Frame {
                     *other_flat && (other[1] == pair[0] || other[0] == pair[1])
                 })
         });
-        let first = remaining.next()?.1;
+        let Some(&(_, first)) = remaining.next() else {
+            return found.is_empty().then(|| self.discover_mixed()).flatten();
+        };
         remaining.next().is_none().then_some(first)
+    }
+    // 渐变焦点边框和低对比度底色可同时出现。按纵向色差追踪横边，
+    // 不要求整条边同色。只有原算法完全没有候选时才使用。
+    fn discover_mixed(&self) -> Option<[RECT; 2]> {
+        let mut result = None;
+        for x in (self.r.left + 32..self.r.right).step_by(80) {
+            let mut edges = Vec::<(i32, i32, i32)>::new();
+            for y in self.r.top + 5..self.r.bottom - 5 {
+                let edge = |x| {
+                    distance(self.pixel(x, y - 3), self.pixel(x, y + 3)) >= 12
+                        && distance(self.pixel(x, y), self.pixel(x, y - 1)) >= 8
+                };
+                if !edge(x) { continue; }
+                let (mut l, mut r) = (x, x);
+                while l > self.r.left && edge(l - 1) { l -= 1; }
+                while r < self.r.right - 1 && edge(r + 1) { r += 1; }
+                if !(130..=1350).contains(&(r - l)) || l == self.r.left || r == self.r.right - 1 { continue; }
+                if edges.last().is_some_and(|e| y - e.2 <= 4) { continue; }
+                edges.push((l, r, y));
+            }
+            for pair in Self::aligned_pairs(&edges) {
+                if result.is_some_and(|previous| previous != pair) { return None; }
+                result = Some(pair);
+            }
+        }
+        result
     }
     fn column(&self, p: POINT, flat: bool) -> Option<[RECT; 2]> {
         if !inside(self.r, p) {
@@ -233,6 +261,9 @@ impl Frame {
                 strength = contrast;
             }
         }
+        Self::aligned_pairs(&edges)
+    }
+    fn aligned_pairs(edges: &[(i32, i32, i32)]) -> Vec<[RECT; 2]> {
         let mut pairs = vec![];
         for e in edges.windows(4) {
             let (l, r, y) = e[0];
@@ -365,6 +396,12 @@ impl Frame {
                         }
                     }
                 }
+                // 同一行的找回链接不是密码提示，单独的找回/重置表单仍然排除。
+                if let Some((label, _)) = labels[1].split_once("找回")
+                    && password_hint(label)
+                {
+                    labels[1] = label.to_owned();
+                }
                 for i in 0..2 {
                     recognized[i].push(' ');
                     recognized[i].push_str(&labels[i]);
@@ -403,7 +440,8 @@ fn account_hint(user: &str) -> bool {
     if user.contains('@')
         || user
             .split_whitespace()
-            .any(|word| word.chars().filter(char::is_ascii_digit).count() >= 3)
+            .any(|word| word.chars().filter(char::is_ascii_digit).count() >= 3
+                && (!word.contains("输入") || word.as_bytes().windows(3).any(|r| r.iter().all(u8::is_ascii_digit))))
         || user.contains("搜索")
         || user.contains("search")
     {
@@ -502,17 +540,15 @@ impl Form {
             Plan::Password => Some("仅填密码"),
         }
     }
-    pub(super) fn anchor(&self) -> [i32; 2] {
-        let r = self.fields[0];
-        let w = self.window;
-        [
-            (r.left + r.right - 2 * w.left) * 500 / (w.right - w.left).max(1),
-            (r.top + r.bottom - 2 * w.top) * 500 / (w.bottom - w.top).max(1),
-        ]
+    fn same_input(&self, hwnd: HWND, pid: u32) -> bool {
+        let Some(current) = input_window(hwnd, pid) else { return false };
+        current == self.focus || ((current == hwnd.0 as isize || self.focus == hwnd.0 as isize)
+            && unsafe { GetForegroundWindow() } != hwnd
+            && password_owner(unsafe { GetForegroundWindow() }) == Some(hwnd))
     }
     fn frame(&self, info: &TargetWindowInfo) -> Option<Frame> {
         let hwnd = HWND(info.hwnd as _);
-        if bounds(hwnd)? != self.window || input_window(hwnd, info.pid)? != self.focus {
+        if bounds(hwnd)? != self.window || !self.same_input(hwnd, info.pid) {
             return None;
         }
         let [a, b] = self.fields;
@@ -628,7 +664,7 @@ impl Form {
             super::super::window_probe::get_window_title(HWND(info.hwnd as _)) == info.title
                 && !cancel()
                 && !autotype::typing_interrupted()
-                && input_window(HWND(info.hwnd as _), info.pid) == Some(self.focus)
+                && self.same_input(HWND(info.hwnd as _), info.pid)
         };
         let active = |index| {
             ok() && self
@@ -705,8 +741,30 @@ impl Form {
             return Err("账号框内容已变化");
         }
         autotype::visual_text(name, || active(0))?;
-        if !active(0) || !autotype::visual_tab(false) || !wait(1) {
-            return Err("未确认密码框焦点，已停止");
+        // SendInput 成功只说明事件已排队。先等账号框重绘，未写入时不发送 Tab。
+        let mut changed = false;
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(30));
+            if !ok() {
+                return Err("账号输入被打断或目标窗口已变化");
+            }
+            let frame = self.frame(info).ok_or("账号框已不可见")?;
+            if frame.active(r) != Some(0) {
+                return Err("账号框焦点已变化，已停止");
+            }
+            if !stamp(&frame, r[0]).similar(self.stamp[0]) {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return Err("账号框未响应输入，请尝试以普通权限重开目标应用");
+        }
+        if !active(0) || !autotype::visual_tab(false) {
+            return Err("账号输入后无法切换焦点，已停止");
+        }
+        if !wait(1) {
+            return Err("账号框已更新，但未确认密码框焦点，已停止");
         }
         let f = self.frame(info).ok_or("窗口已变化")?;
         if stamp(&f, self.fields[0]).similar(self.stamp[0])
@@ -714,7 +772,14 @@ impl Form {
         {
             return Err("账号写入或空密码提示未确认");
         }
-        autotype::visual_text(password, || active(1))?;
+        let editor = unsafe { GetForegroundWindow() };
+        if password_owner(editor) == Some(HWND(info.hwnd as _)) {
+            autotype::type_native_password(editor.0 as isize, password, false, || {
+                (unsafe { GetForegroundWindow() } == editor) && active(1)
+            })?;
+        } else {
+            autotype::visual_text(password, || active(1))?;
+        }
         std::thread::sleep(Duration::from_millis(100));
         if !self
             .frame(info)
@@ -726,151 +791,39 @@ impl Form {
     }
 }
 
-// No OCR on the popup event thread. Only explicitly matched, unlocked desktop apps qualify.
-pub(super) fn start(app: AppHandle) {
-    std::thread::spawn(move || {
-        if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
-            return;
-        }
-        let Ok(uia) = super::super::browser_url::automation() else {
-            return;
-        };
-        let state = app.state::<AppState>();
-        let mut cache = None;
-        let mut down = false;
-        let mut last = None;
-        let mut due = None;
-        let mut poll = Instant::now();
-        let mut retry = false;
-        loop {
-            std::thread::sleep(Duration::from_millis(24));
-            let key = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) };
-            let was = std::mem::replace(&mut down, key < 0);
-            let click = !down && (was || key & 1 != 0);
-            if poll.elapsed() >= Duration::from_millis(200) {
-                poll = Instant::now();
-                let fg = foreground_surface();
-                let signature = (fg.0 as isize, bounds(fg));
-                if last != Some(signature) {
-                    last = Some(signature);
-                    retry = true;
-                    due = Some(Instant::now() + Duration::from_millis(360));
-                }
-            }
-            if down || (!click && !due.is_some_and(|t| Instant::now() >= t)) {
-                continue;
-            }
-            if !click {
-                due = None;
-            }
-            if quick::suppressed() || save::active() {
-                continue;
-            }
-            let mut p = POINT::default();
-            if unsafe { GetCursorPos(&mut p) }.is_err() {
-                continue;
-            }
-            let hwnd = if click {
-                root_at(p)
-            } else {
-                foreground_surface()
-            };
-            let mut pid = 0;
-            unsafe {
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            }
-            // 点击或窗口切换补查焦点。只传位置，识别线程仍须核验实际焦点和文档。
-            if pid != 0 && pid != std::process::id() && (super::target::browser_surface(hwnd) || click)
-                && state.browser_popup().enabled && ACTIVE_HWND.load(Ordering::Acquire)==0
-            {
-                focus::wake(hwnd, click.then_some(p));
-            }
-            if pid == 0 || pid == std::process::id() || input_window(hwnd, pid).is_none() {
-                continue;
-            }
-            let settings = state.browser_popup();
-            if !settings.desktop_enabled || !state.session.try_lock().is_ok_and(|s| s.is_some()) {
-                continue;
-            }
-            let Some((exe, _)) = super::super::window_probe::query_process_image(pid) else {
-                continue;
-            };
-            if litewarden_core::matcher::is_browser_executable(&exe)
-                || settings.excluded_apps.contains(&exe.to_lowercase())
-            {
-                continue;
-            }
-            let Some(info) = super::super::window_probe::inspect_hwnd(hwnd) else {
-                continue;
-            };
-            if info.is_browser || info.is_elevated || !desktop::eligible(&state, &info) {
-                continue;
-            }
-            std::thread::sleep(Duration::from_millis(settings.delay_ms.max(100)));
-            let Ok(root) = (unsafe { uia.ElementFromHandle(hwnd) }) else {
-                continue;
-            };
-            if !quick::edits(&uia, &root, false).is_some_and(|e| e.is_empty()) {
-                if !click && unsafe { GetForegroundWindow() } == hwnd {
-                    post(Message::Focus);
-                }
-                continue;
-            }
-            if !settings.desktop_visual
-                || !super::target::allows_visual(&uia, &root)
-                || !state.browser_popup().desktop_visual
-                || !desktop::eligible(&state, &info)
-            {
-                continue;
-            }
-            let previous = cache
-                .filter(|(h, id, _)| *h == info.hwnd && *id == info.pid)
-                .map(|(_, _, f)| f);
-            let hint = if click {
-                None
-            } else {
-                desktop::hint(&state, &info)
-            };
-            let detected = Form::detect(&info, click.then_some(p), previous, hint).or_else(|| {
-                if !click {
-                    return None;
-                }
-                // The previous popup's shadow and focus animation can briefly obscure borders.
-                if previous.is_some_and(|old| {
-                    old.window == bounds(hwnd).unwrap_or_default()
-                        && !old.fields.iter().any(|&r| inside(r, p))
-                }) {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(200));
-                if quick::suppressed()
-                    || save::active()
-                    || root_at(p) != hwnd
-                    || !state.browser_popup().desktop_visual
-                    || !desktop::eligible(&state, &info)
-                {
-                    return None;
-                }
-                Form::detect(&info, Some(p), previous, None)
-            });
-            if let Some(form) = detected {
-                due = None;
-                cache = Some((info.hwnd, info.pid, form));
-                post(Message::Visual(Box::new((info, form))));
-            } else {
-                if !click && retry {
-                    retry = false;
-                    due = Some(Instant::now() + Duration::from_millis(750));
-                }
-                crate::diag_log::debug("desktop-visual", "未找到唯一登录双框或窗口已变化");
-            }
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "仅限明确授权的空白桌面登录窗，填入虚构数据，不提交"]
+    fn live_desktop_quick_fill() {
+        use windows::Win32::UI::HiDpi::*;
+        use litewarden_core::matcher::AutoTypeStep::{Text, Tab};
+        use super::super::quick;
+        unsafe { let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+        let hwnd = unsafe { GetForegroundWindow() };
+        let info = super::super::super::window_probe::inspect_hwnd(hwnd).unwrap();
+        assert_eq!(info.hwnd.to_string(), std::env::var("LW_TEST_HWND").unwrap());
+        assert_eq!(info.pid.to_string(), std::env::var("LW_TEST_PID").unwrap());
+        assert_eq!(info.exe_name.to_lowercase(), std::env::var("LW_TEST_EXE").unwrap());
+        assert!(!info.is_browser);
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap(); }
+        let form = Form::detect(&info, None, None, None).expect("empty login form");
+        assert_eq!(form.plan, Plan::Both);
+        assert!(form.valid(&info) && !form.idle && form.selected == 0);
+        let _guard = super::super::super::autotype::InterruptGuard::start();
+        let cancel = || super::super::super::autotype::typing_interrupted();
+        let result = quick::fill(
+            &info, &[Text("90000000123".into()), Tab, Text("TestOnly938".into())],
+            "{USERNAME}{TAB}{PASSWORD}", true,
+            quick::Selection { id: "test", session: uuid::Uuid::nil(), bound: true, visual: true, shown_site: None },
+            &cancel, &|| cancel() || unsafe { GetForegroundWindow() } != hwnd,
+        );
+        eprintln!("result={result:?} interrupted={} same_input={} owned_password={} focus={:?}",
+            cancel(), form.same_input(hwnd, info.pid), password_owner(unsafe { GetForegroundWindow() }) == Some(hwnd),
+            form.frame(&info).and_then(|f| f.active(form.fields)));
+        assert_eq!(result, Ok(true));
+    }
     #[test]
     fn partial_requires_the_empty_field_to_be_clicked() {
         assert_eq!(
@@ -894,6 +847,9 @@ mod tests {
     #[test]
     fn reject_non_login() {
         assert!(labels_match("输入账号", "输入密码"));
+        assert!(labels_match("0输入00号/id/邮箱", "输入00密码"));
+        assert!(!labels_match("输入123号/邮箱", "输入密码"));
+        assert!(!labels_match("账号123", "密码"));
         assert!(!labels_match("邮箱", "确认密码"));
         assert!(!labels_match("搜索", "密码"));
     }
@@ -1013,6 +969,27 @@ mod tests {
         }
         assert!(f.discover(None).is_none());
     }
+    #[test]
+    #[ignore = "仅在独立的本地桌面测试窗口写入虚构数据"]
+    fn visual_desktop_fill() {
+        use windows::Win32::UI::HiDpi::*;
+        unsafe { let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap(); }
+        let hwnd = unsafe { GetForegroundWindow() };
+        let info = super::super::super::window_probe::inspect_hwnd(hwnd).unwrap();
+        assert_eq!(info.title, std::env::var("LW_DESKTOP_FIXTURE").unwrap());
+        assert!(info.title.starts_with("LW-Desktop-Fixture-"));
+        assert_eq!(info.pid.to_string(), std::env::var("LW_FIXTURE_PID").unwrap());
+        assert!(!info.is_browser);
+        let frame = Frame::capture(bounds(hwnd).unwrap()).unwrap();
+        let pair = frame.discover(None).expect("pair");
+        assert_eq!(frame.active(pair), Some(0), "focus {pair:?}");
+        assert_eq!(frame.plan(pair, None), Some(Plan::Both), "labels {pair:?}");
+        let form = Form::detect(&info, None, None, None).expect("detect");
+        assert_eq!(form.plan, Plan::Both);
+        form.fill(&info, "demo@test.invalid", "Demo1234!", || unsafe { GetForegroundWindow() } != hwnd).unwrap();
+    }
+
     #[test]
     #[ignore]
     fn visual_fixture() {

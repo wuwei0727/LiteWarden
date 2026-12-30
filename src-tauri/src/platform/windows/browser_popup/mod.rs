@@ -9,9 +9,10 @@ pub mod save;
 mod search;
 mod signup;
 mod target;
-pub(super) use target::web_site;
+pub(super) use target::{location_value, web_site};
 pub(crate) use target::quick;
 mod totp;
+pub(crate) use totp::align_quick_matches;
 
 use layout::Layout;
 use search::fill_plan;
@@ -101,7 +102,6 @@ pub fn finish_unlock(window: &WebviewWindow) {
 }
 
 enum Message {
-    Visual(Box<(litewarden_core::matcher::TargetWindowInfo,visual::Form)>),
     QuickStep(totp::QuickStep),
     Focus,
     Settings,
@@ -124,10 +124,10 @@ enum Message {
     ManualSave(u32),
     DismissSave,
     ResumeReview(save::PausedReview),
-    PickCode(u32, usize, bool),
+    PickCode(u32, usize),
     Expand(u32),
     Collapse(u32),
-    Choose(u32, Option<usize>, Option<FillMode>, Instant),
+    Choose(u32, Option<usize>, Option<FillMode>, Instant, Option<String>),
     Close(u32),
 }
 
@@ -189,15 +189,15 @@ pub fn popup_action(
         "apply-signup" => post(Message::ApplySignup(id, password.map(zeroize::Zeroizing::new), None)),
         "manual-save" => post(Message::ManualSave(id)),
         "review" => post(Message::Review(id)),
-        "pick-code" | "bind-code" => {
-            index.is_some_and(|i| post(Message::PickCode(id, i, action == "bind-code")))
+        "pick-code" => {
+            index.is_some_and(|i| post(Message::PickCode(id, i)))
         }
         "expand" => {
             crate::diag_log::debug("browser-popup", &format!("#{id} 收到展开请求"));
             post(Message::Expand(id))
         }
         "collapse" => post(Message::Collapse(id)),
-        "choose" if index.is_some() => post(Message::Choose(id, index, mode, Instant::now())),
+        "choose" if index.is_some() => post(Message::Choose(id, index, mode, Instant::now(), other)),
         _ => false,
     };
 }
@@ -237,7 +237,7 @@ pub(super) fn handle_key(key: u32, message: u32) -> bool {
         VK_ESCAPE => Message::Close(id),
         VK_UP | VK_DOWN if !modified => Message::Step(id, key == VK_DOWN.0 as u32),
         VK_RETURN if !modified && SELECTED.load(Ordering::Relaxed) => {
-            Message::Choose(id, None, None, Instant::now())
+            Message::Choose(id, None, None, Instant::now(), None)
         }
         // 截图、录屏等组合键不属于网页输入。普通文字（含 Shift）和粘贴仍关闭建议。
         _ if !dismiss_for_key(key as u16) => return false,
@@ -325,6 +325,8 @@ impl IUIAutomationFocusChangedEventHandler_Impl for FocusEvents_Impl {
 struct Row {
     #[serde(skip)]
     cipher_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_site: Option<&'static str>,
     #[serde(skip)]
     kind: Match,
     #[serde(rename = "otherPort")]
@@ -339,6 +341,10 @@ struct Row {
     hosts: Vec<String>,
     #[serde(rename = "hasPassword")]
     has_password: bool,
+    #[serde(rename = "hasTotp", skip_serializing_if = "std::ops::Not::not")]
+    has_totp: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    follow_password: bool,
     #[serde(rename = "accountAction", skip_serializing_if = "Option::is_none")]
     account_action: Option<&'static str>,
     name: String,
@@ -354,12 +360,9 @@ struct Suggestions {
     expanded: bool,
     generation: u32,
     codes: Vec<Option<(String, u64)>>,
-    waiting: Option<usize>,
-    reused: bool,
     paired: bool,
     changing: bool,
     code_hint: Option<&'static str>,
-    remember_code: bool,
     login_account: Option<String>,
     field_label: Option<&'static str>,
     accounts: Option<signup::Accounts>,
@@ -598,16 +601,7 @@ impl Popup {
                         if target.kind == Field::Totp {
                             return Some((c, totp::code_match(c, &target.page, &target.input_page)?));
                         }
-                        let kind = match target.match_kind(c, &title) {
-                            kind @ (None | Some(Match::Smart(_))) if target.kind != Field::Totp => {
-                                if search::suggest_related(&target, c, usage.label(&c.id).is_some()) {
-                                    Match::Manual
-                                } else {
-                                    kind?
-                                }
-                            }
-                            kind => kind?,
-                        };
+                        let kind = search::login_match(&target, c, &title)?;
                         Some((c, kind))
                     })
                     .collect();
@@ -634,6 +628,9 @@ impl Popup {
                         })
                         .map(|(c, kind)| {
                             let mut row = Row::from_cipher(c, kind, false);
+                            row.follow_password = trace.pair_reason != Some(target::REVEAL_UNVERIFIED)
+                                && totp::offers_password(&target, &settings, c, kind);
+                            row.code_site = totp::offer_site(&target, &settings, c, kind);
                             row.set_account_action(target.paired_username.as_deref());
                             row.usage = usage.label(&c.id);
                             row.related = row.manual;
@@ -683,8 +680,7 @@ impl Popup {
         }
         let login_account = if mode == "password" { paired_account.map(str::to_owned) } else { None };
         if matches!(mode, "both" | "password" | "username") && accounts.is_none()
-            && !(login_account.is_some() && rows.is_empty())
-            && !rows.iter().any(|r| r.kind == Match::Direct || (target.cross_origin_login() && r.kind == Match::OuterPage))
+            && login_account.is_none() && rows.is_empty()
             && matched_only {
             return Err("仅显示匹配账号");
         }
@@ -702,12 +698,9 @@ impl Popup {
             expanded: false,
             generation: 0,
             codes: vec![],
-            waiting: None,
-            reused: false,
             paired: target.registration_pair(),
             changing: target.changing(),
             code_hint: None,
-            remember_code: false,
             login_account,
             field_label: if mode == "username" && accounts.is_none() && settings.password
                 && trace.pair_reason == Some(target::REVEAL_UNVERIFIED) {
@@ -905,10 +898,11 @@ impl Popup {
                         && c.cipher_type == 1
                 })
                 .ok_or("条目已删除或账号、名称已变化")?;
-            let allowed = if row.manual {
-                self.data.expanded
-                    || (row.related
-                        && search::suggest_related(&self.target, cipher, row.usage.is_some()))
+            // 搜索结果由用户明确点选，匹配等级只影响排序。
+            let allowed = if self.data.expanded {
+                true
+            } else if row.manual {
+                row.related && search::suggest_related(&self.target, cipher)
             } else {
                 self.target.match_kind(cipher, &title) == Some(row.kind)
             };
@@ -1018,7 +1012,7 @@ fn show_panel(
     }
     let work = info.rcWork;
     let scale = |n: i32| (n as f64 * dpi as f64 / 96.0).round() as i32;
-    let expanded = data.expanded || data.mode == "desktop";
+    let expanded = data.expanded;
     let login = matches!(data.mode, "username" | "password" | "both" | "locked")
         && data.accounts.is_none();
     let width = if login { scale(320) } else { layout.width().clamp(scale(264), scale(320)) }
@@ -1057,7 +1051,8 @@ fn show_panel(
         88
     };
     let hint_height = if data.mode == "username" && data.needs_mask() && (!data.rows.is_empty() || expanded) { 28 } else { 0 };
-    let height = scale(base + extra + hint_height).min(work.bottom - work.top);
+    let scope_height = if !expanded && data.rows.iter().any(|row| row.code_site.is_some()) { 18 } else { 0 };
+    let height = scale(base + extra + hint_height + scope_height).min(work.bottom - work.top);
     let min_height = if expanded && data.mode != "login-entry" { scale(150 + extra) } else { height };
     let gap = scale(if login { 16 } else { 8 });
     let place = |w, h| layout.position(work, w, h, gap, scale(if login { 264 } else { 224 }));
@@ -1214,7 +1209,8 @@ fn group_lifetime(changing: bool) -> Duration {
 
 impl FormCache {
     fn layout_for(&self, uia: &IUIAutomation, target: &Target) -> Option<Layout> {
-        if !target.same_password_group(uia,&self.target) {return None;}
+        if !target.same_password_group(uia,&self.target)
+            && !target.same_login_layout(uia, &self.target) {return None;}
         self.layout.for_field(target.rect)
     }
 }
@@ -1230,6 +1226,7 @@ struct Attempt {
     frame: Option<String>,
     kind: Option<Field>,
     blocked_login: Option<Target>,
+    inbox: Option<Target>,
     pair_reason: Option<&'static str>,
     matches: Option<usize>,
     smart: usize,
@@ -1320,11 +1317,20 @@ fn transient_rect(reason: &str) -> bool {
     matches!(reason, "无法读取输入框位置" | "输入框位置无效")
 }
 
+fn detection_retry(reason: &str, attempts: u8, code_probe: bool) -> Option<Duration> {
+    if code_probe && !matches!(reason, probe::STALE | probe::TIMEOUT
+        | target::DOCUMENT_PENDING | "登录框未关联到前台浏览器文档"
+        | "动态码分格尚未就绪" | "等待验证器说明加载") {
+        return None;
+    }
+    probe_retry(reason, attempts)
+}
+
 fn probe_retry(reason: &str, attempts: u8) -> Option<Duration> {
     if matches!(reason, focus::SLOW | focus::BUSY | "无法读取焦点控件" | "焦点控件传递失败") {
         return [80, 250, 650, 1200, 2200].get(attempts as usize).copied().map(Duration::from_millis);
     }
-    if matches!(reason, probe::STALE | probe::TIMEOUT | "页面或嵌入页来源暂不可读"
+    if matches!(reason, probe::STALE | probe::TIMEOUT | target::DOCUMENT_PENDING
         | "明文密码框缺少原登录控件配对或明确注册信息"
         | "登录框未关联到前台浏览器文档" | "无法检查注册表单" | "未识别到浏览器地址栏") {
         return [60, 180, 420].get(attempts as usize).copied().map(Duration::from_millis);
@@ -1371,14 +1377,13 @@ fn listen(
     let mut subscribed = false;
     let mut ready = false;
     let mut active: Option<Popup> = None;
-    let mut desktop_panel = None;
-    visual::start(app.clone());
+    focus::watch_browser(app.clone());
     // 快捷窗关闭后的冷却期可能覆盖下一页唯一一次焦点事件，结束时补查一次。
     let mut quick_pending = false;
     let mut quick_paused = false;
     let mut follow: Option<totp::Follow> = None;
+    let mut account_step: Option<login::AccountStep> = None;
     let mut receipt: Option<target::PasswordReceipt> = None;
-    let mut recent_codes = totp::RecentCodes::default();
     let mut paused: Option<totp::Paused> = None;
     let mut watch: Option<save::Watch> = None;
     let mut paused_review: Option<save::PausedReview> = None;
@@ -1418,6 +1423,11 @@ fn listen(
         }
         let settings = state.browser_popup();
         let browser_enabled = ready && settings.enabled;
+        if !browser_enabled || !settings.auto_totp || save::active() || quick::suppressed()
+            || (!reading && account_step.as_mut().is_some_and(|a| a.finished(&state, &mut follow)))
+        {
+            account_step = None;
+        }
         // 截图、保存窗口和短暂切窗不改变原控件身份。恢复时仍逐一核对窗口、文档、账号框和密码框。
         masked_logins.retain(|(at, _)| browser_enabled && at.elapsed() < Duration::from_secs(180));
         if form_cache.as_ref().is_some_and(|c| !browser_enabled || c.at.elapsed() > group_lifetime(c.target.changing())
@@ -1430,7 +1440,7 @@ fn listen(
         }) {
             masked_signup = None;
         }
-        let enabled = ready && (settings.enabled || settings.desktop_enabled);
+        let enabled = browser_enabled;
         if enabled != subscribed {
             unsafe {
                 if enabled {
@@ -1489,7 +1499,7 @@ fn listen(
         if let Some(task) = &mut paused {
             let result = if !browser_enabled || save::active() || quick::suppressed() || active.is_some() {
                 Err("已有其他操作")
-            } else { task.poll(&state, &uia, &mut recent_codes) };
+            } else { task.poll(&state, &uia) };
             if !matches!(result, Ok(true)) {
                 if let Err(reason) = result {
                     crate::diag_log::info("browser-popup", &format!("动态码恢复取消：{reason}"));
@@ -1500,7 +1510,7 @@ fn listen(
         if !reading && let Some(f) = &mut follow {
             let check = if !browser_enabled { Err("浏览器建议已关闭") }
                 else if save::active() { Err("保存窗口已打开") }
-                else { f.check(&uia) };
+                else { f.check(&uia, &state) };
             if let Err(reason) = check {
                 crate::diag_log::info("browser-popup", &format!("登录续填取消：{reason}"));
                 follow = None;
@@ -1515,7 +1525,7 @@ fn listen(
             quick_pending = true;
         }
         quick_pending &= follow.is_some();
-        let code_probe = due.is_none() && active.is_none() && desktop_panel.is_none()
+        let code_probe = due.is_none() && active.is_none()
             && !quick::suppressed() && follow.as_mut().is_some_and(|f| f.take_probe());
         if code_probe {
             due = Some(Instant::now());
@@ -1526,7 +1536,7 @@ fn listen(
         }
         let wait = due
             .map(|t| t.saturating_duration_since(Instant::now()))
-            .unwrap_or(if active.is_some() || desktop_panel.is_some() || save::active() {
+            .unwrap_or(if active.is_some() || save::active() {
                 // 首次失焦提前复核，菜单等长时间停留时仍按正常频率轮询。
                 active.as_ref().and_then(|p| p.focus_gap)
                     .map(|start| search::PAGE_BLUR.saturating_sub(start.elapsed()))
@@ -1539,7 +1549,8 @@ fn listen(
             });
         let wait = if paused.is_some() { wait.min(Duration::from_millis(100)) } else { wait };
         // 密码复核只唤醒监听循环，不提前消费已有的焦点检测定时器。
-        let receipt_wait = receipt.as_ref().filter(|_| !reading).map(|r| r.wait()).filter(|t| *t < wait);
+        let receipt_wait = receipt.as_ref().map(|r| r.wait()).into_iter()
+            .chain(account_step.as_ref().map(|a| a.wait())).min().filter(|t| !reading && *t < wait);
         let current = active.as_ref().map(|p| p.data.id);
         let message = rx.recv_timeout(receipt_wait.unwrap_or(wait));
         if receipt_wait.is_some() && matches!(message, Err(mpsc::RecvTimeoutError::Timeout)) {
@@ -1572,10 +1583,6 @@ fn listen(
         {
             m.wake_login();
         }
-        if desktop::Panel::handle(&mut desktop_panel, &mut recent, &message, &state, &uia, &window) {
-            due = None;
-            continue;
-        }
         // 展开在 expand 内实时复核焦点，避免按过时的失焦状态恢复。
         if let Ok(Message::LoginEntry(id)) = &message
             && current == Some(*id)
@@ -1587,15 +1594,6 @@ fn listen(
             continue;
         }
         match message {
-            Ok(Message::Visual(found)) => {
-                if ready && active.is_none() && !quick::suppressed() && !save::active() {
-                    due = None;
-                    serial = serial.wrapping_add(1);
-                    if let Some(panel)=desktop::Panel::from_visual(&state,&uia,&window,serial,*found){
-                        desktop_panel=Some(panel);
-                    }
-                }
-            }
             Ok(Message::Ready) => ready = true,
             Ok(Message::LoginEdit(id)) => {
                 if let Some(m) = &mut manual && let Some(login) = &mut m.login {
@@ -1605,6 +1603,7 @@ fn listen(
             Ok(Message::ResumeReview(review)) => paused_review = Some(review),
             Ok(Message::DismissSave) => save::check_foreground(&app, true),
             Ok(Message::QuickStep(step)) => {
+                account_step = None;
                 retry = None;
                 close(&window, &mut active);
                 if step.first != Field::Totp { manual = None; }
@@ -1636,7 +1635,7 @@ fn listen(
                     let Err(reason) = p.poll_visibility(&state, &uia, &window) else {
                         // 同一控件反复派发焦点事件时，不依赖消息队列空闲才能换码。
                         if p.rect_gap.is_none() && p.rollover_due()
-                            && p.tick_code(&state, &uia, &window, &mut paused, &mut recent_codes).is_none()
+                            && p.tick_code(&state, &uia, &window, &mut paused).is_none()
                         {
                             close(&window, &mut active);
                         }
@@ -1660,6 +1659,7 @@ fn listen(
                 due = Some(due.map_or(next, |old| old.min(next)));
             }
             Ok(Message::Settings) => {
+                account_step = None;
                 if let Some(p) = close(&window, &mut active) {
                     log_close(&p, "设置变更");
                 }
@@ -1863,7 +1863,7 @@ fn listen(
             }
             Ok(Message::Expand(id)) if current == Some(id) => {
                 let Some(p) = active.as_mut() else { continue };
-                if p.data.mode == "totp" && !p.data.expanded && p.data.waiting.is_none() {
+                if p.data.mode == "totp" && !p.data.expanded {
                     due = None;
                     serial = serial.wrapping_add(1);
                     p.data.id = serial;
@@ -1924,6 +1924,11 @@ fn listen(
             Ok(Message::Edited(id)) if current == Some(id) => {
                 due = None;
                 let Some(p) = close(&window, &mut active) else { continue };
+                if p.data.mode == "username" && !p.data.expanded {
+                    follow = None;
+                    account_step = login::AccountStep::start(&p, &state, &uia);
+                    continue;
+                }
                 if !matches!(p.data.mode, "register" | "registered" | "partial" | "refused" | "resume")
                     || p.data.expanded || p.target.old_field(&uia)
                 {
@@ -2092,15 +2097,7 @@ fn listen(
                     crate::diag_log::warn("browser-popup", "注册账号框已变化或不可写");
                 }
             }
-            Ok(Message::PickCode(id, i, bind)) if current == Some(id) => {
-                if let Some(p) = active.as_mut().filter(|p| !p.data.expanded && p.data.mode == "totp") {
-                    if bind && p.remember_first_code(i)
-                        && p.tick_code(&state, &uia, &window, &mut paused, &mut recent_codes).is_none()
-                    {
-                        close(&window, &mut active);
-                    }
-                    continue;
-                }
+            Ok(Message::PickCode(id, i)) if current == Some(id) => {
                 let Some(p) = active.as_ref().filter(|p| p.data.expanded && p.data.mode == "totp")
                 else { continue };
                 if let Err(reason) = p.keep_visible(&state, &uia, &window) {
@@ -2114,14 +2111,15 @@ fn listen(
                     crate::diag_log::warn("browser-popup", &format!("动态码搜索返回失败：{reason}"));
                     continue;
                 }
-                if p.pick_code(i, bind).is_some()
-                    && p.tick_code(&state, &uia, &window, &mut paused, &mut recent_codes).is_some()
+                if p.pick_code(i).is_some()
+                    && p.tick_code(&state, &uia, &window, &mut paused).is_some()
                     && present(&window, &p).is_some()
                 {
                     active = Some(p);
                 }
             }
-            Ok(Message::Choose(id, index, mode, clicked)) if current == Some(id) => {
+            Ok(Message::Choose(id, index, mode, clicked, code_site)) if current == Some(id) => {
+                account_step = None;
                 receipt = None;
                 crate::diag_log::debug("browser-popup", &format!("#{id} 选择排队={}ms", clicked.elapsed().as_millis()));
                 if let Some(p) = active.as_ref().filter(|p| !p.data.expanded)
@@ -2141,7 +2139,7 @@ fn listen(
                 if let Some(p) = active.as_mut().filter(|p| p.data.mode == "totp") {
                     if p.data.expanded {continue;}
                     p.request_code(i);
-                    if p.tick_code(&state, &uia, &window, &mut paused, &mut recent_codes).is_none() {
+                    if p.tick_code(&state, &uia, &window, &mut paused).is_none() {
                         close(&window, &mut active);
                     }
                     continue;
@@ -2211,7 +2209,7 @@ fn listen(
                                 let _ = qa.emit_to("quick-access", "quick-access-target-changed", ());
                             }
                             // 明确提示仅填账号时，不把这次操作当成分步登录授权。
-                            follow = if p.data.needs_mask() { None } else { totp::Follow::after_fill(&p, i, mode, &state) };
+                            follow = if p.data.needs_mask() { None } else { totp::Follow::after_fill(&p, i, mode, &state, code_site.as_deref()) };
                         }
                         let result = if p.data.needs_mask() { "仅填入账号，密码框尚未核验" } else { "填充请求已处理" };
                         crate::diag_log::info("browser-popup", &format!("#{id} {result}"));
@@ -2226,7 +2224,7 @@ fn listen(
                     }
                 }
             }
-            Ok(Message::Choose(id, _, _, _)) => {
+            Ok(Message::Choose(id, _, _, _, _)) => {
                 crate::diag_log::debug(
                     "browser-popup",
                     &format!("#{id} 点击到达时建议已关闭或已替换"),
@@ -2246,7 +2244,7 @@ fn listen(
                     continue;
                 }
                 if let Some(deadline) = due.take() {
-                    if Some(deadline) == signup_due && (save::active() || desktop_panel.is_some()
+                    if Some(deadline) == signup_due && (save::active()
                         || !recent.as_ref().is_some_and(|(at, inputs)| {
                             Some(*at) == signup_filled_at && at.elapsed() < Duration::from_secs(2)
                                 && inputs.still_in_window()
@@ -2301,8 +2299,6 @@ fn listen(
                         if follow.take().is_some() {
                             crate::diag_log::info("browser-popup", "登录续填取消：未能核验浏览器窗口");
                         }
-                        if pending_retry.is_some() { continue; }
-                        desktop_panel = desktop::Panel::open(&state, &uia, &window, serial);
                         continue;
                     };
                     if !browser_enabled || pending_retry.is_some_and(|(h, p, _)| (h, p) != (hwnd, pid)) {
@@ -2336,15 +2332,34 @@ fn listen(
                             continue;
                         }
                     };
-                    if probe_next && follow.as_ref().is_some_and(|f| f.password_pending())
+                    // 分步登录换页后焦点可能暂留文档。仅聚焦已核验的唯一空密码框，下一轮再检查并写入。
+                    if probe_next && classification.resolved.is_err()
+                        && let Some(step) = follow.as_ref().filter(|f| f.password_pending())
+                    {
+                        let _budget = probe::Budget::begin(&uia, started);
+                        if step.focus_password(&state, &uia, hwnd, &field) {
+                            due = Some(Instant::now() + Duration::from_millis(80));
+                            continue;
+                        }
+                    }
+                    if probe_next && follow.as_ref().is_some_and(|f| f.password_pending() && !f.expects(Field::Totp))
                         && classification.resolved != Ok(Field::Password)
                     {
                         continue;
                     }
-                    if probe_next && follow.as_ref().is_some_and(|f| f.expects(Field::Totp))
-                        && classification.usual != Ok(Field::Totp)
+                    if classification.usual != Ok(Field::Totp)
+                        && let Some(step) = follow.as_mut().filter(|f| f.expects(Field::Totp))
                     {
-                        continue;
+                        if classification.resolved.is_err() && (probe_next || step.take_probe()) {
+                            let _budget = probe::Budget::begin(&uia, started);
+                            if step.focus_challenge(&state, &uia, hwnd, &field) {
+                                crate::diag_log::debug("browser-popup", "已定位唯一验证器输入组，等待焦点复核");
+                                // SetFocus 返回成功不代表已获得焦点。复核不能触发无限次聚焦。
+                                due = Some(Instant::now() + Duration::from_millis(80));
+                                continue;
+                            }
+                        }
+                        if probe_next && !(step.password_pending() && classification.resolved == Ok(Field::Password)) { continue; }
                     }
                     probe::track(hwnd, &field);
                     trace.focused = Some((field, classification));
@@ -2364,7 +2379,33 @@ fn listen(
                             }
                             Ok(p)
                         });
+                    // 站点跳转后，邮件页和明确的验证器页使用同一套账号核验。
+                    let challenge = trace.inbox.as_ref().or_else(|| {
+                        let target = &detected.as_ref().ok()?.target;
+                        (target.codes.as_ref()?.automatic && follow.as_ref()?.waiting_for_inbox(target))
+                            .then_some(target)
+                    });
+                    let inbox_step = challenge.and_then(|target| {
+                        if !settings.auto_totp || !settings.username
+                            || settings.excluded_hosts.iter().any(|h| Some(h.as_str()) == target.page.host_str())
+                        { return None; }
+                        if follow.as_ref().is_some_and(|f| !f.waiting_for_inbox(target)) { return None; }
+                        let expected = follow.as_ref().map(totp::Follow::selected_username);
+                        let Some(account) = target.verification_account(&uia, expected) else {
+                            crate::diag_log::debug("browser-popup", "验证页未核实唯一完整的登录账号");
+                            return None;
+                        };
+                        let guard = state.session.try_lock().ok()?;
+                        let next = totp::Follow::checked_inbox(target, guard.as_ref()?, &account, follow.as_ref());
+                        if let Err(reason) = next { crate::diag_log::debug("browser-popup", reason); }
+                        next.ok()
+                    });
                     let checked = trace.stage("完成");
+                    if checked.is_ok() && inbox_step.is_some() {
+                        crate::diag_log::debug("browser-popup", "已核对验证步骤账号，保留本次动态码续填");
+                        account_step = None;
+                        follow = inbox_step;
+                    }
                     drop(budget);
                     let detected = checked.and(detected);
                     if started.elapsed() >= Duration::from_millis(250) || trace.reused_group || detected.is_err() && trace.kind.is_some() {
@@ -2394,7 +2435,7 @@ fn listen(
                         Ok(p)
                     });
                     if let Err(reason) = &detected {
-                        if (!code_probe || matches!(*reason, probe::STALE | probe::TIMEOUT | "动态码分格尚未就绪" | "等待验证器说明加载")) && let Some(delay) = probe_retry(reason, attempt) {
+                        if let Some(delay) = detection_retry(reason, attempt, code_probe) {
                             retry = Some((hwnd, pid, attempt + 1));
                             due = Some(Instant::now() + delay);
                             quick_pending = probe_next;
@@ -2435,7 +2476,7 @@ fn listen(
                             if p.data.mode == "totp" {
                                 p.prepare_codes(&state, &mut follow)?;
                                 // 不等浮窗显示后的下一轮事件，避免窗口激活及重排打断自动写入。
-                                if p.code_ready() && p.tick_code(&state, &uia, &window, &mut paused, &mut recent_codes).is_none() {
+                                if p.code_ready() && p.tick_code(&state, &uia, &window, &mut paused).is_none() {
                                     return Ok(None);
                                 }
                             }
@@ -2468,7 +2509,14 @@ fn listen(
                                 ),
                             );
                             if let Some(mut login) = p.target.login_pair() {
+                                if follow.is_none() && account_step.is_none() {
+                                    account_step = login::AccountStep::start(&p, &state, &uia);
+                                }
                                 login.paired_username = None;
+                                // 只复用刚核验的控件与几何信息。命中时不延长缓存寿命。
+                                if !form_cache.as_ref().is_some_and(|c| login.same_login_layout(&uia, &c.target)) {
+                                    form_cache = Some(FormCache { at: Instant::now(), target: login.clone(), layout: p.layout.clone() });
+                                }
                                 masked_logins.retain(|(_, old)| !login.same_login(&uia, old));
                                 if masked_logins.len() >= 6 { masked_logins.remove(0); }
                                 masked_logins.push((Instant::now(), login));
@@ -2506,7 +2554,7 @@ fn listen(
                         log_close(p, reason);
                         close(&window, &mut active);
                     } else if let Some(p) = active.as_mut().filter(|p| p.data.mode == "totp" && !p.data.expanded && p.rect_gap.is_none()) {
-                        if p.tick_code(&state, &uia, &window, &mut paused, &mut recent_codes).is_none() {
+                        if p.tick_code(&state, &uia, &window, &mut paused).is_none() {
                             if paused.is_none() && unsafe { GetForegroundWindow() } != p.target.hwnd {
                                 p.return_unsent("前台窗口已变化", &mut follow);
                             }
@@ -2601,12 +2649,26 @@ mod tests {
     }
 
     #[test]
+    fn code_probe_reacquires_missing_documents_but_never_retries_mismatches() {
+        for reason in [target::DOCUMENT_PENDING, "登录框未关联到前台浏览器文档"] {
+            let delays: Vec<_> = (0..5).map(|n| detection_retry(reason, n, true)
+                .map(|delay| delay.as_millis())).collect();
+            assert_eq!(delays, [Some(60), Some(180), Some(420), None, None]);
+        }
+        for reason in ["登录页使用 HTTP", "无法读取页面来源", "地址栏与页面不一致",
+            "拒绝跨域或来源不明的嵌入登录页", "页面或嵌入页来源已变化"] {
+            assert_eq!(detection_retry(reason, 0, true), None);
+        }
+    }
+
+    #[test]
     fn transient_redraw_retries_are_bounded() {
-        for reason in [probe::TIMEOUT,probe::STALE,"页面或嵌入页来源暂不可读"] {
+        for reason in [probe::TIMEOUT,probe::STALE,target::DOCUMENT_PENDING] {
             assert!(probe_retry(reason, 0).is_some());
             assert!(probe_retry(reason, 3).is_none());
         }
         assert!(probe_retry("地址栏与页面不一致",0).is_none());
+        assert!(probe_retry("无法读取页面来源",0).is_none());
         assert!(probe_retry("页面或嵌入页来源已变化",0).is_none());
         for reason in ["焦点不是标准编辑框", "输入焦点已变化"] {
             assert!(probe_retry(reason, 5).is_some());
@@ -2720,9 +2782,12 @@ mod tests {
             manual: false,
             related: false,
             usage: None,
+            code_site: None,
             profile_fields: vec![],
             hosts: vec![],
             has_password: true,
+            has_totp: false,
+            follow_password: false,
             account_action: None,
             other_port: kind.other_port(),
             smart: matches!(kind, Match::Smart(_)),
@@ -2739,12 +2804,9 @@ mod tests {
             expanded: false,
             generation: 0,
             codes: vec![],
-            waiting: None,
-            reused: false,
             paired: false,
             changing: false,
             code_hint: None,
-            remember_code: false,
             login_account: None,
             field_label: None,
             accounts: None,
@@ -2774,9 +2836,12 @@ mod tests {
             manual: false,
             related: false,
             usage: None,
+            code_site: None,
             profile_fields: vec![],
             hosts: vec![],
             has_password: true,
+            has_totp: false,
+            follow_password: false,
             account_action: None,
             other_port: false,
             smart: false,
@@ -2794,7 +2859,6 @@ mod tests {
         let path = std::env::temp_dir().join(format!("lw-popup-{}.db", uuid::Uuid::new_v4()));
         let state = AppState::new(path.clone());
         assert!(!state.browser_popup().show_locked);
-        assert!(state.browser_popup().desktop_show_locked);
         assert!(state.browser_popup().auto_totp);
         assert!(state.browser_popup().follow_password);
         state
@@ -2804,8 +2868,7 @@ mod tests {
                 max_rows: 99,
                 follow_password: false,
                 auto_totp: false,
-                desktop_enabled: false,
-                desktop_show_locked: false,
+                legacy_desktop_enabled: Some(false),
                 excluded_apps: vec![" Test.EXE ".into(), "test.exe".into(), "D:/tools/demo.exe".into()],
                 excluded_hosts: vec![" Login.Example.org ".into()],
                 ..Default::default()
@@ -2813,8 +2876,7 @@ mod tests {
             .unwrap();
         let saved = AppState::new(path.clone()).browser_popup();
         assert!(!saved.enabled);
-        assert!(!saved.desktop_enabled);
-        assert!(!saved.desktop_show_locked);
+        assert!(!saved.desktop_visual);
         assert_eq!(saved.excluded_apps, ["demo.exe", "test.exe"]);
         assert!(!saved.auto_totp);
         assert!(!saved.follow_password);
@@ -2855,10 +2917,10 @@ pub(crate) fn diagnostic_events(log: &str) -> Vec<(String, &'static str, &'stati
         ("自动待填=true", "动态码已关联", "正在核对输入框及有效期，请保持窗口在前台。"),
         ("验证器标识=false", "验证器用途不明确", "确认网站需要验证器动态码后，手动选择。"),
         ("自动待填=false", "动态码需要手选", "确认本次登录使用了已绑定动态码的账号，检查是否有多个匹配。"),
-        ("等待换码", "等待下一轮动态码", "本周期已发送过，请等待换码。"),
         ("已自动填入动态码", "动态码已自动填入", "请在网页确认验证结果。"),
         ("已点选填入动态码", "动态码已手动填入", "请在网页确认验证结果。"),
         ("未弹出，登录页使用 HTTP", "页面未使用 HTTPS", "请通过可信的 HTTPS 地址打开登录页。"),
+        (target::DOCUMENT_PENDING, "页面来源暂不可读", "页面切换中，等待重新识别。"),
         ("未弹出，无法读取页面来源", "无法确认页面来源", "等待页面加载完成后重新点击登录框。"),
         ("未弹出，跨子域仅支持手动选择登录信息", "仅支持登录", "请在网站自己的页面注册或修改密码。"),
         ("未弹出，拒绝跨域或来源不明的嵌入登录页", "未通过页面来源校验", "登录框可能跨域或来源不明。请通过官方网站打开独立的 HTTPS 登录页。"),

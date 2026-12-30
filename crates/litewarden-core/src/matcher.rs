@@ -450,7 +450,7 @@ struct ParsedUrlInfo {
     is_ip_or_localhost: bool,
 }
 
-fn is_non_web_uri(raw_url: &str) -> bool {
+pub fn is_non_web_uri(raw_url: &str) -> bool {
     let lower = raw_url.trim().to_ascii_lowercase();
     lower.is_empty()
         || lower.starts_with("litewarden://")

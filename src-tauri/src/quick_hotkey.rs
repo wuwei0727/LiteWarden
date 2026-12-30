@@ -87,7 +87,7 @@ async fn bounded_probe<T: Send + 'static>(
         .map_err(|_| "目标识别线程异常")
 }
 
-async fn inspect(source: isize, process: u32) -> Result<Option<TargetWindowInfo>, &'static str> {
+pub(crate) async fn inspect(source: isize, process: u32) -> Result<Option<TargetWindowInfo>, &'static str> {
     if process == 0 || process == std::process::id() {
         return Ok(None);
     }

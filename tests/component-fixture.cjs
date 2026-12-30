@@ -3,7 +3,7 @@ const { build } = require("node:module").createRequire(require.resolve("vite"))(
   ),
   http = require("node:http"),
   exec = require("node:util").promisify(require("node:child_process").execFile);
-module.exports = async function run({ name, entry, mock, check, expected }) {
+module.exports = async function run({ name, entry, mock, check, expected, interact }) {
   const out = await build({
     bundle: true,
     write: false,
@@ -31,7 +31,7 @@ module.exports = async function run({ name, entry, mock, check, expected }) {
   const server = http.createServer((req, res) => {
     res.setHeader(
       "Content-Type",
-      req.url === "/ui.js" ? "application/javascript" : "text/html",
+      req.url === "/ui.js" ? "application/javascript; charset=utf-8" : "text/html; charset=utf-8",
     );
     res.end(
       req.url === "/ui.js"
@@ -59,6 +59,7 @@ module.exports = async function run({ name, entry, mock, check, expected }) {
     const result = await browser("eval", check);
     if (result !== expected)
       throw Error(name + " unexpected actions: " + result);
+    if (interact) await interact(browser);
     console.log(name + " passed");
   } finally {
     server.close();

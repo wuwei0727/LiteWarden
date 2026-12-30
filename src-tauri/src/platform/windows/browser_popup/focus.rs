@@ -20,6 +20,57 @@ pub(super) fn wake(hwnd: HWND, point: Option<POINT>) {
     probe::notify();
 }
 
+// 浏览器可能在同一输入框内重新点击，UIA 不一定会再次发出焦点变化事件。
+// 只补发浏览器窗口的焦点通知，不枚举桌面控件或截屏。
+pub(super) fn watch_browser(app: AppHandle) {
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let mut down = false;
+        let mut last = None;
+        let mut due = None;
+        let mut poll = Instant::now();
+        loop {
+            if !state.browser_popup().enabled {
+                std::thread::sleep(Duration::from_millis(250));
+                down = false;
+                due = None;
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(24));
+            let key = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) };
+            let was = std::mem::replace(&mut down, key < 0);
+            let click = !down && (was || key & 1 != 0);
+            if poll.elapsed() >= Duration::from_millis(200) {
+                poll = Instant::now();
+                let fg = unsafe { GetForegroundWindow() };
+                let mut rect = RECT::default();
+                let signature = (fg, unsafe { GetWindowRect(fg, &mut rect) }.ok().map(|_| rect));
+                if last != Some(signature) {
+                    last = Some(signature);
+                    due = Some(Instant::now() + Duration::from_millis(360));
+                }
+            }
+            if down || (!click && !due.is_some_and(|at| Instant::now() >= at)) {
+                continue;
+            }
+            due = None;
+            let hwnd = unsafe { GetForegroundWindow() };
+            if ACTIVE_HWND.load(Ordering::Acquire) != 0 || quick::suppressed()
+                || save::active() || !target::browser_surface(hwnd)
+            {
+                continue;
+            }
+            let mut point = POINT::default();
+            if click && unsafe { GetCursorPos(&mut point).is_err()
+                || GetAncestor(WindowFromPoint(point), GA_ROOT) != hwnd }
+            {
+                continue;
+            }
+            wake(hwnd, click.then_some(point));
+        }
+    });
+}
+
 struct Job {
     hwnd: isize,
     pid: u32,
@@ -185,7 +236,8 @@ impl Reader {
         let point = CLICK
             .lock()
             .ok()
-            .and_then(|slot| *slot)
+            // 点击位置只用于首次命中。换页重试必须重新找当前焦点。
+            .and_then(|mut slot| slot.take())
             .filter(|(at, h, _)| *h == hwnd && at.elapsed() < Duration::from_millis(900))
             .map(|(_, _, p)| p);
         let (reply, rx) = mpsc::channel();

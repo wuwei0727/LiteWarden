@@ -372,7 +372,7 @@ fn android_recommendations_respect_target_and_rules() {
     let score = |uri, rule| android_match(uri, rule, "com.android.chrome", true, Some(&url)).0;
     assert_eq!(score("androidapp://com.android.chrome", None), 0);
     assert_eq!(score("https://login.example.com/a", None), 900);
-    assert_eq!(score("https://admin.example.com", None), 0);
+    assert_eq!(score("https://admin.example.com", None), 700);
     assert_eq!(score("https://admin.example.com", Some(0)), 700);
     assert_eq!(score("https://admin.example.com", Some(1)), 0);
     assert_eq!(score("https://login.example.com:8443", None), 0);

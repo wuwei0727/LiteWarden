@@ -223,6 +223,9 @@ pub struct RawField {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultSnapshot {
+    // 仅本地匹配使用，不随前端 DTO、导出文件传递。
+    #[serde(skip)]
+    pub equivalent_domains: Vec<Vec<String>>,
     pub profile: AccountSummary,
     pub folders: Vec<VaultFolder>,
     pub ciphers: Vec<VaultCipher>,

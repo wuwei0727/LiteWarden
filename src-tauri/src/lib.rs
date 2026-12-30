@@ -1021,7 +1021,6 @@ struct HotkeyStatusDto {
 struct AutoTypeSettingsDto {
     browser_popup: state::BrowserPopupSettings,
     hide_on_blur: bool,
-    clear_before_type: bool,
     tab_delay_ms: u64,
     char_delay_ms: u64,
     default_sequence: String,
@@ -1095,6 +1094,7 @@ fn spawn_silent_sync_if_stale(app: tauri::AppHandle, min_stale_secs: i64) {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct QuickAccessContextDto {
+    code_sites: HashMap<String, &'static str>,
     target_generation: u64,
     target_pending: bool,
     registrations: Vec<(String, String)>,
@@ -1107,7 +1107,6 @@ struct QuickAccessContextDto {
     hotkey_registered: bool,
     hotkey_label: String,
     hide_on_blur: bool,
-    clear_before_type: bool,
     pin_enabled: bool,
     pin_remaining_attempts: u32,
     winhello_available: bool,
@@ -1119,7 +1118,6 @@ struct QuickAccessContextDto {
 struct QuickFillResultDto {
     completed: bool,
     aborted_by_user: bool,
-    totp_copied: bool,
     message: String,
 }
 
@@ -1189,9 +1187,18 @@ async fn login_vault_api_key(
     perform_login_api_key(&state, req).await
 }
 
-fn finish_vault_unlock(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+async fn finish_vault_unlock(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     #[cfg(windows)]
     platform::windows::browser_popup::finish_unlock(window);
+    #[cfg(windows)]
+    if window.label() == "quick-access" {
+        let state = app.state::<AppState>();
+        let (generation, pending, previous, _) = state.capture_snapshot();
+        if !pending && let Some(previous) = previous {
+            let refreshed = quick_hotkey::inspect(previous.hwnd, previous.pid).await.ok().flatten();
+            state.finish_capture(generation, refreshed, 0);
+        }
+    }
     #[cfg(windows)]
     {
         let app = app.clone();
@@ -1216,7 +1223,7 @@ async fn unlock_vault(
 ) -> Result<litewarden_core::models::VaultSnapshot, String> {
     state.touch_activity();
     let res = perform_unlock(&state, master_password).await?;
-    finish_vault_unlock(&app, &window);
+    finish_vault_unlock(&app, &window).await;
     spawn_silent_sync_if_stale(app.clone(), 120);
     Ok(res)
 }
@@ -1232,7 +1239,7 @@ async fn unlock_vault_with_pin(
     let res = perform_unlock_with_pin(&state, pin).await;
     let _ = app.emit("pin-status-changed", state.get_pin_status());
     if res.is_ok() {
-        finish_vault_unlock(&app, &window);
+        finish_vault_unlock(&app, &window).await;
         spawn_silent_sync_if_stale(app.clone(), 120);
     }
     res
@@ -1288,7 +1295,7 @@ async fn unlock_vault_with_winhello(
         0isize
     };
     let res = perform_unlock_with_winhello(&state, parent_hwnd).await?;
-    finish_vault_unlock(&app, &window);
+    finish_vault_unlock(&app, &window).await;
     spawn_silent_sync_if_stale(app.clone(), 120);
     Ok(res)
 }
@@ -2674,7 +2681,6 @@ fn get_autotype_settings(state: State<'_, AppState>) -> AutoTypeSettingsDto {
     AutoTypeSettingsDto {
         browser_popup: state.browser_popup(),
         hide_on_blur: state.get_hide_on_blur(),
-        clear_before_type: state.get_clear_before_type(),
         tab_delay_ms: state.get_tab_delay_ms(),
         char_delay_ms: state.get_char_delay_ms(),
         default_sequence: state.get_default_sequence(),
@@ -2687,7 +2693,6 @@ fn set_autotype_settings(
     state: State<'_, AppState>,
     browser_popup: Option<state::BrowserPopupSettings>,
     hide_on_blur: Option<bool>,
-    clear_before_type: Option<bool>,
     tab_delay_ms: Option<u64>,
     char_delay_ms: Option<u64>,
     default_sequence: Option<String>,
@@ -2699,9 +2704,6 @@ fn set_autotype_settings(
     }
     if let Some(v) = hide_on_blur {
         state.set_hide_on_blur(v)?;
-    }
-    if let Some(v) = clear_before_type {
-        state.set_clear_before_type(v)?;
     }
     if let Some(v) = tab_delay_ms {
         state.set_tab_delay_ms(v)?;
@@ -2785,7 +2787,6 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
     let (target_generation, target_pending, target, _) = state.capture_snapshot();
     let hotkey = get_hotkey_status();
     let hide_on_blur = state.get_hide_on_blur();
-    let clear_before_type = state.get_clear_before_type();
 
     let guard = state.session.blocking_lock();
     if let Some(session) = guard.as_ref() {
@@ -2818,6 +2819,11 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
                 && let Some(store) = &store_opt
             {
                 site_usage = store.popup_usage(&key).unwrap_or_default();
+            } else if !t.is_browser
+                && let Some(store) = &store_opt
+                && let Some(id) = platform::windows::browser_popup::desktop::last_choice(store, t)
+            {
+                site_usage.push((id, 1));
             }
             (rem, usage)
         } else {
@@ -2832,10 +2838,15 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
         );
         #[cfg(windows)]
         platform::windows::browser_popup::rank_quick(&mut ranked, site_usage);
+        #[cfg(windows)]
+        let code_sites = platform::windows::browser_popup::align_quick_matches(target.as_ref(), &state.browser_popup(), &ciphers, &mut ranked);
+        #[cfg(not(windows))]
+        let code_sites = HashMap::new();
         let guard = state.session.blocking_lock();
         let session = guard.as_ref().filter(|s| s.session_id == session_id)
             .ok_or_else(|| "密码库会话已变化".to_string())?;
         return Ok(QuickAccessContextDto {
+            code_sites,
             target_generation, target_pending,
             registrations: session.registrations.iter().rev().map(|r| (r.id.clone(), r.site.clone())).collect(),
             status: "unlocked".into(),
@@ -2847,7 +2858,6 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
             hotkey_registered: hotkey.registered,
             hotkey_label: hotkey.shortcut,
             hide_on_blur,
-            clear_before_type,
             pin_enabled: false,
             pin_remaining_attempts: 0,
             winhello_available: false,
@@ -2861,6 +2871,7 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
     let store = state.open_store()?;
     if let Some(meta) = store.load_meta().map_err(|e| e.to_string())? {
         return Ok(QuickAccessContextDto {
+            code_sites: HashMap::new(),
             target_generation, target_pending,
             registrations: vec![],
             status: "locked".into(),
@@ -2872,7 +2883,6 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
             hotkey_registered: hotkey.registered,
             hotkey_label: hotkey.shortcut,
             hide_on_blur,
-            clear_before_type,
             pin_enabled: pin_status.enabled,
             pin_remaining_attempts: pin_status.remaining_attempts,
             winhello_available: wh_status.available,
@@ -2881,6 +2891,7 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
     }
 
     Ok(QuickAccessContextDto {
+        code_sites: HashMap::new(),
         target_generation, target_pending,
         registrations: vec![],
         status: "logged_out".into(),
@@ -2892,7 +2903,6 @@ fn build_quick_context(state: &AppState) -> Result<QuickAccessContextDto, String
         hotkey_registered: hotkey.registered,
         hotkey_label: hotkey.shortcut,
         hide_on_blur,
-        clear_before_type,
         pin_enabled: false,
         pin_remaining_attempts: 0,
         winhello_available: wh_status.available,
@@ -3026,9 +3036,8 @@ async fn execute_quick_fill(
     state: State<'_, AppState>,
     cipher_id: String,
     mode: String,
-    copy_totp_after: Option<bool>,
-    clear_before_type: Option<bool>,
     target_generation: u64,
+    shown_site: Option<String>,
 ) -> Result<QuickFillResultDto, String> {
     record_event(DiagnosticEvent::FillRequested);
     let (generation, pending, target, focus_hwnd) = state.capture_snapshot();
@@ -3100,7 +3109,7 @@ async fn execute_quick_fill(
         .map(|f| (f.name.clone(), f.value.clone()))
         .collect();
 
-    let mut steps = compile_autotype_sequence(
+    let steps = compile_autotype_sequence(
         &template,
         cipher.username.as_deref(),
         cipher.password.as_deref(),
@@ -3112,10 +3121,7 @@ async fn execute_quick_fill(
         return Err("选中条目缺少该填充模式所需的字段内容".into());
     }
 
-    let should_clear = clear_before_type.unwrap_or_else(|| state.get_clear_before_type());
-    if should_clear {
-        steps = inject_clear_before_fields(steps);
-    }
+    let steps = inject_clear_before_fields(steps);
 
     if state.capture_snapshot().0 != generation {
         return Err("目标窗口已变化，请重新选择".into());
@@ -3129,9 +3135,9 @@ async fn execute_quick_fill(
     schedule_memory_trim(&app);
 
     #[cfg(windows)]
-    let mut result = {
+    let result = {
         let popup = state.browser_popup();
-        let visual = !target.is_browser && popup.desktop_enabled && popup.desktop_visual
+        let visual = !target.is_browser && popup.desktop_visual
             && !popup.excluded_apps.contains(&target.exe_name.to_lowercase());
         let target_clone = target.clone();
         let timing = platform::windows::autotype::AutoTypeTiming {
@@ -3143,7 +3149,9 @@ async fn execute_quick_fill(
         tokio::task::spawn_blocking(move || {
             let _filling = filling;
             platform::windows::autotype::execute_autotype(
-                &target_clone, &steps, timing, &template, should_clear, (&cipher_id, _session_id, _bound, visual), &|| {
+                &target_clone, &steps, timing, &template, true, platform::windows::browser_popup::quick::Selection {
+                    id: &cipher_id, session: _session_id, bound: _bound, visual, shown_site: shown_site.as_deref(),
+                }, &|| {
                     let state = handle.state::<AppState>();
                     state.capture_snapshot().0 == generation
                         && state.session.try_lock().is_ok_and(|s| {
@@ -3172,12 +3180,12 @@ async fn execute_quick_fill(
     };
 
     #[cfg(not(windows))]
-    let mut result = {
+    let result = {
         let _ = steps;
         return Err("当前平台暂不支持桌面模拟键入".into());
     };
 
-    // 2FA 接力 + 自动隐式学习（浏览器优先按真实域名学习，桌面程序按进程学习；纯手机条目不写入网页学习）
+    // 自动隐式学习（浏览器优先按真实域名学习，桌面程序按进程学习；纯手机条目不写入网页学习）
     state.touch_activity();
     if result.completed && !(target.is_browser && is_mobile_app_only_cipher(&cipher)) {
         let web_scope_key = if target.is_browser {
@@ -3205,24 +3213,10 @@ async fn execute_quick_fill(
             );
         }
     }
-    if result.completed && copy_totp_after.unwrap_or(true) && mode != "totp" {
-        if let Some(code) = live_totp.as_deref() {
-            let clear_secs = state.get_clipboard_clear_secs();
-            if clipboard::copy_to_clipboard(code, true, Some(clear_secs)).is_ok() {
-                result.totp_copied = true;
-                result.message = if clear_secs > 0 {
-                    format!("已完成自动填充，并已安全复制 2FA 验证码（{clear_secs} 秒后清空）")
-                } else {
-                    "已完成自动填充，并已安全复制 2FA 验证码".into()
-                };
-            }
-        }
-    }
 
     let dto = QuickFillResultDto {
         completed: result.completed,
         aborted_by_user: result.aborted_by_user,
-        totp_copied: result.totp_copied,
         message: result.message,
     };
 
@@ -3307,7 +3301,7 @@ pub fn run() {
             if prefer_admin {
                 // 若无已运行实例，直接通过高权限计划任务免 UAC 启动并退出当前普通进程；
                 // 若刚升级 MSIX 版本导致旧任务路径过期，自动触发一次 UAC 刷新路径再拉起。
-                let watcher_exists = unsafe {
+                let watcher_exists = || unsafe {
                     windows::Win32::UI::WindowsAndMessaging::FindWindowW(
                         windows::core::w!("LiteWardenSessionWatcher"),
                         None,
@@ -3315,13 +3309,28 @@ pub fn run() {
                     .map(|h| !h.0.is_null())
                     .unwrap_or(false)
                 };
-                if !watcher_exists {
+                if !watcher_exists() {
                     if platform::windows::admin_task::has_stale_admin_task() {
                         let _ = platform::windows::admin_task::install_admin_tasks(admin_autostart);
                     }
                     if platform::windows::admin_task::is_admin_task_installed()
                         && platform::windows::admin_task::try_run_admin_launch_task()
                     {
+                        // tauri dev 会随普通启动进程退出而关闭 Vite。管理员实例由计划任务
+                        // 独立启动，开发时等它的会话窗口关闭后再结束启动进程。
+                        #[cfg(debug_assertions)]
+                        {
+                            drop(early_store);
+                            for _ in 0..100 {
+                                if watcher_exists() {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                            while watcher_exists() {
+                                std::thread::sleep(std::time::Duration::from_secs(2));
+                            }
+                        }
                         return;
                     }
                 }

@@ -4,18 +4,21 @@ import { listen } from "@tauri-apps/api/event";
 import { Eye, EyeOff, ShieldCheck, ChevronDown, ChevronUp, LoaderCircle, MailPlus, RefreshCw, CornerDownLeft, KeyRound, LockKeyhole, Search, X } from "lucide-react";
 import { api } from "@/lib/tauri";
 import { RegistrationSuggestion } from "./RegistrationSuggestion";
-import { fuzzyMatchScore, initials } from "@/lib/loginSearch";
+import { fuzzyMatchScore, initials, preferLiteral } from "@/lib/loginSearch";
 
 type Mode = "username" | "password" | "both";
 interface Row {
   name: string;
   username: string;
+  hasTotp?: boolean;
   smart: boolean;
   manual: boolean;
   related: boolean;
   usage?: string;
+  code_site?: string;
   otherPort: boolean;
   hasPassword: boolean;
+  follow_password?: boolean;
   accountAction?: "fill" | "switch";
   profile_fields?: string[];
   hosts: string[];
@@ -25,14 +28,11 @@ interface Suggestions {
   site: string;
   destination: string | null;
   codes: ([string, number] | null)[];
-  waiting: number | null;
-  reused: boolean;
   changing: boolean;
   code_hint: string | null;
-  remember_code: boolean;
   login_account: string | null;
   field_label: string | null;
-  mode: "mask-required" | "login-entry" | "desktop" | "identity" | "old" | "locked" | "totp" | Mode | "register" | "registered" | "resume" | "partial" | "refused";
+  mode: "mask-required" | "login-entry" | "identity" | "old" | "locked" | "totp" | Mode | "register" | "registered" | "resume" | "partial" | "refused";
   generation: number;
   paired: boolean;
   expanded: boolean;
@@ -46,8 +46,8 @@ interface Suggestions {
 
 const labels = { username: "仅填账号", password: "仅填密码", both: "账号和密码" };
 
-function action(id: number, action: string, index?: number, mode?: Mode) {
-  void invoke("popup_action", { id, action, index, mode });
+function action(id: number, action: string, index?: number, mode?: Mode, other?: string) {
+  void invoke("popup_action", { id, action, index, mode, other });
 }
 
 function randomName(a: NonNullable<Suggestions["accounts"]>) {
@@ -154,7 +154,6 @@ function SignupAccount({ data }: { data: Suggestions }) {
 
 function modes(data: Suggestions, row?: Row): Mode[] {
   if (!row) return [];
-  if (data.mode === "desktop") return ["both"];
   if (data.mode === "password" && row.hasPassword && row.accountAction) {
     return ["both", "password"];
   }
@@ -174,17 +173,24 @@ function Avatar({ row }: { row: Row }) {
   </span>;
 }
 
-function Account({ row, host }: { row: Row; host?: string }) {
+function Account({ row, host, codeSite }: { row: Row; host?: string; codeSite?: string }) {
   const badge = row.smart ? "智能推荐" : row.otherPort ? "不同端口" : "";
   return <>
     <Avatar row={row} />
     <span className="min-w-0 flex-1 text-left">
-      <bdi className="block truncate text-[13px] font-semibold leading-5" title={row.name}>{host || row.name || row.username}</bdi>
+      <span className="flex items-center gap-1 text-[13px] font-semibold leading-5">
+        <bdi className="truncate" title={[row.name, ...row.hosts].join(" · ")}>{host || row.name || row.username}</bdi>
+        {row.hosts[0] && row.hosts[0] !== row.name && <bdi className="max-w-[55%] truncate text-[11px] font-normal opacity-80">{row.hosts[0]}</bdi>}
+        {row.hasTotp && row.hosts.length > 0 && <span className="shrink-0 text-[10px]">2FA</span>}
+      </span>
       <span className="flex items-center gap-1 text-[11px] leading-4 opacity-80">
         {row.usage && <span className="shrink-0">{row.usage} ·</span>}
         {badge && <span className="shrink-0">{badge} ·</span>}
         <bdi className="truncate">{row.username || "无用户名"}</bdi>
       </span>
+      {codeSite && <span className="block whitespace-nowrap text-[11px] font-medium leading-4">
+        续填动态码至 <bdi>*.{codeSite}</bdi>
+      </span>}
     </span>
   </>;
 }
@@ -197,12 +203,12 @@ function Close({ id }: { id: number }) {
 }
 
 function embeddedLogin(data: Suggestions) {
-  return data.mode !== "desktop" && !!data.destination && data.destination !== data.site;
+  return !!data.destination && data.destination !== data.site;
 }
 
 function Destination({ data }: { data: Suggestions }) {
   return <div className="flex shrink-0 items-start gap-1.5 border-t border-border/70 px-3 py-1 text-[11px] leading-4 text-fg-muted">
-    <span className="shrink-0">{data.mode === "desktop" ? "填入应用" : "填入网站"}</span>
+    <span className="shrink-0">填入网站</span>
     <bdi dir="ltr" className="min-w-0 break-all font-mono font-medium text-fg">{data.destination || data.site}</bdi>
   </div>;
 }
@@ -245,7 +251,6 @@ function FieldPanel({ data }: { data: Suggestions }) {
 
 function CodeSearch({ data }: { data: Suggestions }) {
   const [query, setQuery] = useState("");
-  const [bind, setBind] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => { input.current?.focus(); }, []);
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -261,21 +266,15 @@ function CodeSearch({ data }: { data: Suggestions }) {
         placeholder="搜索动态码名称、账号或域名" className="min-w-0 flex-1 bg-transparent outline-none" />
       <Close id={data.id} />
     </header>
-    <div className="border-b px-3 py-2 text-xs">填入 <bdi className="break-all font-semibold">{data.site}</bdi></div>
+    <div className="border-b px-3 py-2 text-xs">填入 <bdi className="break-all font-semibold">{data.site}</bdi> · 同账号选择可在本机记住</div>
     <div className="lw-scroll min-h-0 flex-1 overflow-y-auto px-1.5">
       {!matches.length && <p className="p-4 text-center text-fg-muted">未找到动态码</p>}
-      {matches.map(({ row, index }) => <button key={index} disabled={bind && !row.related}
-        onClick={() => action(data.id, bind ? "bind-code" : "pick-code", index)}
+      {matches.map(({ row, index }) => <button key={index}
+        onClick={() => action(data.id, "pick-code", index)}
         className="flex h-[54px] w-full items-center gap-2 rounded-lg px-2 hover:bg-surface-hover disabled:opacity-50">
         <Account row={row} />
-        <span className="shrink-0 text-xs text-primary-hover">{!bind ? "仅填这次" : row.related ? "填入并绑定" : "禁止绑定"}</span>
+        <span className="shrink-0 text-xs text-primary-hover">填入</span>
       </button>)}
-    </div>
-    <div className="border-t px-3 py-2 text-xs text-fg-muted">
-      {data.login_account ? <label className="flex items-center gap-2">
-        <input type="checkbox" checked={bind} onChange={e => setBind(e.target.checked)} />
-        <span className="min-w-0 truncate" title={data.login_account}>绑定到本站账号 {data.login_account}</span>
-      </label> : "请核对网站和账号，本次仅手动填入"}
     </div>
   </div>;
 }
@@ -292,34 +291,29 @@ function CodePanel({ data }: { data: Suggestions }) {
       <Close id={data.id} />
     </header>
     {data.destination && <Destination data={data} />}
-    {data.code_hint && !data.remember_code && <div role="status" className="flex h-9 shrink-0 items-center gap-1.5 border-b bg-primary-soft px-2.5 text-xs text-fg"><ShieldCheck className="size-4 shrink-0 text-primary" /><span className="truncate" title={data.code_hint}>{data.code_hint}</span></div>}
+    {data.code_hint && <div role="status" className="flex h-9 shrink-0 items-center gap-1.5 border-b bg-primary-soft px-2.5 text-xs text-fg"><ShieldCheck className="size-4 shrink-0 text-primary" /><span className="truncate" title={data.code_hint}>{data.code_hint}</span></div>}
     {!data.rows.length && <div className="flex flex-1 items-center justify-center text-xs text-fg-muted">本站没有匹配的动态码</div>}
     <div className="lw-scroll min-h-0 flex-1 overflow-y-auto px-1.5" ref={list}>
       {data.rows.map((row, i) => {
         const code = data.codes[i];
-        const waiting = data.waiting === i;
         return <div key={i}>
-          <button disabled={!code || waiting} aria-pressed={data.selected === i}
+          <button disabled={!code} aria-pressed={data.selected === i}
             onClick={() => action(data.id, "choose", i)}
             className="flex h-[54px] w-full items-center gap-2 rounded-lg px-2 hover:bg-surface-hover aria-pressed:bg-primary-soft disabled:opacity-50">
             <Account row={row} />
             <span className="shrink-0 text-right">
               <span className="block font-mono text-sm font-semibold tracking-wider text-primary-hover">
-                {waiting ? (data.reused ? "本轮已填" : "等待新码") : code?.[0].replace(/^(\d{3})(\d{3})$/, "$1 $2") || "不可用"}
+                {code?.[0].replace(/^(\d{3})(\d{3})$/, "$1 $2") || "不可用"}
               </span>
-              {code && <span className="text-[11px] text-fg-muted">{code[1]} {waiting ? "秒后自动填入" : data.remember_code && i === 0 ? "秒 · 仅填这次" : row.related ? "秒 · 相关 · 手动填入" : "秒 · 填入"}</span>}
+              {code && <span className="text-[11px] text-fg-muted">
+                {code[1]} 秒 · 填入
+              </span>}
             </span>
           </button>
-          {data.remember_code && i === 0 && <div className="flex h-9 items-center gap-1 rounded-md bg-primary-soft px-2 text-xs">
-            <span className="min-w-0 flex-1 truncate" title={data.code_hint ?? ""}>{data.code_hint}</span>
-            <button className="shrink-0 rounded-md bg-primary px-2 py-1 text-white disabled:opacity-50"
-              title="成功填入后，在本机记住这条动态码与本站登录账号的关联"
-              disabled={!code || data.waiting != null} onClick={() => action(data.id, "bind-code", i)}>填入并记住</button>
-          </div>}
         </div>;
       })}
     </div>
-    <button disabled={data.waiting != null} onClick={() => action(data.id, "expand")}
+    <button onClick={() => action(data.id, "expand")}
       className="flex h-9 shrink-0 items-center justify-center gap-1 border-t text-xs text-primary-hover hover:bg-surface-hover"><Search className="size-4" />搜索全部动态码</button>
   </>;
 }
@@ -386,6 +380,7 @@ function Compact({ data }: { data: Suggestions }) {
   const row = data.rows[index];
   const expand = () => action(data.id, "expand");
 
+  const codeSite = hint ? undefined : row?.code_site;
   const inlineHost = embeddedLogin(data) && data.destination && data.destination.length <= 16 ? data.destination : undefined;
   return <>
     <div className="flex min-h-0 flex-1 items-center gap-1 px-2">
@@ -399,7 +394,7 @@ function Compact({ data }: { data: Suggestions }) {
         onClick={(e) => {
           if (locked && e.detail !== 0) return;
           if (!locked && !row) expand();
-          else action(data.id, "choose", index);
+          else action(data.id, "choose", index, undefined, codeSite);
         }}>
         {locked || !row ? <>
           {locked ? <LockKeyhole className="size-5 shrink-0 text-primary-hover" /> : <Search className="size-5 shrink-0 text-primary-hover" />}
@@ -408,9 +403,9 @@ function Compact({ data }: { data: Suggestions }) {
             <bdi className="block truncate text-fg-muted">{data.destination || data.site}</bdi>
           </span>
         </> : <>
-          <Account row={row} host={inlineHost} />
+          <Account row={row} host={inlineHost} codeSite={codeSite} />
           {row.related && <span className="shrink-0 text-[11px] text-fg-muted">相关</span>}
-          <span className="shrink-0 font-semibold text-primary-hover">{data.mode === "username" ? labels.username : "填充"}</span>
+          <span className="shrink-0 font-semibold text-primary-hover">{data.mode === "username" && !row.follow_password ? labels.username : "填充"}</span>
         </>}
       </button>
       <Close id={data.id} />
@@ -447,19 +442,16 @@ function SearchPanel({ data }: { data: Suggestions }) {
   })), [data.rows]);
   const results = useMemo(() => {
     const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (!terms.length) return entries;
-    return entries.map((item) => {
+    if (!terms.length) return entries.filter(({ row }) => !row.smart && (!row.manual || row.related));
+    return preferLiteral(entries, query, item => item.words).map((item) => {
       const scores = terms.map((term) => Math.max(...item.words.map((word) => fuzzyMatchScore(term, word))));
       return { ...item, score: scores.every(Boolean) ? scores.reduce((a, b) => a + b, 0) : 0 };
     }).filter((item) => item.score > 0).sort((a, b) => b.score - a.score || a.index - b.index);
   }, [entries, query]);
-  const desktop = data.mode === "desktop";
-  useEffect(() => {
-    if (desktop && data.selected !== null) setCursor(data.selected);
-  }, [desktop, data.selected]);
   const current = results[cursor];
   const choices = modes(data, current?.row);
   const mode = preferred && choices.includes(preferred) ? preferred : choices[0];
+  const followPassword = data.mode === "username" && mode === "username" && current?.row.follow_password;
   const collapse = () => action(data.id, "collapse");
   const pending = useRef<(() => void) | null>(null);
   const timer = useRef<number | undefined>(undefined);
@@ -484,13 +476,14 @@ function SearchPanel({ data }: { data: Suggestions }) {
       window.clearTimeout(timer.current);
     };
   }, []);
+  const codeSite = (row: Row) => !data.field_label ? row.code_site : undefined;
   function choose(item: typeof current, pointer = false) {
     if (!item || pending.current) return;
     const available = modes(data, item.row);
     const selected = preferred && available.includes(preferred) ? preferred : available[0];
     if (!selected) return;
-    const submit = () => action(data.id, "choose", item.index, selected);
-    if (!pointer || (desktop && !document.hasFocus())) return submit();
+    const submit = () => action(data.id, "choose", item.index, selected, codeSite(item.row));
+    if (!pointer) return submit();
     // 保留浮窗接住快速连击，避免第二次点击落到后方网页。
     pending.current = submit;
     setWaiting(true);
@@ -533,10 +526,10 @@ function SearchPanel({ data }: { data: Suggestions }) {
     <div className="flex h-11 shrink-0 items-center gap-2 px-2.5">
       <Search className="size-4 shrink-0 text-primary-hover" />
       <input ref={input} type="text" value={query} autoComplete="off" spellCheck={false}
-        aria-label="搜索登录信息" placeholder={desktop ? "搜索此应用的账号、名称或简拼" : "搜索名称、账号、域名或简拼"}
+        aria-label="搜索登录信息" placeholder="搜索名称、账号、域名或简拼"
         className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-fg-muted"
         onChange={(e) => { setQuery(e.target.value); setCursor(initialCursor); }} />
-      {!desktop && <button title="收起搜索" aria-label="收起搜索" onClick={collapse} className="rounded p-1 text-fg-muted hover:bg-surface-hover"><ChevronUp className="size-4" /></button>}
+      <button title="收起搜索" aria-label="收起搜索" onClick={collapse} className="rounded p-1 text-fg-muted hover:bg-surface-hover"><ChevronUp className="size-4" /></button>
       <Close id={data.id} />
     </div>
     <Destination data={data} />
@@ -546,22 +539,22 @@ function SearchPanel({ data }: { data: Suggestions }) {
         const available = modes(data, item.row).length > 0;
         return <button type="button" role="option" key={item.index} aria-selected={pos === cursor}
           disabled={!available} onMouseMove={(event) => { if (event.movementX || event.movementY) { pointerCursor.current = true; setCursor(pos); } }} onClick={(e) => choose(item, e.detail > 0)}
-          className="flex h-[52px] w-full items-center gap-2.5 rounded-xl px-2 hover:bg-surface-hover disabled:opacity-50 aria-selected:bg-primary aria-selected:text-primary-fg">
-          <Account row={item.row} />
+          className={`flex ${codeSite(item.row) ? "h-[64px]" : "h-[52px]"} w-full items-center gap-2.5 rounded-xl px-2 hover:bg-surface-hover disabled:opacity-50 aria-selected:bg-primary aria-selected:text-primary-fg`}>
+          <Account row={item.row} codeSite={codeSite(item.row)} />
           {!available ? <span className="text-[11px]">不可填</span> : item.row.related ? <span className="shrink-0 text-[11px]">相关</span> : item.row.manual ? <KeyRound className="size-4 shrink-0" /> : <span className="text-[11px]">{item.row.smart || item.row.otherPort ? "" : "匹配"}</span>}
         </button>;
       })}
-      {!results.length && <p className="py-3 text-center text-fg-muted">没有匹配的登录信息</p>}
+      {!results.length && <p className="py-3 text-center text-fg-muted">{query.trim() ? "没有匹配的登录信息" : "本站暂无匹配账号，输入关键词搜索全部账号"}</p>}
     </div>
     <footer className="flex h-10 shrink-0 items-center justify-between border-t bg-surface-muted/60 px-2.5 text-[11px] text-fg-muted">
       <span>↑ ↓ 选择</span>
       <button disabled={choices.length < 2} title="左右键切换填充方式，搜索中使用 Alt + 左右键"
         className="rounded px-1 py-1 text-fg enabled:hover:bg-surface-hover"
         onClick={() => setPreferred(choices[(choices.indexOf(mode) + 1) % choices.length])}>
-        {choices.length > 1 && "‹  "}{desktop ? data.field_label || labels.both : mode ? labels[mode] : cursor < 0 ? "请选择账号" : "不可填"}{choices.length > 1 && "  ›"}
+        {choices.length > 1 && "‹  "}{followPassword ? "下一步自动填密码" : mode ? labels[mode] : cursor < 0 ? "请选择账号" : "不可填"}{choices.length > 1 && "  ›"}
       </button>
       <button disabled={!mode} onClick={(e) => choose(current, e.detail > 0)} className="flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-primary-fg disabled:opacity-40">
-        <CornerDownLeft className="size-3" />{mode === "username" ? labels.username : "填充"}
+        <CornerDownLeft className="size-3" />{mode === "username" && !followPassword ? labels.username : "填充"}
       </button>
     </footer>
     {waiting && <div className="fixed inset-0 z-10 cursor-wait" onPointerDown={(e) => {
@@ -590,7 +583,7 @@ export default function AutofillPopup() {
   return <main className="fixed inset-0 flex select-none flex-col overflow-hidden rounded-xl border border-border bg-surface text-xs text-fg [--primary-hover:light-dark(#1d4ed8,#93c5fd)]"
     onMouseDown={(e) => { if (!(e.target instanceof HTMLInputElement)) e.preventDefault(); }}
     onContextMenu={(e) => e.preventDefault()}>
-    {data.mode === "desktop" ? <SearchPanel key={data.id} data={data} /> : data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? (data.expanded ? <CodeSearch key={data.id} data={data} /> : <CodePanel data={data} />) : ["register", "registered", "resume", "partial", "refused"].includes(data.mode) ?
+    {data.mode === "old" || data.mode === "identity" ? <FieldPanel data={data} /> : data.accounts && !data.expanded ? <SignupAccount key={data.id} data={data} /> : data.mode === "totp" ? (data.expanded ? <CodeSearch key={data.id} data={data} /> : <CodePanel data={data} />) : ["register", "registered", "resume", "partial", "refused"].includes(data.mode) ?
       <RegistrationSuggestion key={data.id} {...data} site={data.destination || data.site} /> :
       data.mode === "login-entry" || (!data.expanded && data.mode === "password" && data.login_account && !data.rows.length) ? <LoginEntry key={data.id} data={data} /> :
       data.expanded ? <SearchPanel key={data.id} data={data} /> : <Compact data={data} />}

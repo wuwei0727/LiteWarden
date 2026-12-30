@@ -203,11 +203,6 @@ fn related(domains: &[(String, String)], cipher: &VaultCipher) -> usize {
     related_depth(cipher, &sites)
 }
 
-// 只作为用户点选的相关账号，不升级为改密或动态码的直接匹配。
-fn saved_parent(cipher: &VaultCipher, page: &tauri::Url) -> bool {
-    saved_domain(cipher, page, false)
-}
-
 pub(super) fn saved_domain(cipher: &VaultCipher, page: &tauri::Url, siblings: bool) -> bool {
     let Some(host) = page.domain() else { return false };
     if page.scheme() != "https" || !page.username().is_empty() || page.password().is_some() {
@@ -249,9 +244,18 @@ pub(super) fn embedded_match(cipher: &VaultCipher, receiver: &tauri::Url) -> Opt
     saved_domain(cipher, receiver, true).then_some(Match::OuterPage)
 }
 
-pub(super) fn suggest_related(target: &Target, cipher: &VaultCipher, used: bool) -> bool {
+pub(super) fn suggest_related(target: &Target, cipher: &VaultCipher) -> bool {
     target.page.origin() == target.input_page.origin()
-        && (saved_parent(cipher, &target.input_page) || (used && related(&domains(target), cipher) > 0))
+        && saved_domain(cipher, &target.input_page, true)
+}
+
+// 收起和展开共用同一个推荐范围，标题和历史记录不能单独产生匹配。
+pub(super) fn login_match(target: &Target, c: &VaultCipher, title: &str) -> Option<Match> {
+    match target.match_kind(c, title) {
+        Some(kind @ (Match::Direct | Match::OuterPage | Match::OtherPort | Match::OuterOtherPort)) => Some(kind),
+        _ if suggest_related(target, c) => Some(Match::Manual),
+        _ => None,
+    }
 }
 
 impl Popup {
@@ -314,10 +318,13 @@ impl Row {
             name: c.name.clone(),
             username: c.username.clone().unwrap_or_default(),
             account_action: None,
+            follow_password: false,
+            has_totp: c.has_totp,
             has_password: c.password.as_ref().is_some_and(|v| !v.is_empty()),
             manual: kind == Match::Manual,
             related: false,
             usage: None,
+            code_site: None,
             smart: matches!(kind, Match::Smart(_)),
             other_port: kind.other_port(),
             kind,
@@ -383,22 +390,27 @@ impl Popup {
             .iter()
             .filter(|c| !c.deleted && c.cipher_type == 1)
             .map(|c| {
-                let kind = self.target.match_kind(c, &title).unwrap_or(Match::Manual);
+                let recommended = login_match(&self.target, c, &title);
+                let kind = recommended.unwrap_or(Match::Manual);
                 let depth = if matches!(kind, Match::Manual | Match::Smart(_)) {
                     related(&domains, c)
                 } else {
                     0
                 };
                 let mut row = Row::from_cipher(c, kind, true);
+                row.follow_password = self.data.mode == "username" && self.data.accounts.is_none()
+                    && !self.data.needs_mask() && totp::offers_password(&self.target, &self.settings, c, kind);
+                row.code_site = totp::offer_site(&self.target, &self.settings, c, kind);
                 row.set_account_action(self.target.paired_username.as_deref());
-                row.related = depth > 0;
-                row.usage = usage.label(&c.id);
+                row.related = recommended == Some(Match::Manual);
+                if recommended.is_some() { row.usage = usage.label(&c.id); }
                 let disabled = fill_plan(self.data.mode, None, &row).is_none();
                 (
                     (
                         disabled,
                         kind != Match::Direct,
-                        usage.rank(&c.id),
+                        recommended.is_none(),
+                        recommended.map(|_| usage.rank(&c.id)),
                         search_rank(kind, depth, c.favorite),
                     ),
                     row,
@@ -895,13 +907,14 @@ mod tests {
     }
 
     #[test]
-    fn first_visit_accepts_saved_parent_but_not_siblings_or_public_suffixes() {
+    fn first_visit_suggests_siblings_but_keeps_tenants_and_strict_rules_separate() {
         let mut cipher = example();
         for (host, uri, expected) in [
             ("accounts.example.org", "example.org", true),
             ("accounts.example.org", "accounts.example.org", true),
             ("accounts.example.org", "https://example.org/login", true),
-            ("accounts.example.org", "https://other.example.org", false),
+            ("accounts.example.org", "https://other.example.org", true),
+            ("tenant.github.io", "other.github.io", false),
             ("accounts.example.org", "http://example.org", false),
             ("accounts.example.org", "https://user@example.org", false),
             ("accounts.example.org", "example.org:8443", false),
@@ -912,7 +925,7 @@ mod tests {
         ] {
             let page = tauri::Url::parse(&format!("https://{host}/login")).unwrap();
             cipher.uris = vec![uri.into()];
-            assert_eq!(saved_parent(&cipher, &page), expected, "{host} {uri}");
+            assert_eq!(saved_domain(&cipher, &page, true), expected, "{host} {uri}");
         }
         let page = tauri::Url::parse("https://accounts.example.org").unwrap();
         cipher.uris = vec!["example.org".into()];
@@ -921,7 +934,7 @@ mod tests {
                 uri: "example.org".into(),
                 match_type: Some(rule),
             }];
-            assert_eq!(saved_parent(&cipher, &page), rule == 0);
+            assert_eq!(saved_domain(&cipher, &page, true), rule == 0);
         }
     }
 

@@ -5,6 +5,7 @@ pub(super) mod bridge;
 use super::identity::Kind;
 mod registration;
 pub(super) const REVEAL_UNVERIFIED: &str = "明文登录框与原账号或密码框不一致";
+pub(super) const DOCUMENT_PENDING: &str = "页面或嵌入页来源暂不可读";
 const REVEAL_NEEDS_PAIR: &str = "明文密码框缺少原登录控件配对或明确注册信息";
 #[path = "password_receipt.rs"]
 mod receipt;
@@ -77,6 +78,35 @@ fn unrelated_input(hint: &str) -> bool {
         || ["搜索", "查询", "筛选", "订阅", "收件人", "优惠码", "searchinput", "searchfield",
             "searchbox", "searchquery", "search by", "filter by", "mailing list"]
             .iter().any(|word| lower.contains(word))
+}
+
+#[test]
+#[ignore = "只读检查指定浏览器窗口的多行编辑器，不切换焦点"]
+fn visible_multiline_editors_are_not_logins() {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let uia = super::super::browser_url::automation().unwrap();
+        let hwnd = HWND(std::env::var("LW_TEST_HWND").unwrap().parse::<isize>().unwrap() as _);
+        let root = uia.ElementFromHandle(hwnd).unwrap();
+        let mut checked = 0;
+        for doc in controls(&uia, &root, UIA_DocumentControlTypeId).unwrap() {
+            if document_url(&doc).is_none_or(|url| url.origin().ascii_serialization() != std::env::var("LW_PUBLIC_ORIGIN").unwrap()) {
+                continue;
+            }
+            for field in controls(&uia, &doc, UIA_EditControlTypeId).unwrap() {
+                if field.CurrentIsOffscreen().unwrap().as_bool()
+                    || !field.CurrentAriaProperties().unwrap().to_string().split(';').any(|p| p.trim() == "multiline=true") {
+                    continue;
+                }
+                let kind = classify_focus(&field).resolved;
+                println!("multiline field classification: {kind:?}");
+                assert_eq!(kind, Err(MULTILINE));
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no visible multiline editor");
+    }
 }
 
 #[test]
@@ -470,7 +500,7 @@ pub(super) fn classify_focus(field: &IUIAutomationElement) -> Classification {
             }
         })
         .or_else(|error| {
-            if error != RESET_CODE && (protected_field(field) || registration::revealed_candidate(field))
+            if !matches!(error, RESET_CODE | MULTILINE) && (protected_field(field) || registration::revealed_candidate(field))
                 && {
                     let hint = input_hint(field);
                     otp::hint(&hint) == otp::Hint::Other || registration::signup_field(&hint, true)
@@ -511,6 +541,7 @@ fn probe_with_kind(e: &IUIAutomationElement, result: Result<Field, &'static str>
     result
 }
 
+const MULTILINE: &str = "多行编辑框不参与登录填充";
 const RESET_CODE: &str = "重置代码不参与自动填充";
 
 pub(super) fn field_kind(element: &IUIAutomationElement) -> Result<Field, &'static str> {
@@ -534,6 +565,7 @@ fn field_with_hint(element: &IUIAutomationElement, known: Option<String>) -> Res
         }
         WritableInput::for_element(element).ok_or("输入框只读或不支持写入")?;
         let hint = known.unwrap_or_else(|| input_hint(element));
+        if hint == MULTILINE { return Err(MULTILINE); }
         if registration::reset_code(&hint) {
             return Err(RESET_CODE);
         }
@@ -582,46 +614,48 @@ fn field_with_hint(element: &IUIAutomationElement, known: Option<String>) -> Res
 
 // 只取字段用途，不把其他 ARIA 属性拼入识别文本。
 fn semantic_hint(properties: &str) -> &str {
-    properties
-        .split(';')
-        .find_map(|part| {
-            let (key, value) = part.trim().split_once('=')?;
-            if !matches!(key, "autocomplete" | "type" | "inputtype" | "inputmode") {
-                return None;
-            }
-            match value.split_whitespace().last()? {
-                v @ ("email" | "username" | "new-password" | "current-password"
-                | "one-time-code" | "search") => Some(v),
-                _ => None,
-            }
-        })
-        .unwrap_or_default()
+    let mut fallback = "";
+    for (key, value) in properties.split(';').filter_map(|part| part.trim().split_once('=')) {
+        if key == "autocomplete" {
+            if let Some(role) = metadata::autocomplete_role(value) { return role; }
+        } else if matches!(key, "type" | "inputtype" | "inputmode")
+            && matches!(value, "email" | "username" | "new-password" | "current-password" | "one-time-code" | "search")
+        {
+            fallback = value;
+        }
+    }
+    fallback
 }
 
 fn input_hint(element: &IUIAutomationElement) -> String {
     let mut hint = uia_hint(element);
+    if hint == MULTILINE { return hint; }
     if let Some(role) = metadata::supplement(element, &hint) {
         hint.push(' ');
-        hint.push_str(role);
+        hint.push_str(if role == "tel" { "phone" } else { role });
     }
     hint
 }
 
+// 聊天、评论等编辑器的控件 ID 也可能带有 mobile 或 account。
+// 先判定结构，避免把这些片段或输入提示当成账号、密码或动态码。
+fn multiline_editor(properties: &str) -> bool {
+    properties.split(';').filter_map(|p| p.split_once('=')).any(|(key, value)| {
+        key.trim().eq_ignore_ascii_case("multiline") && value.trim().eq_ignore_ascii_case("true")
+    })
+}
+
 fn uia_hint(element: &IUIAutomationElement) -> String {
     unsafe {
+        let properties = element.CurrentAriaProperties().unwrap_or_default().to_string();
+        if multiline_editor(&properties) { return MULTILINE.to_owned(); }
         let name = element.CurrentName().unwrap_or_default().to_string();
         let label = element.CurrentLabeledBy().and_then(|l| l.CurrentName()).unwrap_or_default().to_string();
         format!(
             "{} {} {} {} {} {} {}",
             semantic_label(&label),
             element.CurrentLocalizedControlType().unwrap_or_default(),
-            semantic_hint(
-                &element
-                    .CurrentAriaProperties()
-                    .unwrap_or_default()
-                    .to_string()
-                    .to_ascii_lowercase()
-            ),
+            semantic_hint(&properties.to_ascii_lowercase()),
             semantic_label(&name),
             element.CurrentAutomationId().unwrap_or_default(),
             semantic_label(&element.CurrentHelpText().unwrap_or_default().to_string()),
@@ -926,7 +960,7 @@ fn normalize_login_chain(uia: &IUIAutomation, docs: &mut Vec<IUIAutomationElemen
 }
 
 fn checked_document_pair(docs: &[IUIAutomationElement], login_picker: bool) -> Result<(Url, Url), &'static str> {
-    let outer = docs.last().ok_or("无法读取页面来源")?;
+    let outer = docs.last().ok_or(DOCUMENT_PENDING)?;
     let page = validate_document_url(raw_document_url(outer))?;
     let input = if docs.len() == 1 { page.clone() } else {
         validate_document_url(raw_document_url(&docs[0]))?
@@ -1167,12 +1201,18 @@ fn raw_document_url(doc: &IUIAutomationElement) -> Option<Url> {
             .and_then(|p| p.CurrentValue().ok())
             .filter(|v| !v.is_empty())
             .or_else(|| {
-                doc.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
-                    UIA_LegacyIAccessiblePatternId,
-                )
-                .ok()?
-                .CurrentValue()
-                .ok()
+                let legacy = legacy_pattern(doc)?;
+                if let Some(value) = legacy.CurrentValue().ok().filter(|v| !v.is_empty()) {
+                    return Some(value);
+                }
+                // 只读同一文档自身的 MSAA 值。禁止用父文档、地址栏或上次登录的 URL 补全。
+                if legacy.CurrentChildId().ok()? != 0 { return None; }
+                let acc = legacy.GetIAccessible().ok()?;
+                let this = VARIANT::from(0i32);
+                if u32::try_from(&acc.get_accRole(&this).ok()?).ok()? != ROLE_SYSTEM_DOCUMENT {
+                    return None;
+                }
+                acc.get_accValue(&this).ok()
             })?;
         Url::parse(&raw.to_string()).ok()
     }
@@ -1183,7 +1223,7 @@ fn document_url(doc: &IUIAutomationElement) -> Option<Url> {
 }
 
 fn validate_document_url(raw: Option<Url>) -> Result<Url, &'static str> {
-    let url = raw.ok_or("无法读取页面来源")?;
+    let url = raw.ok_or(DOCUMENT_PENDING)?;
     if url.scheme() == "http" { return Err("登录页使用 HTTP"); }
     if url.scheme() != "https" || url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
         return Err("无法读取页面来源");
@@ -1193,7 +1233,8 @@ fn validate_document_url(raw: Option<Url>) -> Result<Url, &'static str> {
 
 #[test]
 fn document_source_diagnostics_keep_https_checks() {
-    assert_eq!(validate_document_url(None).unwrap_err(), "无法读取页面来源");
+    assert_eq!(validate_document_url(None).unwrap_err(), DOCUMENT_PENDING);
+    assert_ne!(validate_document_url(Url::parse("about:blank").ok()).unwrap_err(), DOCUMENT_PENDING);
     assert_eq!(validate_document_url(Url::parse("http://example.test").ok()).unwrap_err(), "登录页使用 HTTP");
     assert!(validate_document_url(Url::parse("https://user@example.test").ok()).is_err());
     assert!(validate_document_url(Url::parse("https://example.test").ok()).is_ok());
@@ -1254,6 +1295,13 @@ pub(super) fn address_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> O
     (!unsafe { input.CurrentHasKeyboardFocus().ok()? }.as_bool()).then_some(input)
 }
 
+pub(in crate::platform::windows) fn location_value(uia: &IUIAutomation, hwnd: HWND) -> Option<String> {
+    let root = unsafe { uia.ElementFromHandle(hwnd) }.ok()?;
+    let bar = address_bar(uia, &root)?;
+    let value = unsafe { value_pattern(&bar)?.CurrentValue() }.ok()?;
+    Some(value.to_string())
+}
+
 // Electron 也使用同一窗口类，必须再确认网页文档外的原生地址栏。
 pub(super) fn browser_surface(hwnd: HWND) -> bool {
     let mut class = [0u16; 128];
@@ -1293,6 +1341,18 @@ fn web_chain(
 ) -> Option<Vec<IUIAutomationElement>> {
     let docs = documents(uia, root, field)?;
     let outer = docs.last()?;
+    // 桌面应用也会用 Chromium 绘制本地界面。只有单层、同进程、
+    // 明确的应用协议文档才交还桌面识别；内嵌网页、未知来源仍按网页处理。
+    if docs.len() == 1 && renderer(outer)
+        && raw_document_url(outer).is_some_and(|url| app_shell(&url))
+        && unsafe { root.CurrentProcessId() }.is_ok_and(|pid| pid > 0
+            && unsafe { outer.CurrentProcessId() }.ok() == Some(pid)
+            && unsafe { field.CurrentProcessId() }.ok() == Some(pid)
+            && query_process_image(pid as u32).is_some_and(|(exe, _)| !is_browser_executable(&exe)))
+        && native_bar(uia, root).is_none()
+    {
+        return None;
+    }
     (docs.len() > 1 || renderer(outer)
         || raw_document_url(outer).is_some_and(|url| matches!(url.scheme(), "http" | "https")))
         .then_some(docs)
@@ -1316,6 +1376,17 @@ fn renderer(doc: &IUIAutomationElement) -> bool {
     unsafe { doc.CurrentFrameworkId() }.is_ok_and(|id| {
         matches!(id.to_string().as_str(), "Chrome" | "Chromium" | "Edge" | "Mozilla" | "Gecko")
     })
+}
+
+// bar 只能来自 native_bar 或 embedded_source；后者是文档，不能作为独立地址证据。
+fn verified_location(bar: &IUIAutomationElement, page: &Url) -> bool {
+    unsafe {
+        bar.CurrentControlType().is_ok_and(|kind| kind == UIA_EditControlTypeId || kind == UIA_ComboBoxControlTypeId)
+            && bar.CurrentHasKeyboardFocus().is_ok_and(|v| !v.as_bool())
+            && bar.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool())
+            && value_pattern(bar).and_then(|p| p.CurrentValue().ok())
+                .is_some_and(|value| address_matches(page, &value.to_string()))
+    }
 }
 
 fn web_source(
@@ -1443,11 +1514,6 @@ pub(super) struct FilledInputs {
 }
 
 impl FilledInputs {
-    pub fn desktop(hwnd: isize, fields: &[IUIAutomationElement]) -> Option<Self> {
-        let [account,password] = fields else { return None };
-        Some(Self { hwnd: HWND(hwnd as _), first: account.clone(), password: Some(password.clone()) })
-    }
-
     pub fn has_focus(&self) -> bool {
         unsafe {
             GetForegroundWindow() == self.hwnd
@@ -1572,12 +1638,12 @@ impl Target {
             let exe = query_process_image(pid).ok_or("无法确认窗口进程")?.0;
             let browser = is_browser_executable(&exe);
             let login_picker = browser && matches!(kind, Field::Username | Field::Password);
-            if login_picker { normalize_login_chain(uia, &mut docs); }
+            if login_picker || kind == Field::Totp { normalize_login_chain(uia, &mut docs); }
             let (page, input_page) = checked_document_pair(&docs, login_picker)?;
             trace.record_site(&page, Some(&input_page));
             trace.stage("地址栏")?;
             // 只复用原生地址栏句柄；来源、地址值和表单仍按本次焦点重新校验。
-            let same_document = cached.filter(|c| kind == Field::Password && c.hwnd == hwnd && c.page == page
+            let same_document = cached.filter(|c| matches!(kind, Field::Username | Field::Password) && c.hwnd == hwnd && c.page == page
                 && c.input_page == input_page && same(uia,&root,&c.root)
                 && c.docs.len() == docs.len() && c.docs.iter().zip(&docs).all(|(a,b)|same(uia,a,b)));
             let bar = if browser {
@@ -1618,21 +1684,33 @@ impl Target {
             }
             if kind == Field::Totp {
                 probe::begin_code_stage()?;
+                if let Err(reason) = otp::verify_code_document(target.docs.first().ok_or("缺少验证文档")?, &target.input_page) {
+                    if reason == otp::INBOX {
+                        // 非预设浏览器也可能有已核验的原生地址栏。排除仅以文档自身为来源的内嵌页面。
+                        if verified_location(&target.bar, &target.page) {
+                            trace.inbox = Some(target);
+                        } else {
+                            crate::diag_log::debug("browser-popup", "邮箱页未核实原生地址栏");
+                        }
+                    }
+                    return Err(reason);
+                }
                 if !otp::empty(&target.field) {
                     return Err("动态码框已有内容或无法确认空值");
                 }
-                target.codes = Some(
-                    target
-                        .code_fields(uia)
-                        .ok_or_else(|| {
-                            let r = target.rect;
-                            if r.right - r.left > 2 * (r.bottom - r.top) {
-                                "等待验证器说明加载"
-                            } else {
-                                "动态码分格尚未就绪"
-                            }
-                        })?,
-                );
+                target.codes = target.code_fields(uia);
+                if target.codes.is_none() {
+                    if verified_location(&target.bar, &target.page) && target.inbox_prompt(uia) {
+                        trace.inbox = Some(target);
+                        return Err(otp::INBOX);
+                    }
+                    let r = target.rect;
+                    return Err(if r.right - r.left > 2 * (r.bottom - r.top) {
+                        "等待验证器说明加载"
+                    } else {
+                        "动态码分格尚未就绪"
+                    });
+                }
             } else if kind == Field::Username {
                 match target.find_pair(uia) {
                     Ok(pair) => target.pair = Some(pair),
@@ -1730,7 +1808,7 @@ impl Target {
 
     fn same_documents(&self, uia: &IUIAutomation, input: &IUIAutomationElement) -> bool {
         documents(uia, &self.root, input).is_some_and(|mut chain| {
-            if chain.len() > self.docs.len() && matches!(self.kind, Field::Username | Field::Password) {
+            if chain.len() > self.docs.len() && matches!(self.kind, Field::Username | Field::Password | Field::Totp) {
                 normalize_login_chain(uia, &mut chain);
             }
             chain.len() == self.docs.len()
@@ -1740,7 +1818,7 @@ impl Target {
 
     // 仅为浮窗定位批量读取几何信息。登录表单的按钮和链接可能在 Edit 边界之外。
     // 模态对话框背后的按钮仍可能出现在 UIA 树中，只收集当前对话框里的控件。
-    fn enclosing_dialog(&self, uia: &IUIAutomation) -> Option<IUIAutomationElement> {
+    fn layout_scope(&self, uia: &IUIAutomation) -> Option<IUIAutomationElement> {
         unsafe {
             let walker = uia.RawViewWalker().ok()?;
             let mut node = self.field.clone();
@@ -1753,6 +1831,7 @@ impl Target {
                 }
                 let role = node.CurrentAriaRole().unwrap_or_default().to_string();
                 if kind == UIA_WindowControlTypeId
+                    || (self.docs.len() == 1 && role.eq_ignore_ascii_case("form"))
                     || role.eq_ignore_ascii_case("dialog")
                     || role.eq_ignore_ascii_case("alertdialog")
                 {
@@ -1774,7 +1853,7 @@ impl Target {
         if self.registration_pair() {
             return Layout::new(self.rect, content, self.password_rects());
         }
-        let dialog = self.enclosing_dialog(uia);
+        let dialog = self.layout_scope(uia);
         let scope = dialog.as_ref().unwrap_or(&self.docs[0]);
         if probe::check().is_err() {
             return Layout::new(self.rect,content,Vec::new());
@@ -1960,9 +2039,42 @@ impl Target {
             || registration::login_label(&login.field))).then_some(login)
     }
 
+    pub(super) fn paired_account_field(&self) -> Option<IUIAutomationElement> {
+        self.login_pair()?.pair
+    }
+
     pub(super) fn login_account(&self) -> Option<String> {
         let value = Self::account_value(self.pair.as_ref()?).ok()?;
         Some(value.trim().to_owned())
+    }
+
+    pub(super) fn edited_account(&self, uia: &IUIAutomation, account: &IUIAutomationElement) -> Option<String> {
+        if self.registration.is_some()
+            || !self.single_page() || self.page.scheme() != "https"
+            || self.input_page.origin() != self.page.origin()
+            || unsafe { GetForegroundWindow() } != self.hwnd
+            || unsafe { account.CurrentIsOffscreen().ok()?.as_bool() }
+            || !self.same_documents(uia, account)
+        { return None; }
+        self.validate_source().ok()?;
+        if self.pair.is_some() {
+            let login = self.login_pair()?;
+            if !same(uia, account, &login.find_pair(uia).ok()?) { return None; }
+        } else if self.kind != Field::Username || !same(uia, account, &self.field) { return None; }
+        Self::account_value(account).ok()
+    }
+
+    pub(super) fn same_login_layout(&self, uia: &IUIAutomation, old: &Self) -> bool {
+        self.hwnd == old.hwnd && self.page == old.page && self.input_page == old.input_page
+            && self.docs.len() == old.docs.len()
+            && self.docs.iter().zip(&old.docs).all(|(a,b)| same(uia,a,b))
+            && self.pair.as_ref().zip(old.pair.as_ref()).is_some_and(|(a,b)| {
+                if self.kind == Field::Username {
+                    same(uia, &self.field, b) && same(uia, a, &old.field)
+                } else {
+                    self.kind == Field::Password && same(uia, &self.field, &old.field) && same(uia, a, b)
+                }
+            })
     }
 
     pub(super) fn same_login(&self, uia: &IUIAutomation, other: &Self) -> bool {
@@ -3109,6 +3221,16 @@ mod tests {
     }
 
     #[test]
+    fn multiline_structure_takes_precedence_over_account_hints() {
+        assert!(multiline_editor("autocomplete=username;multiline=true;required=false"));
+        assert!(multiline_editor(" MULTILINE = True "));
+        for props in ["", "multiline=false", "description=multiline=true", "autocomplete=tel"] {
+            assert!(!multiline_editor(props));
+        }
+        assert_eq!(classify(false, "mobile"), Some(Field::Username));
+    }
+
+    #[test]
     fn semantic_metadata_uses_only_explicit_field_purpose() {
         assert_eq!(
             semantic_hint("required=true;autocomplete=section-a email"),
@@ -3117,6 +3239,8 @@ mod tests {
         assert_eq!(semantic_hint("type=text;inputmode=email"), "email");
         assert_eq!(semantic_hint("autocomplete=list;description=email"), "");
         assert_eq!(semantic_hint("autocomplete=one-time-code"), "one-time-code");
+        assert_eq!(semantic_hint("inputmode=email;autocomplete=section-a one-time-code"), "one-time-code");
+        assert_eq!(semantic_hint("autocomplete=username webauthn"), "username");
     }
 
     #[test]

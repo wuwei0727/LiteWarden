@@ -44,6 +44,10 @@ export const URI_MATCH_OPTIONS: ReadonlyArray<{
   { value: "5", matchType: 5, label: "从不", hint: "仅作记录，不参与自动填充匹配" },
 ];
 
+export function isMobileAppUri(raw: string): boolean {
+  return /^(androidapp|iosapp):\/\//i.test(raw.trim());
+}
+
 export function getUriMatchLabel(matchType?: number | null): string | null {
   if (matchType === null || matchType === undefined) return null;
   switch (matchType) {
@@ -454,8 +458,6 @@ export interface BrowserPopupSettings {
   delayMs: number;
   maxRows: number;
   excludedHosts: string[];
-  desktopEnabled: boolean;
-  desktopShowLocked: boolean;
   desktopVisual: boolean;
   excludedApps: string[];
 }
@@ -463,7 +465,6 @@ export interface BrowserPopupSettings {
 export interface AutoTypeSettingsDto {
   browserPopup: BrowserPopupSettings;
   hideOnBlur: boolean;
-  clearBeforeType: boolean;
   tabDelayMs: number;
   charDelayMs: number;
   defaultSequence: string;
@@ -488,6 +489,7 @@ export interface RegistrationReview {
 }
 
 export interface QuickAccessContextDto {
+  codeSites?: Record<string, string>;
   targetGeneration: number;
   targetPending: boolean;
   registrations?: [string, string][];
@@ -500,7 +502,6 @@ export interface QuickAccessContextDto {
   hotkeyRegistered: boolean;
   hotkeyLabel: string;
   hideOnBlur: boolean;
-  clearBeforeType: boolean;
   pinEnabled: boolean;
   pinRemainingAttempts: number;
   winhelloAvailable: boolean;
@@ -510,7 +511,6 @@ export interface QuickAccessContextDto {
 export interface QuickFillResultDto {
   completed: boolean;
   abortedByUser: boolean;
-  totpCopied: boolean;
   message: string;
 }
 
@@ -623,7 +623,6 @@ export const api = {
   setAutoTypeSettings: (opts: {
     browserPopup?: BrowserPopupSettings;
     hideOnBlur?: boolean;
-    clearBeforeType?: boolean;
     tabDelayMs?: number;
     charDelayMs?: number;
     defaultSequence?: string;
@@ -644,15 +643,16 @@ export const api = {
     targetGeneration: number,
     cipherId: string,
     mode: string,
-    copyTotpAfter = true,
-    clearBeforeType = true,
+    shownSite?: string,
   ) =>
     invoke<QuickFillResultDto>("execute_quick_fill", {
       targetGeneration,
       cipherId,
       mode,
-      copyTotpAfter,
-      clearBeforeType,
+      shownSite,
+      // 兼容热更新时仍在运行的旧版后端。
+      copyTotpAfter: false,
+      clearBeforeType: true,
     }),
   getDataStorageInfo: () => invoke<DataStorageInfoDto>("get_data_storage_info"),
   inspectTargetDataDir: (targetDir: string) =>

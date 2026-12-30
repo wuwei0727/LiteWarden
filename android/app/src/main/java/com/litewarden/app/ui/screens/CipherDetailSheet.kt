@@ -122,7 +122,7 @@ fun CipherDetailSheet(
                         fontWeight = FontWeight.Bold,
                     )
                     val subtitle = listOfNotNull(
-                        cipherTypeLabel(cipher.cipherType),
+                        cipherTypeLabel(cipher.entryType()),
                         folderName,
                         cipher.organizationName,
                     ).joinToString(" · ")
@@ -280,9 +280,9 @@ fun CipherDetailSheet(
             cipher.card?.let { card ->
                 val pairs = listOfNotNull(
                     card.cardholderName?.takeIf { it.isNotBlank() }?.let { "持卡人" to it },
-                    card.brand?.takeIf { it.isNotBlank() }?.let { "品牌" to it },
+                    card.brand?.takeIf { it.isNotBlank() }?.let { "品牌" to cardBrandLabel(it) },
                     card.number?.takeIf { it.isNotBlank() }?.let { "卡号" to it },
-                    listOfNotNull(card.expMonth, card.expYear)
+                    listOfNotNull(card.expMonth?.takeIf { it.isNotBlank() }?.padStart(2, '0'), card.expYear)
                         .filter { it.isNotBlank() }
                         .takeIf { it.isNotEmpty() }
                         ?.joinToString("/")
@@ -294,34 +294,30 @@ fun CipherDetailSheet(
                 }
             }
 
-            cipher.identity?.let { id ->
-                val fullName = listOfNotNull(id.lastName, id.firstName, id.middleName)
-                    .filter { it.isNotBlank() }
-                    .joinToString(" ")
-                val pairs = listOfNotNull(
-                    fullName.takeIf { it.isNotBlank() }?.let { "姓名" to it },
-                    id.email?.takeIf { it.isNotBlank() }?.let { "邮箱" to it },
-                    id.phone?.takeIf { it.isNotBlank() }?.let { "电话" to it },
-                    id.address1?.takeIf { it.isNotBlank() }?.let { "地址" to it },
-                    id.company?.takeIf { it.isNotBlank() }?.let { "公司" to it },
-                    id.passportNumber?.takeIf { it.isNotBlank() }?.let { "护照号" to it },
-                    id.licenseNumber?.takeIf { it.isNotBlank() }?.let { "证件号" to it },
-                )
-                pairs.forEach { (k, v) ->
-                    DetailCopyRow(label = k, value = v, onCopy = { copy(k, v, sensitive = false) })
+            val profile = if (cipher.cipherType.toInt() == 4) readProfile(cipher.identity, cipher.fields) else null
+            profile?.first?.sections()?.forEach { section ->
+                Text(section.title, style = MaterialTheme.typography.titleSmall)
+                section.rows.forEach { (k, v) ->
+                    androidx.compose.runtime.key(cipher.id, section.title, k) {
+                        DetailCopyRow(label = k, value = v, secret = k == "证件号码",
+                            onCopy = { copy(k, v, sensitive = true) })
+                    }
                 }
             }
 
-            if (cipher.uris.isNotEmpty()) {
+            val addresses = addressEntries(cipher.uriEntries, cipher.uris).filterNot { it.uri.isDesktopRule() }
+            if (addresses.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        "关联网址 / 应用包名",
+                        "网站与应用",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    cipher.uris.forEach { uri ->
+                    addresses.forEach { entry ->
+                        val uri = entry.uri
+                        val kind = if (uri.isMobileAddress()) "应用" else "网站"
                         DetailCopyRow(
-                            label = if (uri.startsWith("androidapp://")) "Android 应用" else "网址",
+                            label = listOfNotNull(kind, entry.ruleLabel()).joinToString(" · "),
                             value = uri,
                             onCopy = { copy("URI", uri, sensitive = false) },
                         )
@@ -329,7 +325,11 @@ fun CipherDetailSheet(
                 }
             }
 
-            cipher.fields.forEach { field ->
+            val rows = if (cipher.entryType() == databaseType) {
+                val (data, custom) = readDatabase(cipher.fields)
+                databaseFields(data, display = true) + custom
+            } else profile?.second ?: cipher.fields
+            rows.forEach { field ->
                 DetailCopyRow(
                     label = field.name.ifBlank { "自定义字段" },
                     value = if (field.fieldType.toInt() == 1) "••••••" else field.value,
@@ -445,8 +445,12 @@ fun CipherDetailSheet(
 private fun DetailCopyRow(
     label: String,
     value: String,
+    secret: Boolean = false,
     onCopy: () -> Unit,
 ) {
+    var visible by remember(value) { mutableStateOf(false) }
+    val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(focused) { if (!focused) visible = false }
     Card(
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
@@ -466,7 +470,11 @@ private fun DetailCopyRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(2.dp))
-                Text(value, style = MaterialTheme.typography.bodyMedium)
+                Text(if (secret && !(focused && visible)) "••••••••" else value, style = MaterialTheme.typography.bodyMedium)
+            }
+            if (secret) IconButton(onClick = { visible = !visible }) {
+                Icon(if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                    contentDescription = if (visible) "隐藏证件号码" else "显示证件号码")
             }
             IconButton(onClick = onCopy) {
                 Icon(Icons.Default.ContentCopy, contentDescription = "复制")
@@ -475,7 +483,8 @@ private fun DetailCopyRow(
     }
 }
 
-fun cipherTypeLabel(type: UByte): String = when (type.toInt()) {
+fun cipherTypeLabel(type: Int): String = when (type) {
+    databaseType -> "数据库"
     1 -> "登录"
     2 -> "安全笔记"
     3 -> "银行卡"

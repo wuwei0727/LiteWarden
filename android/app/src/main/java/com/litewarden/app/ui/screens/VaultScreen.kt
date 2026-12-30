@@ -439,7 +439,7 @@ private fun VaultListTab(
         listOf(
             "all" to "全部", "fav" to "收藏", "type:1" to "登录",
             "passkeys" to "通行密钥", "type:2" to "笔记", "type:3" to "卡片",
-            "type:4" to "身份", "trash" to "回收站",
+            "type:4" to "身份", "type:$databaseType" to "数据库", "trash" to "回收站",
         ) + snapshot.folders.map { "folder:${it.id}" to it.name }
     }
     val filtered = remember(snapshot.ciphers, query, filterKey) {
@@ -453,7 +453,7 @@ private fun VaultListTab(
                 filterKey == "passkeys" -> c.passkeys.isNotEmpty()
                 filterKey.startsWith("type:") -> {
                     val t = filterKey.removePrefix("type:").toIntOrNull()
-                    c.cipherType.toInt() == t
+                    c.entryType() == t
                 }
                 filterKey.startsWith("folder:") -> {
                     c.folderId == filterKey.removePrefix("folder:")
@@ -464,7 +464,10 @@ private fun VaultListTab(
             if (q.isEmpty()) return@filter true
             c.name.contains(q, ignoreCase = true) ||
                 (c.username?.contains(q, ignoreCase = true) == true) ||
-                c.uris.any { it.contains(q, ignoreCase = true) }
+                c.uris.any { it.contains(q, ignoreCase = true) } ||
+                (c.entryType() == databaseType && readDatabase(c.fields).first.any { (key, value) ->
+                    !databaseSecret(key) && value.contains(q, ignoreCase = true)
+                })
         }
     }
 
@@ -623,7 +626,7 @@ private fun CipherListItemCard(
                 }
                 val sub = cipher.username?.takeIf { it.isNotBlank() }
                     ?: cipher.uris.firstOrNull()
-                    ?: cipherTypeLabel(cipher.cipherType)
+                    ?: cipherTypeLabel(cipher.entryType())
                 Text(
                     text = sub,
                     style = MaterialTheme.typography.bodySmall,

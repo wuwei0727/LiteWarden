@@ -142,7 +142,6 @@ impl Default for AutoTypeTiming {
 pub struct AutoTypeResult {
     pub completed: bool,
     pub aborted_by_user: bool,
-    pub totp_copied: bool,
     pub message: String,
 }
 
@@ -435,7 +434,7 @@ pub fn execute_autotype(
     timing: AutoTypeTiming,
     template: &str,
     clear: bool,
-    selection: (&str, uuid::Uuid, bool, bool),
+    selection: super::browser_popup::quick::Selection<'_>,
     session_current: &dyn Fn() -> bool,
 ) -> Result<AutoTypeResult, String> {
     if target.is_elevated {
@@ -479,7 +478,6 @@ pub fn execute_autotype(
         return Ok(AutoTypeResult {
             completed: true,
             aborted_by_user: false,
-            totp_copied: false,
             message: "已完成智能填充".into(),
         });
     }
@@ -504,7 +502,6 @@ pub fn execute_autotype(
             return Ok(AutoTypeResult {
                 completed: false,
                 aborted_by_user: true,
-                totp_copied: false,
                 message: "检测到你的手动操作，已立即中止自动填充".into(),
             });
         }
@@ -512,7 +509,6 @@ pub fn execute_autotype(
             return Ok(AutoTypeResult {
                 completed: false,
                 aborted_by_user: true,
-                totp_copied: false,
                 message: "前台窗口发生变化，已安全中止自动填充".into(),
             });
         }
@@ -528,7 +524,6 @@ pub fn execute_autotype(
                             return Ok(AutoTypeResult {
                                 completed: false,
                                 aborted_by_user: true,
-                                totp_copied: false,
                                 message: "检测到你的手动操作，已立即中止自动填充".into(),
                             });
                         }
@@ -536,7 +531,6 @@ pub fn execute_autotype(
                             return Ok(AutoTypeResult {
                                 completed: false,
                                 aborted_by_user: true,
-                                totp_copied: false,
                                 message: "前台窗口发生变化，已安全中止自动填充".into(),
                             });
                         }
@@ -568,7 +562,6 @@ pub fn execute_autotype(
                             return Ok(AutoTypeResult {
                                 completed: false,
                                 aborted_by_user: true,
-                                totp_copied: false,
                                 message: "检测到你的手动操作，已立即中止自动填充".into(),
                             });
                         }
@@ -576,7 +569,6 @@ pub fn execute_autotype(
                             return Ok(AutoTypeResult {
                                 completed: false,
                                 aborted_by_user: true,
-                                totp_copied: false,
                                 message: "前台窗口发生变化，已安全中止自动填充".into(),
                             });
                         }
@@ -616,7 +608,6 @@ pub fn execute_autotype(
                         return Ok(AutoTypeResult {
                             completed: false,
                             aborted_by_user: true,
-                            totp_copied: false,
                             message: "检测到你的手动操作，已立即中止自动填充".into(),
                         });
                     }
@@ -631,7 +622,6 @@ pub fn execute_autotype(
     Ok(AutoTypeResult {
         completed: true,
         aborted_by_user: false,
-        totp_copied: false,
         message: "已完成安全自动填充".into(),
     })
 }

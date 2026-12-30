@@ -28,7 +28,10 @@ import com.litewarden.app.ui.theme.LiteWardenTheme
 import uniffi.litewarden_ffi.FfiVaultCipher
 
 internal fun FfiVaultCipher.boundTo(pkg: String) =
-    PasswordPolicy.matchesApp(uris, pkg)
+    PasswordPolicy.matchesApp(
+        if (uriEntries.isEmpty()) uris else uriEntries.filter { it.matchType?.toInt() in listOf(null, 0, 1, 3) }.map { it.uri },
+        pkg,
+    )
 
 internal fun FfiVaultCipher.acceptsPassword(allowed: Set<String>) =
     !deleted && cipherType.toInt() == 1 && PasswordPolicy.accepts(username, password, allowed)

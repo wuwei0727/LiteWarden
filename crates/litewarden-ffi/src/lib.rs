@@ -405,7 +405,7 @@ fn android_match(
     if host == other {
         return (900, "精确域名");
     }
-    if rule == Some(0) && page.domain().is_some() && saved.domain().is_some()
+    if matches!(rule, None | Some(0)) && page.domain().is_some() && saved.domain().is_some()
         && psl::domain_str(host).is_some_and(|base| psl::domain_str(other) == Some(base))
     {
         return (700, "主域名");
@@ -1327,6 +1327,7 @@ impl MobileVaultEngine {
             decrypt_sync_response(&raw_sync, &user_key, &meta.server_url, meta.synced_at.clone())?
         } else {
             VaultSnapshot {
+                equivalent_domains: Vec::new(),
                 profile: litewarden_core::models::AccountSummary {
                     id: String::new(),
                     email: meta.email.clone(),
