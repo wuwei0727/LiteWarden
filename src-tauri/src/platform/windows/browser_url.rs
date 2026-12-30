@@ -16,7 +16,7 @@ pub(super) fn automation() -> windows::core::Result<IUIAutomation> {
     }
 }
 
-// 仅使用浏览器原生地址栏。OAuth 查询参数可能很长，不传给快捷窗或存入条目。
+// 原生地址栏和独立登录窗口共用同一脱敏规则，不向快捷窗传递 OAuth 参数。
 fn location(raw: &str) -> Option<String> {
     let raw = raw.trim().split(['?', '#']).next()?;
     if raw.is_empty() || raw.contains(char::is_whitespace) || raw.contains('\\') {
@@ -34,9 +34,26 @@ fn location(raw: &str) -> Option<String> {
 
 pub fn read_browser_url(hwnd: HWND) -> Option<String> {
     with_automation(|uia| {
-        let bar = super::browser_popup::location_value(uia, hwnd)?;
-        location(&bar)
+        let raw = super::browser_popup::location_value(uia, hwnd)?;
+        location(&raw)
     })
+}
+
+// 文档提供完整网址，不接受地址栏常见的 www 或协议省略。
+pub(super) fn same_login_page(expected: &str, page: &tauri::Url) -> bool {
+    page.scheme() == "https" && location(page.as_str()).as_deref() == Some(expected)
+}
+
+#[test]
+fn standalone_login_stays_on_the_captured_https_page() {
+    let expected = "https://login.example.org/authorize";
+    let matches = |raw| same_login_page(expected, &tauri::Url::parse(raw).unwrap());
+    assert!(matches("https://login.example.org/authorize?state=example#redirect"));
+    assert!(!matches("https://login.example.org/other"));
+    assert!(!matches("https://www.login.example.org/authorize"));
+    assert!(!matches("https://login.example.org:8443/authorize"));
+    assert!(!matches("https://login.example.org@other.test/authorize"));
+    assert!(!matches("http://login.example.org/authorize"));
 }
 
 #[test]

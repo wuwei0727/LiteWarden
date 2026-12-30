@@ -1297,9 +1297,26 @@ pub(super) fn address_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> O
 
 pub(in crate::platform::windows) fn location_value(uia: &IUIAutomation, hwnd: HWND) -> Option<String> {
     let root = unsafe { uia.ElementFromHandle(hwnd) }.ok()?;
-    let bar = address_bar(uia, &root)?;
-    let value = unsafe { value_pattern(&bar)?.CurrentValue() }.ok()?;
-    Some(value.to_string())
+    if let Some(bar) = scan_native_bar(uia, &root)? {
+        if unsafe { bar.CurrentHasKeyboardFocus() }.ok()?.as_bool() { return None; }
+        return Some(unsafe { value_pattern(&bar)?.CurrentValue() }.ok()?.to_string());
+    }
+    // 快捷窗先显示再异步识别，此时系统焦点可能已离开原窗口。
+    // 仅接受原窗口内指向同一个可见顶层文档的网页输入框。
+    let mut source = None;
+    for field in quick::edits(uia, &root, true)? {
+        let docs = documents(uia, &root, &field)?;
+        let doc = docs.last()?;
+        if let Some(previous) = &source {
+            if !same(uia, previous, doc) { return None; }
+        } else {
+            source = Some(doc.clone());
+        }
+    }
+    let doc = source?;
+    let page = document_url(&doc)?;
+    document_source(&doc, &page)?;
+    Some(page.to_string())
 }
 
 // Electron 也使用同一窗口类，必须再确认网页文档外的原生地址栏。
@@ -1392,14 +1409,13 @@ fn verified_location(bar: &IUIAutomationElement, page: &Url) -> bool {
 fn web_source(
     uia: &IUIAutomation, root: &IUIAutomationElement, docs: &[IUIAutomationElement], page: &Url,
 ) -> Option<IUIAutomationElement> {
-    if let Some(bar) = native_bar(uia, root) {
-        unsafe {
-            if bar.CurrentHasKeyboardFocus().ok()?.as_bool() { return None; }
-            let value = value_pattern(&bar)?.CurrentValue().ok()?;
-            return address_matches(page, &value.to_string()).then_some(bar);
-        }
+    if let Some(bar) = scan_native_bar(uia, root)? {
+        return verified_location(&bar, page).then_some(bar);
     }
-    let doc = docs.last()?;
+    document_source(docs.last()?, page)
+}
+
+fn document_source(doc: &IUIAutomationElement, page: &Url) -> Option<IUIAutomationElement> {
     if !renderer(doc) { return None; }
     embedded_source(doc, page)
 }
@@ -1424,6 +1440,11 @@ fn native_location_controls_exclude_a_plain_search_box() {
 }
 
 fn native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+    scan_native_bar(uia, root).flatten()
+}
+
+// 外层 None 表示探测失败，只有完整查找后确认没有地址栏才允许使用文档。
+fn scan_native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<Option<IUIAutomationElement>> {
     unsafe {
         let toolbar = uia
             .CreatePropertyCondition(
@@ -1444,10 +1465,11 @@ fn native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAut
         let edit = uia.CreateOrCondition(&edit, &combo).ok()?;
         let bars = root.FindAll(TreeScope_Descendants, &toolbar).ok()?;
         let walker = uia.RawViewWalker().ok()?;
-        for i in 0..bars.Length().ok()?.min(12) {
+        let count = bars.Length().ok()?;
+        for i in 0..count.min(12) {
             let bar = bars.GetElement(i).ok()?;
             let mut node = bar.clone();
-            for _ in 0..20 {
+            for depth in 0..20 {
                 probe::check().ok()?;
                 node = walker.GetParentElement(&node).ok()?;
                 if node.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
@@ -1455,33 +1477,38 @@ fn native_bar(uia: &IUIAutomation, root: &IUIAutomationElement) -> Option<IUIAut
                 }
                 if same(uia, &node, root) {
                     // Firefox 可在同一工具栏同时显示独立搜索框和地址栏。
-                    let Ok(inputs) = bar.FindAll(TreeScope_Descendants, &edit) else { break };
-                    for j in 0..inputs.Length().ok()?.min(6) {
+                    let inputs = bar.FindAll(TreeScope_Descendants, &edit).ok()?;
+                    let n = inputs.Length().ok()?;
+                    for j in 0..n.min(6) {
                         probe::check().ok()?;
                         let input = inputs.GetElement(j).ok()?;
-                        let class = input.CurrentClassName().unwrap_or_default().to_string();
-                        let name = input.CurrentName().unwrap_or_default().to_string().to_lowercase();
-                        let id = input.CurrentAutomationId().unwrap_or_default().to_string();
+                        let class = input.CurrentClassName().ok()?.to_string();
+                        let name = input.CurrentName().ok()?.to_string().to_lowercase();
+                        let id = input.CurrentAutomationId().ok()?.to_string();
                         if input.CurrentControlType().ok()? == UIA_ComboBoxControlTypeId
                             && id != "urlbar-input" { continue; }
-                        if !address_control(&class, &name, &id)
-                            || !input.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()) {
+                        if !address_control(&class, &name, &id) {
                             continue;
                         }
                         // A toolbar can contain an embedded document. Never accept its controls.
                         let mut parent = input.clone();
-                        for _ in 0..16 {
+                        for level in 0..16 {
                             probe::check().ok()?;
                             parent = walker.GetParentElement(&parent).ok()?;
                             if parent.CurrentControlType().ok()? == UIA_DocumentControlTypeId { break; }
-                            if same(uia, &parent, &bar) { return Some(input); }
+                            if same(uia, &parent, &bar) {
+                                return (!input.CurrentIsOffscreen().ok()?.as_bool()).then_some(Some(input));
+                            }
+                            if level == 15 { return None; }
                         }
                     }
+                    if n > 6 { return None; }
                     break;
                 }
+                if depth == 19 { return None; }
             }
         }
-        None
+        (count <= 12).then_some(None)
     }
 }
 
@@ -1647,9 +1674,15 @@ impl Target {
                 && c.input_page == input_page && same(uia,&root,&c.root)
                 && c.docs.len() == docs.len() && c.docs.iter().zip(&docs).all(|(a,b)|same(uia,a,b)));
             let bar = if browser {
-                same_document.filter(|c| c.bar.CurrentHasKeyboardFocus().is_ok_and(|v| !v.as_bool())
-                    && c.bar.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()))
-                    .map(|c| c.bar.clone()).or_else(|| address_bar(uia, &root))
+                same_document.filter(|c| verified_location(&c.bar, &page))
+                    .map(|c| c.bar.clone()).or_else(|| {
+                        if let Some(bar) = scan_native_bar(uia, &root)? {
+                            return verified_location(&bar, &page).then_some(bar);
+                        }
+                        // checked_document_pair 仅在跨源登录时允许同站子域，此例外需要原生地址栏。
+                        if !login_picker || page.origin() != input_page.origin() { return None; }
+                        document_source(docs.last()?, &page)
+                    })
             } else {
                 web_source(uia, &root, &docs, &page)
             }.ok_or("未核实浏览器地址或内嵌网页来源")?;

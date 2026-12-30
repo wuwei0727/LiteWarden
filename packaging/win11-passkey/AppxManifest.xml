@@ -10,7 +10,7 @@
   <Identity
     Name="com.litewarden.app"
     Publisher="CN=LiteWarden SelfSigned"
-    Version="0.1.11.1"
+    Version="0.1.11.2"
     ProcessorArchitecture="x64" />
 
   <Properties>

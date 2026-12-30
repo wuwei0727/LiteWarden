@@ -828,9 +828,17 @@ fn browser(
     let edit = choose(uia, fields, kind).ok_or("请先点选要填充的登录框，再呼出快捷填充")?;
     let docs = documents(uia, &root, &edit).ok_or("无法确认表单来源")?;
     let (page, _) = document_pair(&docs).ok_or("拒绝跨域或来源不明的嵌入登录页")?;
-    let embedded = !litewarden_core::matcher::is_browser_executable(&info.exe_name);
-    if (embedded && expected != page.as_str() && address_bar(uia, &root).is_none())
-        || !address_matches(&page, expected) {
+    let source = web_source(uia, &root, &docs, &page).ok_or("无法核实当前网页来源")?;
+    let document_only = unsafe { source.CurrentControlType() }.map_err(|_| "无法确认网页来源")?
+        == UIA_DocumentControlTypeId;
+    let matches = if !document_only {
+        address_matches(&page, expected)
+    } else if is_browser_executable(&info.exe_name) {
+        browser_url::same_login_page(expected, &page)
+    } else {
+        expected == page.as_str()
+    };
+    if !matches {
         return Err("网页已变化，请重新选择");
     }
     check(stop)?;
@@ -845,6 +853,7 @@ fn browser(
     let mut t = Target::capture(uia, hwnd, info.pid, &mut Default::default(), std::iter::empty(), None, None)?;
     if t.kind != kind
         || !same(uia, &edit, &t.field)
+        || (document_only && !same(uia, &source, &t.bar))
         || t.page != page
         || t.registration.is_some()
         || t.input_page.origin() != page.origin()
@@ -1223,6 +1232,30 @@ mod tests {
         assert!(begin().is_err());
         drop(guard);
         assert!(suppressed());
+    }
+
+    #[test]
+    #[ignore = "只读检查 LW_TEST_HWND 中无地址栏的账号页，LW_TEST_HOST 指定预期站点"]
+    fn standalone_username_source() {
+        let hwnd = HWND(std::env::var("LW_TEST_HWND").unwrap().parse::<isize>().unwrap() as _);
+        let host = std::env::var("LW_TEST_HOST").unwrap();
+        let expected = browser_url::read_browser_url(hwnd).expect("未识别快捷填充网址");
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let uia = browser_url::automation().unwrap();
+            let root = uia.ElementFromHandle(hwnd).unwrap();
+            assert!(scan_native_bar(&uia, &root).expect("地址栏探测失败").is_none());
+            let fields = edits(&uia, &root, true).unwrap();
+            let field = choose(&uia, &fields, Field::Username).expect("未定位账号框");
+            let docs = documents(&uia, &root, &field).unwrap();
+            let (page, _) = document_pair(&docs).expect("未核实账号框来源");
+            assert!(page.host_str() == Some(host.as_str()));
+            assert!(browser_url::same_login_page(&expected, &page));
+            let source = web_source(&uia, &root, &docs, &page).unwrap();
+            assert!(same(&uia, &source, docs.last().unwrap()));
+            let other = Url::parse("https://unrelated.invalid/").unwrap();
+            assert!(web_source(&uia, &root, &docs, &other).is_none());
+        }
     }
 
     #[test]
