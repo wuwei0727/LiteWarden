@@ -2468,6 +2468,7 @@ dependencies = [
  "sha2 0.10.9",
  "tauri",
  "tauri-build",
+ "tempfile",
  "tokio",
  "tray-icon",
  "uuid",

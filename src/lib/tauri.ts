@@ -321,6 +321,7 @@ export interface DataStorageInfoDto {
   dbPath: string;
   isCustomDir: boolean;
   dbSizeBytes: number;
+  migrationWarning?: string | null;
 }
 
 export interface DiagnosticLogStatusDto {

@@ -1821,7 +1821,7 @@ export function SettingsView({ snapshot, onLock, onLogout, onBack, sidebarCollap
                 )}
               </div>
               <p className="mt-0.5 text-[11px] text-fg-muted">
-                迁移 vault.db 前建议先备份。 自动备份按账号存放在同目录的 backups 文件夹，迁移时复制当前账号的备份和计划，保留原文件。
+                迁移成功后自动删除原目录中的 vault.db。当前账号的自动备份和计划会一并复制，原备份保留。
               </p>
             </div>
             {storageInfo && (
@@ -1883,6 +1883,7 @@ export function SettingsView({ snapshot, onLock, onLogout, onBack, sidebarCollap
                   const next = await api.changeDataDirectory(inspect.normalizedDir, "migrate");
                   setStorageInfo(next);
                   setStorageMsg(`已迁移数据至 ${next.currentDir}`);
+                  if (next.migrationWarning) setStorageErr(next.migrationWarning);
                 } catch (err) {
                   setStorageErr(typeof err === "string" ? err : String(err));
                 } finally {
@@ -1946,7 +1947,8 @@ export function SettingsView({ snapshot, onLock, onLogout, onBack, sidebarCollap
                       );
                       setStorageInfo(next);
                       setPendingConflictTarget(null);
-                      setStorageMsg("已备份旧文件并将当前数据迁移到该目录");
+                      setStorageMsg("已备份目标目录原有的数据库，并迁移当前数据");
+                      if (next.migrationWarning) setStorageErr(next.migrationWarning);
                     } catch (err) {
                       setStorageErr(typeof err === "string" ? err : String(err));
                     } finally {

@@ -24,6 +24,7 @@ serde_json = "1"
 sha2 = "0.10"
 tauri = { version = "2", features = ["tray-icon"] }
 tokio = { version = "1", features = ["sync", "time"] }
+tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 

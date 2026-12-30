@@ -49,7 +49,20 @@ impl VaultStore {
 
     /// 将 WAL 日志刷回主库文件并截断，便于迁移或备份时得到完整单文件
     pub fn checkpoint_wal(&self) -> CoreResult<()> {
-        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let busy: i32 = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(crate::error::CoreError::Validation("数据库正忙，请稍后重试".into()));
+        }
+        Ok(())
+    }
+
+    pub fn verify_snapshot(path: &Path) -> CoreResult<()> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let result: String = conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+        if result != "ok" {
+            return Err(crate::error::CoreError::Validation("数据库完整性校验失败".into()));
+        }
+        conn.prepare("SELECT id FROM account_state LIMIT 1")?;
         Ok(())
     }
 

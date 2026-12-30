@@ -1,4 +1,5 @@
 mod backups;
+mod vault_migration;
 mod clipboard;
 mod ddg_credentials;
 mod diag_log;
@@ -243,7 +244,15 @@ fn save_bootstrap_data_dir(custom_dir: Option<&std::path::Path>) -> Result<(), S
         data_dir: normalized_custom,
     };
     let content = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&cfg_path, content).map_err(|e| format!("保存路径引导配置失败: {e}"))
+    use std::io::Write;
+    let write = || -> std::io::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(cfg_path.parent().unwrap())?;
+        tmp.write_all(content.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&cfg_path)?;
+        Ok(())
+    };
+    write().map_err(|e| format!("保存路径引导配置失败: {e}"))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -254,6 +263,7 @@ struct DataStorageInfoDto {
     db_path: String,
     is_custom_dir: bool,
     db_size_bytes: u64,
+    migration_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -282,6 +292,7 @@ fn build_data_storage_info(state: &AppState) -> DataStorageInfoDto {
         db_path: db_path.to_string_lossy().to_string(),
         is_custom_dir,
         db_size_bytes,
+        migration_warning: None,
     }
 }
 
@@ -477,6 +488,7 @@ async fn change_data_directory(
 
     let new_db = target_path.join("vault.db");
     let switch_mode = mode.as_deref().unwrap_or("migrate");
+    let mut warning = None;
 
     if switch_mode == "use_existing" {
         if !new_db.is_file() {
@@ -494,30 +506,22 @@ async fn change_data_directory(
         if let Ok(mut pin_guard) = state.session_pin.lock() {
             *pin_guard = None;
         }
+        save_bootstrap_data_dir(Some(&target_path))?;
+        state.set_db_path(new_db);
     } else {
         backups::migrate(&state, &target_path).await
             .map_err(|e| format!("迁移自动备份失败，仍使用原数据目录：{e}"))?;
-        // 迁移当前库到新目录
-        if let Ok(store) = state.open_store() {
-            let _ = store.checkpoint_wal();
+        {
+            let mut active = state.db_path.write().map_err(|_| "无法锁定数据库路径")?;
+            warning = vault_migration::migrate(&mut active, new_db, || {
+                save_bootstrap_data_dir(Some(&target_path))
+            })?;
         }
-        if new_db.exists() {
-            let backup = target_path.join(format!("vault.db.bak-{}", now_epoch_ms()));
-            std::fs::rename(&new_db, &backup)
-                .map_err(|e| format!("备份目标目录已有数据库失败: {e}"))?;
-        }
-        if current_db.exists() {
-            std::fs::copy(&current_db, &new_db)
-                .map_err(|e| format!("复制数据库到新目录失败: {e}"))?;
-        }
-        litewarden_core::store::VaultStore::open(&new_db)
-            .map_err(|e| format!("校验迁移后的数据库失败: {e}"))?;
+        state.refresh_db_settings();
     }
 
-    save_bootstrap_data_dir(Some(&target_path))?;
-    state.set_db_path(new_db);
-
-    let info = build_data_storage_info(&state);
+    let mut info = build_data_storage_info(&state);
+    info.migration_warning = warning;
     let _ = app.emit("data-storage-changed", &info);
     if switch_mode == "use_existing" {
         let _ = app.emit("vault-locked", ());

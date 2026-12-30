@@ -256,18 +256,19 @@ impl AppState {
     }
 
     pub fn set_db_path(&self, next: PathBuf) {
-        if let Some(parent) = next.parent() {
+        *self.db_path.write().unwrap_or_else(|e| e.into_inner()) = next;
+        self.refresh_db_settings();
+    }
+
+    pub fn refresh_db_settings(&self) {
+        if let Some(parent) = self.current_db_path().parent() {
             crate::diag_log::update_data_dir(parent);
-        }
-        if let Ok(mut g) = self.db_path.write() {
-            *g = next;
         }
         self.reload_settings_from_store();
     }
 
     pub fn reload_settings_from_store(&self) {
-        let db_path = self.current_db_path();
-        let store = VaultStore::open(&db_path).ok();
+        let store = self.open_store().ok();
         let popup = store.as_ref()
             .and_then(|s| s.get_setting("browser_popup").ok().flatten())
             .and_then(|v| serde_json::from_str::<BrowserPopupSettings>(&v).ok())
@@ -664,7 +665,8 @@ impl AppState {
     }
 
     pub fn open_store(&self) -> Result<VaultStore, String> {
-        let p = self.current_db_path();
+        // 持锁至打开完成，避免迁移后仍按旧路径创建空库。
+        let p = self.db_path.read().unwrap_or_else(|e| e.into_inner());
         VaultStore::open(&p).map_err(|e| e.to_string())
     }
 }
