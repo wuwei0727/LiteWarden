@@ -3244,6 +3244,9 @@ fn present_main_window(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let is_passkey_plugin = cfg!(windows)
+        && std::env::args().any(|a| a.eq_ignore_ascii_case("--passkey-plugin"));
+    let start_minimized = is_passkey_plugin || std::env::args().any(|a| a == "--minimized");
     let early_data_dir = resolve_active_data_dir();
     let _ = std::fs::create_dir_all(&early_data_dir);
     let early_db_path = early_data_dir.join("vault.db");
@@ -3266,10 +3269,12 @@ pub fn run() {
         diag_log::info(
             "app",
             &format!(
-                "startup version={} elevated={} msix={}",
+                "startup version={} elevated={} msix={} passkey_plugin={} minimized={}",
                 env!("CARGO_PKG_VERSION"),
                 elevated,
-                msix
+                msix,
+                is_passkey_plugin,
+                start_minimized
             ),
         );
     }
@@ -3277,7 +3282,6 @@ pub fn run() {
     #[cfg(windows)]
     {
         let is_relaunch = std::env::args().any(|a| a == "--relaunch");
-        let is_passkey_plugin = std::env::args().any(|a| a.eq_ignore_ascii_case("--passkey-plugin"));
         let no_elevate = std::env::args().any(|a| a == "--no-elevate");
 
         // 若当前为系统按需拉起的 --passkey-plugin 进程且管理员主进程桥接管道在线，
@@ -3347,9 +3351,15 @@ pub fn run() {
     }
 
     diagnostics::start(&default_app_data_dir().join("diagnostics"));
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
 
     // 必须在 Builder 上提前注册 AppState，避免 release/MSIX 下前端 0ms 启动抢在 setup() 前调用 get_app_status
+    let mut context = tauri::generate_context!();
+    if start_minimized
+        && let Some(main) = context.config_mut().app.windows.iter_mut().find(|w| w.label == "main")
+    {
+        main.visible = false;
+        main.focus = false;
+    }
     tauri::Builder::default()
         .manage(AppState::new(early_db_path))
         .setup(move |app| {
@@ -3528,8 +3538,6 @@ pub fn run() {
                     .map(|v| v == "true")
                     .unwrap_or(false);
                 platform::windows::passkey_plugin::set_skip_uv_when_unlocked(skip_uv);
-                let is_passkey_plugin =
-                    std::env::args().any(|a| a.eq_ignore_ascii_case("--passkey-plugin"));
                 if platform::windows::window_probe::is_current_process_elevated()
                     && !is_passkey_plugin
                 {
@@ -3543,13 +3551,8 @@ pub fn run() {
                         app.handle().clone(),
                     );
                 }
-                if is_passkey_plugin {
-                    if let Some(main_win) = app.get_webview_window("main") {
-                        let _ = main_win.hide();
-                    }
-                } else {
-                    platform::windows::browser_popup::start(app.handle().clone());
-                }
+                // 轻量代理已在单实例检查前返回。所有常驻主进程都需要网页建议。
+                platform::windows::browser_popup::start(app.handle().clone());
             }
 
             // 启动 Windows 全局热键监听（从本地设置读取，默认 Ctrl + Alt + Space）
@@ -3818,7 +3821,7 @@ pub fn run() {
             pick_and_preview_import_file,
             execute_vault_import,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("启动 LiteWarden 桌面端失败")
         .run(|_app_handle, event| {
             // 防止后台 COM 服务 / 消息循环线程导致进程退出阶段在任务管理器残留无窗口僵尸进程
