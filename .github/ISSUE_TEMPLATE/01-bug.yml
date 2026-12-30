@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         请先[搜索已有问题](https://github.com/wuwei0727/LiteWarden/issues?q=is%3Aissue)，每份报告描述一个故障。标题示例「Edge 登录页切换账号后不再显示建议」。
-        **所有内容公开可见。** 请用虚构数据复现，不要公开漏洞利用细节或上传密码库、原始日志、验证码、密钥、二维码。
+        **这份表单会公开。** 如果涉及安全漏洞，请改用 [GitHub 私密漏洞报告](https://github.com/wuwei0727/LiteWarden/security/advisories/new)。请用虚构数据复现，不要上传密码库、原始日志、验证码、密钥或二维码。
   - type: dropdown
     id: area
     attributes:

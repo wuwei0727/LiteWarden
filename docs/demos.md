@@ -12,6 +12,8 @@
 
 [播放登录演示](assets/autofill.mp4) · 聚焦邮箱框后先核对域名与账号，再点选建议。确认密码框保持遮挡，最后自行决定是否登录。
 
+注册或改密时，请从 LiteWarden 浮窗填入新密码，网站提示成功后再核对保存。直接在网页输入的密码不会被读回。[查看改密步骤与手动补录方法](features.md#注册和修改密码)
+
 ## 2 · 用 Ctrl + Alt + Space 给桌面应用填充
 
 [![目标应用旁的快捷窗口已筛选出星河设计](assets/quick-fill.png)](assets/quick-fill.mp4)

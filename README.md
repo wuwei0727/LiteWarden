@@ -21,6 +21,11 @@
   <a href="https://github.com/wuwei0727/LiteWarden/issues/new/choose">反馈问题</a>
 </p>
 
+> [!IMPORTANT]
+> **在 Windows 上注册、修改或重置密码时，建议从 LiteWarden 浮窗填入新密码。** 可以直接用建议密码，也可以点「自定义密码」输入自己的密码再填充。等网站提示成功后，回到「待保存草稿」核对账号，点「确认保存」或「确认更新」。
+>
+> LiteWarden 不会读回网页密码框。直接在网页里输入、粘贴或改动密码，草稿可能没有密码，或仍是改动前填入的版本。**看到保存提醒不代表密码已保存。** 已经改完了？请在密码库中编辑原登录条目，补入最终生效的新密码。[查看操作步骤和补救方法](docs/features.md#注册和修改密码)
+
 ## 登录演示
 
 [网页自动填充](docs/assets/autofill.mp4) · [Ctrl + Alt + Space 快捷窗口](docs/assets/quick-fill.mp4) · [通行密钥登录](docs/assets/passkey.mp4)
@@ -58,6 +63,10 @@
 | [![密码强度分布、弱密码与重复使用情况](docs/assets/security-center.png)](docs/assets/security-center.png) | [![输入 ydbj 找到云端笔记，右键查看复制和收藏操作](docs/assets/search.png)](docs/assets/search.png) |
 | 查看密码强度，找出弱密码和重复使用的密码 | 输入首字母定位账号，右键复制或收藏 |
 
+## 可以保存哪些资料？
+
+Windows 和安卓支持登录、卡片、身份、数据库和笔记。数据库条目可单独保存服务器、端口、用户名、密码和连接选项。内置字段的标题固定，点「添加其他字段」可自行命名。[查看条目类型与同步方式](docs/features.md#条目类型与自定义字段)
+
 ## 快速开始
 
 1. **安装**　在 Windows 11 x64（系统版本 22621 或更高）上运行 [LiteWarden_Setup.exe](https://github.com/wuwei0727/LiteWarden/releases/latest/download/LiteWarden_Setup.exe)。
@@ -86,7 +95,9 @@
 
 ## 帮助与反馈
 
-先[搜索已有问题](https://github.com/wuwei0727/LiteWarden/issues?q=is%3Aissue)，相同问题可以直接补充复现环境。
+**发现安全漏洞？** 请通过 [GitHub 私密漏洞报告](https://github.com/wuwei0727/LiteWarden/security/advisories/new) 联系维护者，说明受影响的版本、复现步骤和可能的影响。请用虚构数据举例，避免在公开 Issue 中披露漏洞细节。
+
+普通故障和使用问题可以先[搜索已有问题](https://github.com/wuwei0727/LiteWarden/issues?q=is%3Aissue)，相同问题可以直接补充复现环境。
 
 | 你遇到的情况 | 选择表单 |
 | --- | --- |
@@ -97,7 +108,7 @@
 在 **设置与安全 → 关于与更新** 查看应用版本。按 **Win + R**，输入 `winver`，可查看 Windows 版本和 OS 内部版本号。
 
 > [!WARNING]
-> Issue 对所有人公开。请用虚构账号复现，遮挡截图中的邮箱、网址和个人信息。不要上传密码库、完整日志、验证码、二维码或令牌，也不要公开可利用的漏洞细节。
+> Issue 对所有人公开。请遮挡截图中的邮箱、网址和个人信息。即使通过私密渠道反馈，也不要上传真实密码库、完整日志、验证码、二维码或令牌。
 
 ## 参与项目
 
