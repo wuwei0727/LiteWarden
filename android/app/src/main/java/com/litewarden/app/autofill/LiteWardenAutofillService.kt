@@ -28,8 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import uniffi.litewarden_ffi.FfiCipherWriteInput
-import java.util.regex.Pattern
+import com.litewarden.app.core.VaultUiState
 
 class LiteWardenAutofillService : AutofillService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -93,7 +92,7 @@ class LiteWardenAutofillService : AutofillService() {
             try {
                 if (cancellationSignal.isCanceled) return@launch
 
-                val response = AccountResponse(this@LiteWardenAutofillService, repo).build(
+                val response = AccountResponse(this@LiteWardenAutofillService, repo, isManualRequest).build(
                     parsed, maxInline, { inlineIndex = 0 }, ::nextInlinePresentation,
                 )
                 if (!cancellationSignal.isCanceled) callback.onSuccess(response)
@@ -113,50 +112,27 @@ class LiteWardenAutofillService : AutofillService() {
             return
         }
         val parsed = AutofillParser.parse(structure)
-        val username = parsed.usernameValue?.trim().orEmpty()
-        val password = parsed.passwordValue.orEmpty()
-        if (username.isEmpty() && password.isEmpty()) {
+        val repo = (application as LiteWardenApp).repository
+        val vault = repo.state.value as? VaultUiState.Unlocked
+        if (parsed.passwordValue.isNullOrEmpty() || !parsed.hasSaveTarget()) {
             callback.onSuccess()
             return
         }
-
-        val repo = (application as LiteWardenApp).repository
-        if (!repo.isUnlockedNow()) {
-            callback.onFailure("LiteWarden 未解锁，无法自动保存凭据")
+        if (vault == null || !repo.isUnlockedNow()) {
+            callback.onFailure("请解锁 LiteWarden 后重试")
             return
         }
-
-        val name = parsed.webDomain?.takeIf { it.isNotBlank() }
-            ?: parsed.packageName?.substringAfterLast('.')
-            ?: "新凭据"
-        val uris = buildList {
-            parsed.webDomain?.takeIf { it.isNotBlank() }?.let { add("https://$it") }
-            parsed.packageName?.takeIf { it.isNotBlank() }?.let { add("androidapp://$it") }
-        }
-
         serviceScope.launch {
             runCatching {
-                repo.createCipher(
-                    FfiCipherWriteInput(
-                        cipherType = 1u,
-                        folderId = null,
-                        name = name,
-                        favorite = false,
-                        username = username.takeIf { it.isNotEmpty() },
-                        password = password.takeIf { it.isNotEmpty() },
-                        totpSecret = null,
-                        notes = null,
-                        uris = uris,
-                        uriEntries = null,
-                        fields = emptyList(),
-                        card = null,
-                        identity = null,
-                    )
-                )
-            }.onSuccess {
-                callback.onSuccess()
+                when (val action = repo.saveLogin(vault, parsed)) {
+                    is SaveAction.Update -> PasswordUpdateActivity.confirm(this@LiteWardenAutofillService, vault, parsed, action.id)
+                    SaveAction.Ambiguous -> error("无法确定需要更新的条目")
+                    else -> null
+                }
+            }.onSuccess { sender ->
+                if (sender == null) callback.onSuccess() else callback.onSuccess(sender)
             }.onFailure {
-                callback.onFailure(it.message ?: "保存凭据失败")
+                callback.onFailure("未保存，请解锁并在 LiteWarden 中核对账号后重试")
             }
         }
     }
@@ -190,10 +166,11 @@ class LiteWardenAutofillService : AutofillService() {
 }
 
 // 解锁后用完整的新响应替换系统缓存的入口，账号仍在点选时重新校验。
-internal class AccountResponse(private val context: Context, private val repo: VaultRepository) {
-    companion object {
-        private val MATCH_ALL_PATTERN: Pattern = Pattern.compile(".*", Pattern.DOTALL)
-    }
+internal class AccountResponse(
+    private val context: Context,
+    private val repo: VaultRepository,
+    private val manual: Boolean,
+) {
 
     @Suppress("DEPRECATION")
     suspend fun build(
@@ -204,9 +181,11 @@ internal class AccountResponse(private val context: Context, private val repo: V
     ): FillResponse {
         val responseBuilder = FillResponse.Builder()
         val saveIds = parsed.credentialIds.toTypedArray()
-        val saveType = buildSaveType(parsed)
-        if (saveType != 0) {
-            responseBuilder.setSaveInfo(SaveInfo.Builder(saveType, saveIds).build())
+        // 只把密码作为必填项。账号步骤、验证码和未改变的自动填充值不应单独触发保存。
+        if (parsed.passwordIds.isNotEmpty() && parsed.hasSaveTarget() && !repo.alreadySaved(parsed)) {
+            val save = SaveInfo.Builder(SaveInfo.SAVE_DATA_TYPE_PASSWORD, parsed.passwordIds.distinct().toTypedArray())
+            if (parsed.usernameIds.isNotEmpty()) save.setOptionalIds(parsed.usernameIds.toTypedArray())
+            responseBuilder.setSaveInfo(save.build())
         }
 
         if (parsed.otpIds.isNotEmpty()) {
@@ -221,7 +200,8 @@ internal class AccountResponse(private val context: Context, private val repo: V
         if (parsed.credentialIds.isEmpty()) {
             return responseBuilder.build()
         }
-        if (!repo.isUnlockedNow() && parsed.otpIds.isEmpty()) {
+        // 整份响应的解锁入口无法按输入内容过滤。自动请求走下方可过滤的账号选择入口。
+        if (manual && !repo.isUnlockedNow() && parsed.otpIds.isEmpty()) {
             val title = "LiteWarden · 选择账号"
             val subtitle = parsed.webDomain ?: parsed.packageName ?: "LiteWarden"
             val inline = nextInlinePresentation(title, subtitle)
@@ -316,15 +296,8 @@ internal class AccountResponse(private val context: Context, private val repo: V
         }
         builder.setAuthentication(pendingIntent.intentSender)
         (if (otpOnly) parsed.otpIds else parsed.credentialIds).forEach { id ->
-            builder.setValue(id, null, MATCH_ALL_PATTERN, presentation)
+            builder.setValue(id, null, FieldRules.suggestionFilter(manual), presentation)
         }
         return builder.build()
-    }
-
-    private fun buildSaveType(parsed: ParsedAutofillRequest): Int {
-        var type = 0
-        if (parsed.usernameIds.isNotEmpty()) type = type or SaveInfo.SAVE_DATA_TYPE_USERNAME
-        if (parsed.passwordIds.isNotEmpty()) type = type or SaveInfo.SAVE_DATA_TYPE_PASSWORD
-        return type
     }
 }

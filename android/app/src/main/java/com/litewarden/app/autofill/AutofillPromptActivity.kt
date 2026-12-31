@@ -21,7 +21,6 @@ import com.litewarden.app.ui.components.FillPickerSheet
 import com.litewarden.app.ui.theme.LiteWardenTheme
 import kotlinx.coroutines.launch
 import uniffi.litewarden_ffi.FfiVaultCipher
-import java.util.regex.Pattern
 
 class AutofillPromptActivity : FragmentActivity() {
     companion object {
@@ -33,7 +32,6 @@ class AutofillPromptActivity : FragmentActivity() {
         const val EXTRA_OTP_IDS = "otp_ids"
         const val EXTRA_USERNAME_IDS = "user_ids"
         const val EXTRA_PASSWORD_IDS = "pass_ids"
-        private val MATCH_ALL_PATTERN: Pattern = Pattern.compile(".*", Pattern.DOTALL)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -64,7 +62,7 @@ class AutofillPromptActivity : FragmentActivity() {
         val refresh: (suspend () -> Unit)? = if (intent.getBooleanExtra(EXTRA_REFRESH, false)) {
             {
                 val request = ParsedAutofillRequest(pkg, domain, userIds, passIds, emptyList(), null, null)
-                val response = runCatching { AccountResponse(this, repo).build(request) }.getOrNull()
+                val response = runCatching { AccountResponse(this, repo, manual = true).build(request) }.getOrNull()
                 if (response != null && repo.isUnlockedNow()) {
                     setResult(Activity.RESULT_OK, Intent().apply {
                         putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response)
@@ -152,16 +150,16 @@ class AutofillPromptActivity : FragmentActivity() {
         val pass = cipher.password.orEmpty()
         if (user.isNotEmpty()) {
             userIds.forEach { id ->
-                builder.setValue(id, AutofillValue.forText(user), MATCH_ALL_PATTERN, presentation)
+                builder.setValue(id, AutofillValue.forText(user), FieldRules.suggestionFilter(manual = false), presentation)
             }
         }
         if (pass.isNotEmpty()) {
             passIds.forEach { id ->
-                builder.setValue(id, AutofillValue.forText(pass), MATCH_ALL_PATTERN, presentation)
+                builder.setValue(id, AutofillValue.forText(pass), FieldRules.suggestionFilter(manual = false), presentation)
             }
         }
         if (code != null) {
-            otpIds.forEach { builder.setValue(it, AutofillValue.forText(code), MATCH_ALL_PATTERN, presentation) }
+            otpIds.forEach { builder.setValue(it, AutofillValue.forText(code), FieldRules.suggestionFilter(manual = false), presentation) }
         }
         val resultIntent = Intent().apply {
             putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, builder.build())

@@ -29,6 +29,12 @@
         </activity>
 
         <activity
+            android:name=".autofill.PasswordUpdateActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.LiteWarden.Translucent" />
+
+        <activity
             android:name=".autofill.AutofillPromptActivity"
             android:exported="false"
             android:theme="@style/Theme.LiteWarden.Translucent" />

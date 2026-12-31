@@ -219,6 +219,15 @@ class VaultRepository(private val context: Context) {
         }
     }
 
+    // 自动填充保存期间与切换账号、锁定和其他保存请求互斥。
+    internal suspend fun <T> withSaveSession(vault: VaultUiState.Unlocked, block: suspend () -> T): T =
+        withContext(Dispatchers.IO) {
+            localSession.withLock {
+                check(_state.value === vault && engine.isUnlocked())
+                block()
+            }
+        }
+
     suspend fun createCipher(input: FfiCipherWriteInput): FfiVaultSnapshot =
         withContext(Dispatchers.IO) {
             val snap = engine.createCipher(input)

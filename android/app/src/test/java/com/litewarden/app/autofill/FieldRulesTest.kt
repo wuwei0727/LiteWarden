@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FieldRulesTest {
+    @Test fun typingDismissesAutomaticSuggestionsButAllowsExplicitFill() {
+        val automatic = FieldRules.suggestionFilter(manual = false)
+        val manual = FieldRules.suggestionFilter(manual = true)
+        assertTrue(automatic.matcher("").matches())
+        for (input in listOf("a", "用", "1", " ", "a\nb", "🔐")) {
+            assertFalse(automatic.matcher(input).matches())
+            assertTrue(manual.matcher(input).matches())
+        }
+    }
+
     @Test fun excludesCodesEvenWhenMasked() {
         for (hint in listOf("短信验证码", "动态密码", "sms_code", "one-time-code", "otp_input")) {
             assertTrue(hint, FieldRules.isVerificationCode(hint, emptyList()))

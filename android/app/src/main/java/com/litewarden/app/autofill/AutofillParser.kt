@@ -72,8 +72,8 @@ object AutofillParser {
         val passwordIds = mutableListOf<AutofillId>()
         val otpIds = mutableListOf<AutofillId>()
         var focusedOtp: AutofillId? = null
-        var usernameValue: String? = null
-        var passwordValue: String? = null
+        val accountValues = mutableMapOf<AutofillId, String>()
+        val passwordValues = mutableSetOf<String>()
         var focusedTextId: AutofillId? = null
         val fallbackEditableIds = mutableListOf<AutofillId>()
 
@@ -146,6 +146,7 @@ object AutofillParser {
                     (htmlTag == "input" || node.className?.contains("EditText", ignoreCase = true) == true)
                 ) {
                     fallbackEditableIds.add(autofillId)
+                    if (!isPasswordInput && !valueText.isNullOrBlank()) accountValues[autofillId] = valueText
                 }
 
                 if (!excluded && node.autofillType == View.AUTOFILL_TYPE_TEXT) {
@@ -171,15 +172,15 @@ object AutofillParser {
                     when {
                         isStrongPassword -> {
                             if (node.isFocused) passwordIds.add(0, autofillId) else passwordIds.add(autofillId)
-                            if (passwordValue == null && !valueText.isNullOrEmpty()) passwordValue = valueText
+                            if (!valueText.isNullOrEmpty()) passwordValues.add(valueText)
                         }
                         isStrongUsername -> {
                             if (node.isFocused) strongUsernameIds.add(0, autofillId) else strongUsernameIds.add(autofillId)
-                            if (usernameValue == null && !valueText.isNullOrEmpty()) usernameValue = valueText
+                            if (!valueText.isNullOrBlank()) accountValues[autofillId] = valueText
                         }
                         isWeakUsername -> {
                             if (node.isFocused) weakUsernameIds.add(0, autofillId) else weakUsernameIds.add(autofillId)
-                            if (usernameValue == null && !valueText.isNullOrEmpty()) usernameValue = valueText
+                            if (!valueText.isNullOrBlank()) accountValues[autofillId] = valueText
                         }
                     }
                 }
@@ -237,8 +238,9 @@ object AutofillParser {
             usernameIds = finalUsernameIds.distinct(),
             passwordIds = passwordIds.distinct(),
             otpIds = selectedOtp,
-            usernameValue = usernameValue,
-            passwordValue = passwordValue,
+            usernameValue = finalUsernameIds.firstNotNullOfOrNull { accountValues[it] },
+            // 注册确认框允许重复值，多个不同密码不能猜测哪个应写入密码库。
+            passwordValue = passwordValues.singleOrNull(),
         )
     }
 }

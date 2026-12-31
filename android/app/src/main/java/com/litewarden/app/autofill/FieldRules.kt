@@ -1,6 +1,13 @@
 package com.litewarden.app.autofill
 
+import java.util.regex.Pattern
+
 internal object FieldRules {
+    // 由系统按输入框的实时内容过滤，避免延迟返回的候选打断输入。
+    private val emptyField = Pattern.compile("")
+    private val manualFill = Pattern.compile(".*", Pattern.DOTALL)
+    fun suggestionFilter(manual: Boolean) = if (manual) manualFill else emptyField
+
     private val otp = Regex("""(?:^|[^a-z])(?:otp|totp|2fa|mfa|authenticator[ _-]?code|auth[ _-]?code|sms[_-]?code|verification[ _-]?code|one[ _-]?time[ _-]?(?:code|password))(?:$|[^a-z])""")
     private val login = Regex("""(?:^|[^a-z])(?:user[_-]?name|login[_-]?id|account[_-]?name|email[_-]?address)(?:$|[^a-z])""")
 
