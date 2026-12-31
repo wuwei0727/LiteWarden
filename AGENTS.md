@@ -18,6 +18,8 @@
 
 ## 2. Android 打包与下载链接
 
+- 用户要求连接或操作已配对的 Android 真机时，先运行 `$phone = .\android\connect-phone.ps1`，后续命令用 `adb -s $phone` 指定已核对的设备。脚本失败时停止设备操作，先检查手机在线状态，无法发现新端口时再询问无线调试首页的地址，用 `.\android\connect-phone.ps1 -Endpoint IP:端口` 更新。不要索取配对码或扫描端口。
+
 - 每次安卓打包后，回复中都要同时提供以下两个可点击的 APK 下载链接，局域网链接排在前面。
   - [局域网下载](http://192.168.110.232:18888/app-release.apk)（手机与电脑在同一局域网时优先使用）
   - [EasyTier 远程下载](http://10.126.126.1:18888/app-release.apk)（外出或局域网无法访问时使用，手机需加入电脑所在的 EasyTier 网络）
