@@ -39,6 +39,7 @@ pub(super) struct Follow {
     redirected: bool,
     at: Instant,
     probe: usize,
+    prompt_retries: u8,
     resumed: Option<Instant>,
     gap: Option<Instant>,
     transit: Option<Instant>,
@@ -306,6 +307,14 @@ fn redirect_ready(start: &mut Option<Instant>, now: Instant, matched: bool, may_
     Ok(false)
 }
 
+// 同一登录的焦点通知可能反复把通用重试次数清零，不能因此无限推迟手动候选。
+fn retry_prompt(used: &mut u8, attempt: u8) -> bool {
+    let next = (*used).max(attempt);
+    if probe_retry("等待验证器说明加载", next).is_none() { return false; }
+    *used = next + 1;
+    true
+}
+
 fn probe_elapsed(login: Instant, resumed: Option<Instant>, now: Instant) -> Duration {
     resumed.map_or_else(|| now.duration_since(login), |t| {
         now.duration_since(t) + Duration::from_millis(PROBES_MS[0])
@@ -459,6 +468,13 @@ fn saved_destination<'a>(all: &'a [VaultCipher], id: &str, username: &str, page:
 }
 
 impl Follow {
+    pub(super) fn log_cancel(&self, reason: &str) {
+        let site = tauri::Url::parse(&self.origin).ok()
+            .map(|url| diagnostic_site(&url, crate::diag_log::is_verbose()))
+            .unwrap_or_else(|| "未知".into());
+        crate::diag_log::info("browser-popup", &format!("站点={site} 登录续填取消：{reason}"));
+    }
+
     pub(super) fn selected_username(&self) -> &str { &self.username }
 
     pub(super) fn waiting_for_inbox(&self, target: &Target) -> bool {
@@ -512,7 +528,7 @@ impl Follow {
             can_redirect: true, inferred_account: true, code_site: None, direct_code: true, redirected: false,
             bar: target.address_bar_handle(), session: session.session_id, window: target.hwnd.0 as isize,
             origin: target.input_page.origin().ascii_serialization(), at: Instant::now(),
-            probe: 0, resumed: None, gap: None, transit: None,
+            probe: 0, prompt_retries: 0, resumed: None, gap: None, transit: None,
         })
     }
 
@@ -536,7 +552,7 @@ impl Follow {
             id: cipher.id.clone(), next: Field::Totp, username: m.username.clone(), related: false,
             can_redirect: false, inferred_account: false, code_site: None, direct_code: false, redirected: false,
             bar: target.address_bar_handle(), session: m.session, window: target.hwnd.0 as isize,
-            origin: target.input_page.origin().ascii_serialization(), at, probe: 0, resumed: None, gap: None, transit: None,
+            origin: target.input_page.origin().ascii_serialization(), at, probe: 0, prompt_retries: 0, resumed: None, gap: None, transit: None,
         })
     }
 
@@ -577,6 +593,7 @@ impl Follow {
             origin: step.page.origin().ascii_serialization(),
             at: Instant::now(),
             probe: 0,
+            prompt_retries: 0,
             resumed: None,
             gap: None,
             transit: None,
@@ -585,6 +602,10 @@ impl Follow {
 
     pub fn expects(&self, kind: Field) -> bool {
         self.next == kind || (kind == Field::Totp && self.direct_code)
+    }
+
+    pub(super) fn wait_for_prompt(&mut self, attempt: u8) -> bool {
+        self.expects(Field::Totp) && retry_prompt(&mut self.prompt_retries, attempt)
     }
 
     pub fn after_fill(
@@ -638,6 +659,7 @@ impl Follow {
             origin: p.target.input_page.origin().ascii_serialization(),
             at: Instant::now(),
             probe: 0,
+            prompt_retries: 0,
             resumed: None,
             gap: None,
             transit: None,
@@ -1422,7 +1444,7 @@ impl Popup {
                 return true;
             };
             self.data.code_hint = Some(reason);
-            crate::diag_log::info("browser-popup", &format!("动态码续填取消：{reason}"));
+            crate::diag_log::info("browser-popup", &format!("{} 动态码续填取消：{reason}", self.log_context()));
             false
         });
         if let Some(f) = preferred {
@@ -1495,7 +1517,7 @@ impl Popup {
                         self.data.code_hint = Some(reason);
                         crate::diag_log::info(
                             "browser-popup",
-                            &format!("动态码保留点选：{reason}"),
+                            &format!("{} 动态码保留点选：{reason}", self.log_context()),
                         );
                     }
                 } else {
@@ -1508,13 +1530,13 @@ impl Popup {
                         _ => "未找到可自动关联的动态码",
                     };
                     self.data.code_hint = Some(hint);
-                    crate::diag_log::info("browser-popup", &format!("动态码保留点选：{hint}"));
+                    crate::diag_log::info("browser-popup", &format!("{} 动态码保留点选：{hint}", self.log_context()));
                 }
             }
             // 展示候选不消耗登录关联。临时失焦时可以重新核验，点选或开始写入时再清除。
             self.otp.unsent = Some(f);
         } else {
-            crate::diag_log::debug("browser-popup", "动态码保留点选：没有有效登录关联");
+            crate::diag_log::debug("browser-popup", &format!("{} 动态码保留点选：没有有效登录关联", self.log_context()));
         }
         if self.otp.pending.is_some() {
             self.data.code_hint = None;
@@ -1534,8 +1556,8 @@ impl Popup {
         crate::diag_log::debug(
             "browser-popup",
             &format!(
-                "#{} 动态码 直接={} 相关={} 自动待填={} 自动设置={} 验证器标识={}",
-                self.data.id,
+                "{} 动态码 直接={} 相关={} 自动待填={} 自动设置={} 验证器标识={}",
+                self.log_context(),
                 direct,
                 self.data.rows.len() - direct,
                 self.otp.pending.is_some(),
@@ -1736,7 +1758,7 @@ impl Popup {
             if reason == "密码库正在使用" && self.otp.pending.is_some() {
                 return Some(());
             }
-            crate::diag_log::debug("browser-popup", &format!("动态码写入前校验取消：{reason}"));
+            crate::diag_log::debug("browser-popup", &format!("{} 动态码写入前校验取消：{reason}", self.log_context()));
             return None;
         }
         let Ok(guard) = state.session.try_lock() else {
@@ -1834,8 +1856,8 @@ impl Popup {
                 crate::diag_log::warn(
                     "browser-popup",
                     &format!(
-                        "#{} 动态码中止 自动={automatic} 已发送格数={sent} 阶段={stage}",
-                        self.data.id
+                        "{} 动态码中止 自动={automatic} 已发送格数={sent} 阶段={stage}",
+                        self.log_context()
                     ),
                 );
                 if automatic && self.pause_code(paused, sent, until) {
@@ -1849,11 +1871,11 @@ impl Popup {
                 state.touch_activity();
                 crate::diag_log::info(
                     "browser-popup",
-                    if automatic {
+                    &format!("{} {}", self.log_context(), if automatic {
                         "已自动填入动态码"
                     } else {
                         "已点选填入动态码"
-                    },
+                    }),
                 );
             }
             return None;
@@ -2405,6 +2427,16 @@ mod tests {
         for ms in [0, 500, 1300] {
             assert!(probe_due(&mut cursor, probe_elapsed(login, Some(back), back + Duration::from_millis(ms))));
         }
+    }
+
+    #[test]
+    fn repeated_focus_does_not_starve_manual_code_choices() {
+        let mut used = 0;
+        for attempt in [0, 0, 0] {
+            assert!(retry_prompt(&mut used, attempt));
+        }
+        assert!(!retry_prompt(&mut used, 0));
+        assert!(!retry_prompt(&mut used, 1));
     }
 
     #[test]

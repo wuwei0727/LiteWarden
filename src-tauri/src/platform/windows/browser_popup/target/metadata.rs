@@ -88,7 +88,10 @@ pub(super) fn autocomplete_role(value: &str) -> Option<&'static str> {
 }
 
 // DOM 批量接口由浏览器分配 BSTR。只使用字段用途信息，不传出原始属性。
-fn dom_role(provider: &IServiceProvider, input_type: &str) -> Option<&'static str> {
+fn with_dom_attributes<T>(
+    provider: &IServiceProvider,
+    inspect: impl FnOnce(&dyn Fn(&str) -> Option<String>) -> Option<T>,
+) -> Option<T> {
     let obj = service::<DomNode>(provider)?;
     const N: usize = 32;
     let mut keys: [BSTR; N] = std::array::from_fn(|_| BSTR::new());
@@ -113,6 +116,14 @@ fn dom_role(provider: &IServiceProvider, input_type: &str) -> Option<&'static st
             .position(|k| k == key)
             .map(|i| values[i].to_string().to_ascii_lowercase())
     };
+    inspect(&get)
+}
+
+fn dom_role(provider: &IServiceProvider, input_type: &str) -> Option<&'static str> {
+    with_dom_attributes(provider, |get| field_role(input_type, get))
+}
+
+fn field_role(input_type: &str, get: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
     if let Some(role) = get("autocomplete").as_deref().and_then(autocomplete_role) {
         return Some(role);
     }
@@ -135,6 +146,52 @@ fn dom_role(provider: &IServiceProvider, input_type: &str) -> Option<&'static st
         "email" => Some("email"),
         "text" => name_role(&name),
         _ => None,
+    }
+}
+
+// 仅用于诊断。一次性验证码也可能来自短信或邮件，不能据此自动写入。
+fn code_shape(
+    input_type: &str, purpose: Option<&str>, count: usize,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> &'static str {
+    let autocomplete = get("autocomplete");
+    let role = autocomplete.as_deref().and_then(autocomplete_role);
+    let name = get("name").unwrap_or_default();
+    if get("type").is_some_and(|t| t != input_type)
+        || [role, purpose].into_iter().flatten().any(|v| v != "one-time-code")
+        || otp::hint(&format!("{name} verification code")) == otp::Hint::Excluded
+        || unrelated_input(&name)
+    {
+        return "用途冲突";
+    }
+    let length = get("maxlength").and_then(|n| n.parse::<usize>().ok());
+    let numeric = input_type == "number" || get("inputmode").as_deref() == Some("numeric");
+    let shape = numeric && matches!((count, length), (1, Some(6 | 8)) | (6, Some(1)));
+    match (purpose.or(role) == Some("one-time-code"), shape) {
+        (true, true) => "一次性验证码及数字结构",
+        (true, false) => "仅一次性验证码标记",
+        (false, true) => "仅数字结构",
+        _ => "证据不足",
+    }
+}
+
+// 不依赖屏幕坐标或当前键盘焦点，只查询该控件自身的辅助接口。
+pub(super) fn code_diagnostic(field: &IUIAutomationElement, count: usize) -> Option<&'static str> {
+    probe::check().ok()?;
+    unsafe {
+        if field.CurrentControlType().ok()? != UIA_EditControlTypeId
+            || field.CurrentIsPassword().ok()?.as_bool() || field.CurrentIsOffscreen().ok()?.as_bool()
+        { return None; }
+        let legacy = legacy_pattern(field)?;
+        if legacy.CurrentChildId().ok()? != 0 || legacy.CurrentState().ok()? & STATE_SYSTEM_PROTECTED != 0 {
+            return None;
+        }
+        let provider = legacy.GetIAccessible().ok()?.cast::<IServiceProvider>().ok()?;
+        let (kind, purpose) = ia_type(&provider)?;
+        if !matches!(kind.as_str(), "text" | "tel" | "number") { return None; }
+        probe::check().ok()?;
+        with_dom_attributes(&provider, |get| Some(code_shape(&kind, purpose, count, get)))
+            .or_else(|| purpose.map(|_| code_shape(&kind, purpose, count, &|_| None)))
     }
 }
 
@@ -229,6 +286,27 @@ pub(super) fn supplement(e: &IUIAutomationElement, hint: &str) -> Option<&'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_diagnostic_separates_structure_from_delivery_method() {
+        let inspect = |count, length: &str, name: &str, purpose| {
+            code_shape("text", purpose, count, &|key| match key {
+                "inputmode" => Some("numeric".into()),
+                "maxlength" => Some(length.into()),
+                "name" => Some(name.into()),
+                "autocomplete" => Some("section-login one-time-code".into()),
+                _ => None,
+            })
+        };
+        assert_eq!(inspect(1, "6", "field", None), "一次性验证码及数字结构");
+        assert_eq!(inspect(6, "1", "digit", None), "一次性验证码及数字结构");
+        assert_eq!(inspect(1, "1", "digit", None), "仅一次性验证码标记");
+        assert_eq!(inspect(1, "6", "field", Some("username")), "用途冲突");
+        for name in ["sms_code", "emailCode", "payment", "recovery_code"] {
+            assert_eq!(inspect(1, "6", name, None), "用途冲突");
+        }
+        assert_eq!(code_shape("number", None, 1, &|k| (k == "maxlength").then(|| "6".into())), "仅数字结构");
+    }
 
     #[test]
     #[ignore = "仅在指定的独立浏览器前台窗口测试公开 HTTPS 表单，不写入或提交"]

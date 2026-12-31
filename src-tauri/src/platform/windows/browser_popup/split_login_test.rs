@@ -559,12 +559,13 @@ fn redirect_choice_survives_popup_focus_loss() {
             id: "flow".into(), next: Field::Totp, username: user.into(), related: false,
             bar: unsafe { uia.GetRootElement().unwrap() }, session: session.session_id,
             window: 1, origin: source.into(), can_redirect: true, inferred_account: false, code_site: None,
-            direct_code: true, redirected: false, at: start, probe: 0, resumed: None,
+            direct_code: true, redirected: false, at: start, probe: 0, prompt_retries: 3, resumed: None,
             gap: None, transit: Some(start),
         };
         let mut request = Request { unsent: Some(original), ..Default::default() };
         assert!(request.pending.is_none());
-        let resumed = request.resume("已离开原浏览器窗口").unwrap();
+        let mut resumed = request.resume("已离开原浏览器窗口").unwrap();
+        assert!(!resumed.wait_for_prompt(0));
         assert!(request.resume("已离开原浏览器窗口").is_none());
         assert_eq!(resumed.at, start);
         let route = CodeRoute::from_follow(&resumed);

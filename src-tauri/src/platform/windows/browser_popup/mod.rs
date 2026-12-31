@@ -779,6 +779,10 @@ impl Popup {
         Ok(())
     }
 
+    fn log_context(&self) -> String {
+        format!("#{} 站点={}", self.data.id, diagnostic_site(&self.target.page, crate::diag_log::is_verbose()))
+    }
+
     fn choose(
         &self,
         app: &AppHandle,
@@ -1512,7 +1516,7 @@ fn listen(
                 else if save::active() { Err("保存窗口已打开") }
                 else { f.check(&uia, &state) };
             if let Err(reason) = check {
-                crate::diag_log::info("browser-popup", &format!("登录续填取消：{reason}"));
+                f.log_cancel(reason);
                 follow = None;
             }
         }
@@ -2182,7 +2186,7 @@ fn listen(
                         crate::diag_log::warn(
                             "browser-popup",
                             &format!(
-                                "#{id} 填充失败，展开={} 模式={} 原因={reason}",
+                                "{} 填充失败，展开={} 模式={} 原因={reason}", p.log_context(),
                                 p.data.expanded, p.data.mode
                             ),
                         );
@@ -2212,7 +2216,7 @@ fn listen(
                             follow = if p.data.needs_mask() { None } else { totp::Follow::after_fill(&p, i, mode, &state, code_site.as_deref()) };
                         }
                         let result = if p.data.needs_mask() { "仅填入账号，密码框尚未核验" } else { "填充请求已处理" };
-                        crate::diag_log::info("browser-popup", &format!("#{id} {result}"));
+                        crate::diag_log::info("browser-popup", &format!("{} {result}", p.log_context()));
                         recent = Some((
                             Instant::now(),
                             p.target.into_filled_inputs(
@@ -2427,8 +2431,7 @@ fn listen(
                         }
                         if p.data.mode == "totp" && p.settings.auto_totp
                             && p.target.codes.as_ref().is_some_and(|c| !c.automatic && !c.contextual)
-                            && follow.as_ref().is_some_and(|f| f.expects(Field::Totp))
-                            && probe_retry("等待验证器说明加载", attempt).is_some()
+                            && follow.as_mut().is_some_and(|f| f.wait_for_prompt(attempt))
                         {
                             return Err("等待验证器说明加载");
                         }
@@ -2463,13 +2466,13 @@ fn listen(
                                         ));
                                         crate::diag_log::info(
                                             "browser-popup",
-                                            &format!("#{serial} 分步登录已自动填入密码"),
+                                            &format!("#{serial} {} 分步登录已自动填入密码", trace.summary()),
                                         );
                                         return Ok(None);
                                     }
                                     Err(reason) => crate::diag_log::debug(
                                         "browser-popup",
-                                        &format!("#{serial} 分步登录保留手动选择：{reason}"),
+                                        &format!("#{serial} {} 分步登录保留手动选择：{reason}", trace.summary()),
                                     ),
                                 }
                             }
@@ -2526,6 +2529,9 @@ fn listen(
                             }
                             if p.data.mode == "register" && p.target.masked_single_signup() {
                                 masked_signup = Some((Instant::now(), p.target.clone()));
+                            }
+                            if p.data.mode == "totp" && !p.code_ready() {
+                                p.target.observe_manual_code();
                             }
                             active = Some(p);
                         }
@@ -2886,20 +2892,15 @@ mod tests {
     }
 }
 
+mod history;
+
 #[tauri::command]
-pub async fn autofill_diagnostics(window: WebviewWindow) -> Result<Vec<(String, &'static str, &'static str)>, String> {
-    use std::io::{Read, Seek, SeekFrom};
+pub async fn autofill_diagnostics(window: WebviewWindow) -> Result<Vec<history::Entry>, String> {
     if window.label() != "main" { return Err("仅限主窗口".into()); }
-    let mut file = std::fs::File::open(crate::diag_log::main_log_path()).map_err(|_| "暂无日志")?;
-    let size = file.metadata().map_err(|_| "无法获取日志大小")?.len();
-    let start = size.saturating_sub(128 * 1024);
-    file.seek(SeekFrom::Start(start)).map_err(|_| "无法定位日志")?;
-    let mut bytes = Vec::new();
-    file.take(size - start).read_to_end(&mut bytes).map_err(|_| "无法读取日志")?;
-    Ok(diagnostic_events(&String::from_utf8_lossy(&bytes)))
+    history::read()
 }
 
-pub(crate) fn diagnostic_events(log: &str) -> Vec<(String, &'static str, &'static str)> {
+fn diagnostic_rule(line: &str) -> Option<(&'static str, &'static str)> {
     let rules = [
         ("单框缺少验证器说明", "未确认验证码用途", "等待页面说明加载，再点击验证器输入框。"),
         ("邻近说明为其他验证方式", "其他验证方式", "短信、邮箱和恢复码不使用验证器动态码。"),
@@ -2934,11 +2935,15 @@ pub(crate) fn diagnostic_events(log: &str) -> Vec<(String, &'static str, &'stati
         ("已显示，模式=register", "密码建议已显示", "选择建议后核对实际填入结果。"),
         ("已显示，模式=", "建议已显示", "若看不到浮窗，请检查前台窗口是否变化。"),
     ];
+    rules.into_iter().find(|(key, ..)| line.contains(key)).map(|(_, status, tip)| (status, tip))
+}
+
+pub(crate) fn diagnostic_events(log: &str) -> Vec<(String, &'static str, &'static str)> {
     let mut rows = Vec::new();
     for line in log.lines().rev() {
         if !line.contains("[browser-popup]") && !line.contains("[desktop-popup]") { continue; }
         let Some(stamp) = line.get(1..20).filter(|s| s.bytes().all(|b| b.is_ascii_digit() || b"- :".contains(&b))) else { continue };
-        if let Some(&(_, status, tip)) = rules.iter().find(|(key, ..)| line.contains(key)) {
+        if let Some((status, tip)) = diagnostic_rule(line) {
             if rows.last().is_some_and(|(_, prev, _)| *prev == status) { continue; }
             rows.push((stamp.to_owned(), status, tip));
             if rows.len() == 20 { break; }

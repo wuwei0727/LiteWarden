@@ -93,7 +93,7 @@ const settingsGroups = [
     { id: "transfer", label: "导入与导出", desc: "导出文件在本机生成。导入支持 Chrome、Edge 的 CSV 和 Bitwarden 明文 JSON，可先预览、去重并指定分组。", icon: ArrowLeftRight },
   ] },
   { label: "应用维护", tabs: [
-    { id: "diagnostics", label: "诊断与反馈", desc: "最多显示最近 20 条填充提示，相邻重复提示已合并。报告包含运行环境、系统异常和操作摘要，仅在本机生成。", icon: Activity },
+    { id: "diagnostics", label: "诊断与反馈", desc: "按域名查看自动填充记录和未填原因。报告包含运行环境、系统异常和操作摘要，仅在本机生成。", icon: Activity },
     { id: "about", label: "关于与更新", desc: "查看版本、检查更新或卸载 LiteWarden", icon: Info },
   ] },
 ] as const;
@@ -2710,11 +2710,20 @@ function AutofillDiagnostics({ status, children }: {
   </section>;
 }
 
+type AutofillEntry = {
+  time: string;
+  site: string;
+  status: string;
+  detail: string;
+  tip: string;
+  issue: boolean;
+};
+
 function AutofillHistory({ onBack, onStatus }: {
   onBack: () => void;
   onStatus: (status: DiagnosticLogStatusDto) => void;
 }) {
-  const [rows, setRows] = useState<[string, string, string][]>();
+  const [rows, setRows] = useState<AutofillEntry[]>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -2727,7 +2736,7 @@ function AutofillHistory({ onBack, onStatus }: {
       if (active) onStatus(status);
     }).catch(() => {});
     void import("@tauri-apps/api/core")
-      .then(({ invoke }) => invoke<[string, string, string][]>("autofill_diagnostics"))
+      .then(({ invoke }) => invoke<AutofillEntry[]>("autofill_diagnostics"))
       .then(data => { if (active) setRows(data); })
       .catch(reason => {
         if (!active) return;
@@ -2738,22 +2747,55 @@ function AutofillHistory({ onBack, onStatus }: {
     return () => { active = false; };
   }, [revision, onStatus]);
 
+  const [query, setQuery] = useState("");
+  const [issuesOnly, setIssuesOnly] = useState(false);
+  const [limit, setLimit] = useState(50);
+  const term = query.trim().toLowerCase();
+  const matched = (rows ?? []).filter(row => row.site.toLowerCase().includes(term));
+  const reasons = new Map<string, number>();
+  for (const row of matched) {
+    if (row.issue) reasons.set(row.status, (reasons.get(row.status) ?? 0) + 1);
+  }
+  const visible = issuesOnly ? matched.filter(row => row.issue) : matched;
+
   return (
     <HistoryPage title="自动填充记录" backLabel="返回诊断与反馈" onBack={onBack}
-      subtitle="最近 20 条 · 相邻重复提示已合并" busy={busy} count={rows?.length}
+      subtitle="本机当前及上一份日志 · 开启详细调试日志后可记录域名" busy={busy} count={visible.length}
       onRefresh={() => setRevision(n => n + 1)}>
+      <div className="space-y-2 p-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <input type="search" aria-label="按域名筛选" placeholder="输入域名，如 example.com"
+            className="min-w-0 flex-1 rounded-lg border border-border bg-bg px-3 py-2 text-sm"
+            value={query} onChange={e => { setQuery(e.target.value); setLimit(50); }} />
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={issuesOnly}
+              onChange={e => { setIssuesOnly(e.target.checked); setLimit(50); }} />
+            仅看未弹出、中断或需手选
+          </label>
+        </div>
+        {reasons.size > 0 && <details className="text-xs leading-6 text-fg-muted">
+          <summary className="cursor-pointer">原因汇总（{reasons.size} 类，含重复检测）</summary>
+          {[...reasons].sort((a, b) => b[1] - a[1]).map(([reason, count]) =>
+            <div key={reason}>{reason} · {count} 次</div>)}
+        </details>}
+      </div>
       {error && <p role="alert" className="px-4 py-3 text-danger">读取失败，请点击刷新重试。</p>}
-      {!busy && !error && !rows?.length && (
-        <p className="px-4 py-8 text-center text-fg-muted">暂无记录，尝试自动填充后再刷新。</p>
+      {!busy && !error && !visible.length && (
+        <p className="px-4 py-8 text-center text-fg-muted">{rows?.length ? "没有符合筛选条件的记录" : "暂无记录，尝试自动填充后再刷新。"}</p>
       )}
-      {rows?.map(([time, result, tip], i) => (
-        <div key={time + result + i}
-          className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1 border-t border-border px-4 py-3 @min-[600px]/history:grid-cols-[10rem_1fr_auto]">
-          <span className="font-medium">{result}</span>
-          <span className="col-span-2 row-start-2 text-xs leading-5 text-fg-muted @min-[600px]/history:col-span-1 @min-[600px]/history:row-start-auto">{tip}</span>
-          <time className="text-xs tabular-nums text-fg-muted">{time}</time>
+      {visible.slice(0, limit).map(({ time, site, status, detail, tip }, i) => (
+        <div key={time + i} className="space-y-1 border-t border-border px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="break-all font-medium">{site}</span>
+            <time className="text-xs tabular-nums text-fg-muted">{time}</time>
+          </div>
+          <p className="text-sm">{status}</p>
+          {detail && <p className="text-xs text-fg-muted">{detail}</p>}
+          {tip && <p className="text-xs leading-5 text-fg-muted">{tip}</p>}
         </div>
       ))}
+      {visible.length > limit && <button type="button" className="w-full border-t border-border py-3 text-sm text-primary"
+        onClick={() => setLimit(n => n + 50)}>加载更多</button>}
     </HistoryPage>
   );
 }

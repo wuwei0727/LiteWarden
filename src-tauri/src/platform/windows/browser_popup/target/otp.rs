@@ -339,7 +339,9 @@ impl ChallengeText {
         let s = &self.fragments;
         self.excluded |= hint(&format!("{s} verification code")) == Hint::Excluded;
         self.title |= ["twofactorauthentication", "multifactorauthentication",
-            "twofactorverification", "双因素认证", "雙因素認證", "双因素验证", "雙因素驗證",
+            "twofactorverification", "twostepverification", "twostepauthentication",
+            "双重身份验证", "雙重身分驗證", "雙重身份驗證", "双重身份认证", "雙重身分認證",
+            "双因素认证", "雙因素認證", "双因素验证", "雙因素驗證",
             "双重验证", "雙重驗證", "两步验证", "兩步驗證", "两步认证", "兩步認證"]
             .iter().any(|t| s.contains(t));
         let prompt = &self.nearby;
@@ -358,7 +360,8 @@ impl ChallengeText {
             return (Hint::Authenticator, false);
         }
         // 通用双因素说明仅可在核对本次登录及唯一候选后升级。
-        if self.qualifies() || (self.title && ["enterthecode", "verificationcode", "onetimecode", "输入验证码", "動態碼", "动态码"]
+        if self.qualifies() || (self.title && ["enterthecode", "verificationcode", "onetimecode", "输入验证码", "動態碼", "动态码",
+            "应用中的身份验证码", "应用中的验证码", "應用程式中的驗證碼", "應用程式中的身分驗證碼"]
             .iter().any(|t| self.nearby.contains(t))) {
             return (Hint::Manual, true);
         }
@@ -505,7 +508,8 @@ impl Target {
     fn heading(&self, uia: &IUIAutomation, first: RECT, last: RECT, structured: bool, preceding: &[RECT]) -> Option<(Hint, bool)> {
         unsafe {
             let height = first.bottom - first.top;
-            let scan_prompt = first != last || first.right - first.left > 2 * height;
+            // 分格组件可能仅向 UIA 暴露一个带验证码语义的输入框。
+            let scan_prompt = structured || first != last || first.right - first.left > 2 * height;
             let mut text = uia
                 .CreatePropertyCondition(
                     UIA_ControlTypePropertyId,
@@ -625,6 +629,23 @@ impl Target {
         self.scan_codes(uia, true)
     }
 
+    // 只在既有判断失败后调用，不改变候选、聚焦、重试或写入决策。
+    pub(in super::super) fn observe_manual_code(&self) {
+        if let Some(group) = &self.codes && !group.automatic && !group.contextual {
+            self.observe_code_metadata(group.items.len());
+        }
+    }
+
+    fn observe_code_metadata(&self, count: usize) {
+        if !crate::diag_log::is_verbose() || !matches!(count, 1 | 6)
+            || self.kind != Field::Totp || !self.single_page()
+            || unsafe { GetForegroundWindow() } != self.hwnd || self.validate_source().is_err()
+            || verify_code_document(&self.docs[0], &self.input_page).is_err()
+        { return; }
+        let result = metadata::code_diagnostic(&self.field, count).unwrap_or("属性不可用");
+        crate::diag_log::debug("browser-popup", &format!("站点={} 动态码辅助判断（仅观察） 控件数={count} 结果={result}", super::super::diagnostic_site(&self.page, true)));
+    }
+
     // 换页后焦点可能停在文档本身。只从当前焦点向上找文档，不扫描其他标签或子框架。
     pub(in super::super) fn focus_next_field(
         uia: &IUIAutomation, hwnd: HWND, owner: &IUIAutomationElement,
@@ -657,9 +678,12 @@ impl Target {
             if password {
                 if edits.len() != 1 || !protected_field(&field) || field_kind(&field) != Ok(Field::Password)
                     || !value_pattern(&field)?.CurrentValue().ok()?.is_empty() { return None; }
-            } else if expected != Field::Totp || probe_kind(&field) != Ok(Field::Totp) || !empty(&field) {
+            } else if expected != Field::Totp {
                 return None;
             }
+            let recognized = password || probe_kind(&field) == Ok(Field::Totp);
+            if !recognized && !crate::diag_log::is_verbose() { return None; }
+            if !password && recognized && !empty(&field) { return None; }
             let docs = documents(uia, &root, &field)?;
             if docs.len() != 1 || !same(uia, &doc, &docs[0]) { return None; }
             let target = Self {
@@ -668,13 +692,21 @@ impl Target {
                 bar: address_bar(uia, &root)?, root, field,
                 registration: None, codes: None, pair: None, paired_username: None, verified_pair: None,
             };
+            if !recognized {
+                target.observe_code_metadata(edits.len());
+                return None;
+            }
             target.validate_source().ok()?;
             if password {
                 target.verify_password_step(uia, username).ok()?;
             } else {
-                let group = target.code_fields(uia)?;
-                if !(group.automatic || group.contextual)
-                    || group.items.len() != edits.len()
+                let group = target.code_fields(uia);
+                if !group.as_ref().is_some_and(|g| g.automatic || g.contextual) {
+                    target.observe_code_metadata(edits.len());
+                    return None;
+                }
+                let group = group?;
+                if group.items.len() != edits.len()
                     || group.readonly_account.as_ref().is_some_and(|v| !v.eq_ignore_ascii_case(username))
                     || !group.items.iter().zip(&edits).all(|(a,b)| same(uia, a, b))
                     || !target.same_documents(uia, &target.field) { return None; }
@@ -1349,6 +1381,28 @@ mod tests {
             other.observe(&labels.fragments, true);
             other.observe(text, true);
             assert_eq!(other.classify(Some(Hint::Authenticator)), (Hint::Excluded, false));
+        }
+    }
+
+    #[test]
+    fn app_code_challenges_need_a_second_factor_context() {
+        for (title, prompt) in [
+            ("双重身份验证", "请输入应用中的身份验证码："),
+            ("雙重身分驗證", "請輸入應用程式中的驗證碼"),
+            ("Two-step verification", "Enter the verification code from your app"),
+        ] {
+            let mut text = ChallengeText::default();
+            text.observe(prompt, true);
+            assert_eq!(text.form_evidence(Some(Hint::Manual), Hint::Other, true), (Hint::Manual, false));
+            text.observe(title, false);
+            assert_eq!(text.form_evidence(Some(Hint::Manual), Hint::Other, false), (Hint::Manual, true));
+            for conflict in ["短信", "邮箱", "付款", "恢复码", "SMS", "email", "payment"] {
+                let mut mixed = ChallengeText::default();
+                mixed.observe(title, false);
+                mixed.observe(prompt, true);
+                mixed.observe(conflict, true);
+                assert_eq!(mixed.form_evidence(None, Hint::Other, true), (Hint::Excluded, false));
+            }
         }
     }
 
